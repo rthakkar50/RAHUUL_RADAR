@@ -409,6 +409,17 @@ class ScannerEngine:
                 # return []   # Allow scanning anytime
         # ───────────────────────────────────────────────────────────────────────
         
+        # STEP 140: Bulk pre-cache 1h/1mo data for multi-timeframe confluence analysis
+        # Prevents unbatched per-candidate network calls during scanner MTF evaluation
+        if mode in ["INTRADAY", "OPTIONS"] and callable(getattr(self.data_provider, "pre_cache", None)):
+            symbols_to_precache = [s.symbol for s in stock_list if getattr(s, "symbol", None)]
+            if symbols_to_precache:
+                try:
+                    logger.info(f"STEP 140: Pre-caching 1h/1mo MTF data for {len(symbols_to_precache)} symbols...")
+                    self.data_provider.pre_cache(symbols_to_precache, interval="1h", period="1mo")
+                except Exception as e:
+                    logger.warning(f"STEP 140: Bulk pre-cache for 1h/1mo failed (will fall back to per-candidate fetch): {e}")
+
         results: List[ScanResult] = []
         
         def process_stock(stock):

@@ -16,7 +16,74 @@ from utils.logger import get_logger
 from urllib3.util import Retry
 from requests.adapters import HTTPAdapter
 
+try:
+    from yfinance.exceptions import YFRateLimitError, YFInvalidPeriodError
+except ImportError:
+    YFRateLimitError = None
+    YFInvalidPeriodError = None
+
 logger = get_logger(__name__)
+
+# Pre-cache rate-limit protection and pacing constants
+DEFAULT_PRECACHE_CHUNK_SIZE = 25
+DEFAULT_PRECACHE_CHUNK_DELAY = 0.35  # Controlled 350ms pacing between completed batches
+DEFAULT_PRECACHE_MAX_RETRIES = 2     # Maximum 2 retries after initial attempt (3 total attempts)
+DEFAULT_PRECACHE_BACKOFF_DELAYS = [2.0, 4.0]  # Exponential backoff: 2s for 1st retry, 4s for 2nd retry
+DEFAULT_NEGATIVE_CACHE_TTL = 300  # 5 minutes bounded negative cache TTL for failed/missing fetches
+
+
+def is_transient_error(e: Exception) -> bool:
+    """
+    Determines whether an exception is a transient error eligible for bounded retry.
+    Transient errors include:
+    - HTTP 429 / Too Many Requests (via status_code or error message)
+    - yfinance.exceptions.YFRateLimitError
+    - Connection timeouts (requests.exceptions.Timeout, TimeoutError)
+    - Transient connection errors (requests.exceptions.ConnectionError, ConnectionResetError, etc.)
+
+    Permanent errors (e.g. ValueError, TypeError, KeyError, 400 Bad Request, 404 Not Found,
+    YFInvalidPeriodError) are never retried.
+    """
+    if isinstance(e, (ValueError, TypeError, KeyError, AttributeError, IndexError)):
+        return False
+
+    if YFInvalidPeriodError is not None and isinstance(e, YFInvalidPeriodError):
+        return False
+
+    # Check HTTP response status code if available
+    status_code = getattr(getattr(e, "response", None), "status_code", None)
+    if status_code in (400, 401, 403, 404, 422):
+        return False
+    if status_code == 429:
+        return True
+
+    # yfinance specific rate limit error
+    if YFRateLimitError is not None and isinstance(e, YFRateLimitError):
+        return True
+
+    # Timeout exceptions
+    if isinstance(e, (requests.exceptions.Timeout, TimeoutError)):
+        return True
+
+    # Connection exceptions
+    if isinstance(e, (requests.exceptions.ConnectionError, ConnectionResetError, ConnectionRefusedError, ConnectionAbortedError)):
+        return True
+
+    err_str = str(e).lower()
+    # Permanent error keywords
+    if "404" in err_str or "not found" in err_str or "invalid period" in err_str or "invalid interval" in err_str:
+        return False
+
+    # Transient error keywords
+    if "429" in err_str or "too many requests" in err_str or "rate limit" in err_str:
+        return True
+    if "timed out" in err_str or "timeout" in err_str:
+        return True
+    if "connection reset" in err_str or "connection aborted" in err_str or "temporary failure" in err_str:
+        return True
+
+    return False
+
 
 class YahooFinanceProvider(MarketDataProvider):
     """
@@ -30,6 +97,11 @@ class YahooFinanceProvider(MarketDataProvider):
         """
         self._is_connected = False
         self._cache = {}
+        self._negative_cache = {}  # {cache_key: timestamp}
+        self._negative_cache_ttl = DEFAULT_NEGATIVE_CACHE_TTL
+        self._batch_misses = {}    # {cache_key: timestamp}
+        self._in_flight = {}       # {cache_key: threading.Event}
+        self.in_flight_timeout = 30.0  # Max seconds a waiter thread waits for in-flight request
         self._cache_lock = threading.Lock()
         self._cache_ttl = 900 # 15 minutes TTL for memory
         self.stats = {
@@ -44,7 +116,10 @@ class YahooFinanceProvider(MarketDataProvider):
             "successful_downloads": 0,
             "failed_symbols": 0,
             "total_latency_ms": 0.0,
-            "average_latency_ms": 0.0
+            "average_latency_ms": 0.0,
+            "negative_cache_hits": 0,
+            "batch_misses": 0,
+            "dedup_waits": 0
         }
         self._session = requests.Session()
         retries = Retry(
@@ -91,6 +166,11 @@ class YahooFinanceProvider(MarketDataProvider):
             logger.warning(f"Failed to load disk cache: {e}")
             self._cache = {}
             
+        self.precache_chunk_size = DEFAULT_PRECACHE_CHUNK_SIZE
+        self.precache_chunk_delay = DEFAULT_PRECACHE_CHUNK_DELAY
+        self.precache_max_retries = DEFAULT_PRECACHE_MAX_RETRIES
+        self.precache_backoff_delays = list(DEFAULT_PRECACHE_BACKOFF_DELAYS)
+
         logger.info("Initialized YahooFinanceProvider (Live Mode).")
         
     def _save_disk_cache(self):
@@ -172,13 +252,25 @@ class YahooFinanceProvider(MarketDataProvider):
             
         formatted_symbol = self._format_symbol(symbol)
         
-        # Check if we have recent OHLCV data in cache first across ANY timeframe for this symbol
+        # Check if we have recent eligible intraday OHLCV data in cache (1m, 5m, 15m only)
+        # Historical intervals (1h, 1d, 1wk, 1mo) are never eligible as live LTP fallback
+        eligible_intervals = ("1m", "5m", "15m")
         with self._cache_lock:
-            for k, v in self._cache.items():
-                if k.startswith(f"{formatted_symbol}_") and (time.time() - v['timestamp'] < self._cache_ttl):
-                    cached_data = v['data']
-                    if cached_data:
-                        return float(cached_data[-1].close)
+            now_ts = time.time()
+            for interval in eligible_intervals:
+                best_entry = None
+                best_ts = -1.0
+                for k, v in self._cache.items():
+                    if k.startswith(f"{formatted_symbol}_{interval}_"):
+                        if isinstance(v, dict) and (now_ts - v.get('timestamp', 0.0) < self._cache_ttl):
+                            cached_data = v.get('data')
+                            if cached_data:
+                                entry_ts = v.get('timestamp', 0.0)
+                                if entry_ts > best_ts:
+                                    best_ts = entry_ts
+                                    best_entry = cached_data
+                if best_entry:
+                    return float(best_entry[-1].close)
 
         try:
             ticker = yf.Ticker(formatted_symbol, session=self._session)
@@ -196,7 +288,8 @@ class YahooFinanceProvider(MarketDataProvider):
 
     def pre_cache(self, symbols: List[str], interval: str = "1d", period: str = "3mo") -> None:
         """
-        Pre-fetches data for multiple symbols in bulk using a single API call.
+        Pre-fetches data for multiple symbols in bulk using yfinance.download with sequential batching,
+        inter-batch pacing, and bounded exponential backoff on transient errors.
         """
         if not self._is_connected:
             self.connect()
@@ -206,13 +299,15 @@ class YahooFinanceProvider(MarketDataProvider):
         if not symbols:
             return
             
-        # Filter symbols that are already in cache
+        # Filter symbols that are already in cache or active negative cache
         missing_symbols = []
         with self._cache_lock:
             for s in symbols:
                 f_sym = self._format_symbol(s)
                 cache_key = f"{f_sym}_{interval}_{period}"
                 if cache_key in self._cache and (time.time() - self._cache[cache_key]['timestamp'] < self._cache_ttl):
+                    continue
+                if cache_key in self._negative_cache and (time.time() - self._negative_cache[cache_key] < self._negative_cache_ttl):
                     continue
                 missing_symbols.append(s)
                 
@@ -223,56 +318,143 @@ class YahooFinanceProvider(MarketDataProvider):
         logger.info(f"Bulk downloading {len(missing_symbols)} missing symbols for {interval} {period}")
         formatted_symbols = [self._format_symbol(s) for s in missing_symbols]
         
-        chunk_size = 25
+        chunk_size = getattr(self, "precache_chunk_size", DEFAULT_PRECACHE_CHUNK_SIZE)
+        chunk_delay = getattr(self, "precache_chunk_delay", DEFAULT_PRECACHE_CHUNK_DELAY)
+        max_retries = getattr(self, "precache_max_retries", DEFAULT_PRECACHE_MAX_RETRIES)
+        backoff_delays = getattr(self, "precache_backoff_delays", DEFAULT_PRECACHE_BACKOFF_DELAYS)
+
+        total_missing = len(missing_symbols)
         import warnings
-        for c_idx in range(0, len(missing_symbols), chunk_size):
+
+        for c_idx in range(0, total_missing, chunk_size):
             chunk_missing = missing_symbols[c_idx:c_idx + chunk_size]
             chunk_formatted = formatted_symbols[c_idx:c_idx + chunk_size]
             sym_str = " ".join(chunk_formatted)
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    df = yf.download(sym_str, period=period, interval=interval, group_by="ticker", threads=True, progress=False)
-                
-                with self._cache_lock:
-                    for orig_sym, f_sym in zip(chunk_missing, chunk_formatted):
-                        cache_key = f"{f_sym}_{interval}_{period}"
-                        ohlcv_list = []
-                        if isinstance(df.columns, pd.MultiIndex) and f_sym in df.columns.levels[0]:
-                            sym_df = df[f_sym].dropna(subset=['Open', 'High', 'Low', 'Close', 'Volume'])
-                        elif not df.empty and len(chunk_missing) == 1:
-                            sym_df = df.dropna(subset=['Open', 'High', 'Low', 'Close', 'Volume'])
-                        else:
+            is_final_chunk = (c_idx + chunk_size >= total_missing)
+
+            for attempt in range(max_retries + 1):
+                if attempt > 0:
+                    delay = backoff_delays[attempt - 1] if (attempt - 1) < len(backoff_delays) else (2.0 ** attempt)
+                    logger.warning(
+                        f"Transient error on bulk download for batch {chunk_formatted[:3]}... "
+                        f"(attempt {attempt}/{max_retries}). Backing off for {delay}s before retry..."
+                    )
+                    time.sleep(delay)
+
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        df = yf.download(
+                            sym_str,
+                            period=period,
+                            interval=interval,
+                            group_by="ticker",
+                            threads=True,
+                            progress=False
+                        )
+
+                    parsed_symbols = []
+                    missing_or_empty = []
+                    with self._cache_lock:
+                        for orig_sym, f_sym in zip(chunk_missing, chunk_formatted):
+                            cache_key = f"{f_sym}_{interval}_{period}"
                             sym_df = pd.DataFrame()
-                        
-                        if not sym_df.empty:
-                            for index, row in sym_df.iterrows():
-                                ohlcv_list.append(
-                                    OHLCV(
-                                        timestamp=index.to_pydatetime() if hasattr(index, 'to_pydatetime') else index,
-                                        open=float(row['Open']),
-                                        high=float(row['High']),
-                                        low=float(row['Low']),
-                                        close=float(row['Close']),
-                                        volume=int(row['Volume'])
+                            req_cols = ['Open', 'High', 'Low', 'Close', 'Volume']
+
+                            if isinstance(df.columns, pd.MultiIndex):
+                                if f_sym in df.columns or (hasattr(df.columns, 'levels') and f_sym in df.columns.levels[0]):
+                                    raw_sym_df = df[f_sym]
+                                    if all(col in raw_sym_df.columns for col in req_cols):
+                                        sym_df = raw_sym_df.dropna(subset=req_cols)
+                            elif not df.empty and len(chunk_missing) == 1:
+                                if all(col in df.columns for col in req_cols):
+                                    sym_df = df.dropna(subset=req_cols)
+
+                            if not sym_df.empty:
+                                ohlcv_list = []
+                                for index, row in sym_df.iterrows():
+                                    ohlcv_list.append(
+                                        OHLCV(
+                                            timestamp=index.to_pydatetime() if hasattr(index, 'to_pydatetime') else index,
+                                            open=float(row['Open']),
+                                            high=float(row['High']),
+                                            low=float(row['Low']),
+                                            close=float(row['Close']),
+                                            volume=int(row['Volume'])
+                                        )
                                     )
-                                )
-                            self._cache[cache_key] = {
-                                'timestamp': time.time(),
-                                'data': ohlcv_list
-                            }
-                        else:
-                            if cache_key in self._cache:
-                                del self._cache[cache_key]
-            except Exception as e:
-                logger.warning(f"Chunk download error for {interval} {period}: {e}")
-                
+                                self._cache[cache_key] = {
+                                    'timestamp': time.time(),
+                                    'data': ohlcv_list
+                                }
+                                self._negative_cache.pop(cache_key, None)
+                                self._batch_misses.pop(cache_key, None)
+                                parsed_symbols.append(f_sym)
+                            else:
+                                missing_or_empty.append(f_sym)
+                                self._batch_misses[cache_key] = time.time()
+                                self.stats["batch_misses"] += 1
+                                # Never delete previously valid cached data on empty or missing symbol response
+
+                    for m_sym in missing_or_empty:
+                        logger.debug(f"Pre-cache: No valid OHLCV candles returned for {m_sym} ({interval}, {period})")
+
+                    if parsed_symbols:
+                        with self._cache_lock:
+                            self.stats["success"] += 1
+                            self.stats["successful_downloads"] += len(parsed_symbols)
+
+                    # Batch request completed without exception (full or partial success)
+                    break
+
+                except Exception as e:
+                    is_transient = is_transient_error(e)
+                    err_msg = str(e)
+                    if (
+                        "429" in err_msg
+                        or "too many requests" in err_msg.lower()
+                        or "rate limit" in err_msg.lower()
+                        or getattr(getattr(e, "response", None), "status_code", None) == 429
+                    ):
+                        with self._cache_lock:
+                            self.stats["http_429"] += 1
+
+                    if is_transient and attempt < max_retries:
+                        logger.warning(
+                            f"Transient failure downloading batch of {len(chunk_formatted)} symbols "
+                            f"(attempt {attempt + 1}/{max_retries + 1}) for {interval} {period}: {e}"
+                        )
+                        continue
+                    elif is_transient:
+                        logger.error(
+                            f"Bulk download exhausted all {max_retries + 1} attempts for batch {chunk_formatted} "
+                            f"timeframe={interval} period={period}: {e}"
+                        )
+                        with self._cache_lock:
+                            self.stats["failure"] += 1
+                            self.stats["failed_symbols"] += len(chunk_missing)
+                        break
+                    else:
+                        logger.error(
+                            f"Non-transient error downloading batch {chunk_formatted} "
+                            f"timeframe={interval} period={period}: {e}"
+                        )
+                        with self._cache_lock:
+                            self.stats["failure"] += 1
+                            self.stats["failed_symbols"] += len(chunk_missing)
+                        break
+
+            # Controlled pacing delay between completed batches (not after final batch)
+            if not is_final_chunk and chunk_delay > 0:
+                time.sleep(chunk_delay)
+
         self._save_disk_cache()
 
     def get_ohlcv(self, symbol: str, interval: str = "1d", period: str = "3mo") -> List[OHLCV]:
         """
         Retrieves historical or real-time OHLCV data for a symbol.
         Supports specific intervals (e.g., '1d', '15m') and handles retries.
+        Preserves and serves expired/stale cache entries if a refresh fails.
         
         Args:
             symbol: The stock symbol to query.
@@ -295,69 +477,205 @@ class YahooFinanceProvider(MarketDataProvider):
         formatted_symbol = self._format_symbol(symbol)
         cache_key = f"{formatted_symbol}_{interval}_{period}"
         
+        stale_fallback_data = None
+        stale_timestamp = 0.0
+
         with self._cache_lock:
-            if cache_key in self._cache:
-                entry = self._cache[cache_key]
-                if isinstance(entry, dict) and bool(entry.get('data')) and (time.time() - entry.get('timestamp', 0) < self._cache_ttl):
-                    logger.debug(f"Returning CACHED OHLCV data for {cache_key}")
+            # Check bounded negative cache
+            if cache_key in self._negative_cache:
+                neg_ts = self._negative_cache[cache_key]
+                if time.time() - neg_ts < self._negative_cache_ttl:
+                    logger.debug(f"Negative cache HIT for {cache_key} (skipping redundant fetch)")
                     self.stats["cache_hits"] += 1
-                    self.stats["success"] += 1
+                    self.stats["negative_cache_hits"] += 1
                     lat = (time.time() - t0) * 1000
                     self.stats["total_latency_ms"] += lat
                     self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
-                    return entry['data']
-                else:
-                    del self._cache[cache_key]
-            self.stats["cache_misses"] += 1
-        
-        try:
-            ticker = yf.Ticker(formatted_symbol, session=self._session)
-            df = ticker.history(period=period, interval=interval)
-            
-            if df is not None and not df.empty:
-                df.dropna(subset=['Open', 'High', 'Low', 'Close', 'Volume'], inplace=True)
-                if not df.empty:
-                    ohlcv_list = []
-                    for index, row in df.iterrows():
-                        ohlcv_list.append(
-                            OHLCV(
-                                timestamp=index.to_pydatetime() if hasattr(index, 'to_pydatetime') else index,
-                                open=float(row['Open']),
-                                high=float(row['High']),
-                                low=float(row['Low']),
-                                close=float(row['Close']),
-                                volume=int(row['Volume'])
+                    # Serve stale cache entry if available
+                    if cache_key in self._cache:
+                        entry = self._cache[cache_key]
+                        if isinstance(entry, dict) and bool(entry.get('data')):
+                            logger.warning(
+                                f"Serving stale cached OHLCV data for {cache_key} under negative cache guard"
                             )
-                        )
-                    with self._cache_lock:
-                        self._cache[cache_key] = {
-                            'timestamp': time.time(),
-                            'data': ohlcv_list
-                        }
+                            return entry['data']
+                    return []
+                else:
+                    del self._negative_cache[cache_key]
+
+            if cache_key in self._cache:
+                entry = self._cache[cache_key]
+                if isinstance(entry, dict) and bool(entry.get('data')):
+                    entry_ts = entry.get('timestamp', 0.0)
+                    if time.time() - entry_ts < self._cache_ttl:
+                        logger.debug(f"Returning CACHED OHLCV data for {cache_key}")
+                        self.stats["cache_hits"] += 1
                         self.stats["success"] += 1
-                        self.stats["successful_downloads"] += 1
-                    lat = (time.time() - t0) * 1000
-                    with self._cache_lock:
+                        lat = (time.time() - t0) * 1000
                         self.stats["total_latency_ms"] += lat
                         self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
-                    return ohlcv_list
-            logger.warning(f"Yahoo Finance returned empty history for {formatted_symbol} ({interval}, {period})")
-        except Exception as e:
-            err_msg = str(e)
-            if "429" in err_msg or "Too Many Requests" in err_msg:
-                with self._cache_lock:
-                    self.stats["http_429"] += 1
-                logger.warning(f"Yahoo Finance rate limit (429) hit for {formatted_symbol}: {e}")
+                        return entry['data']
+                    else:
+                        # Expired entry: retain as fallback; do NOT eagerly delete
+                        stale_fallback_data = entry['data']
+                        stale_timestamp = entry_ts
+                else:
+                    # Corrupted or empty entry: remove safely
+                    del self._cache[cache_key]
+            # In-flight single-flight check
+            if cache_key in self._in_flight:
+                in_flight_event = self._in_flight[cache_key]
+                is_owner = False
             else:
-                logger.warning(f"Fetch failed for {formatted_symbol} ({interval}, {period}): {e}")
+                in_flight_event = threading.Event()
+                self._in_flight[cache_key] = in_flight_event
+                is_owner = True
+                self.stats["cache_misses"] += 1
 
-        with self._cache_lock:
-            self.stats["failed_symbols"] += 1
-            self.stats["failure"] += 1
-            if cache_key in self._cache:
-                del self._cache[cache_key]
+        if not is_owner:
+            logger.debug(f"Waiting for in-flight request for {cache_key}")
+            with self._cache_lock:
+                self.stats["dedup_waits"] += 1
 
-        return []
+            in_flight_event.wait(timeout=self.in_flight_timeout)
+
+            with self._cache_lock:
+                # 1. Fresh positive cache check
+                if cache_key in self._cache:
+                    entry = self._cache[cache_key]
+                    if isinstance(entry, dict) and bool(entry.get('data')):
+                        entry_ts = entry.get('timestamp', 0.0)
+                        if time.time() - entry_ts < self._cache_ttl:
+                            logger.debug(f"Returning freshly cached OHLCV data for {cache_key} to waiting thread")
+                            self.stats["cache_hits"] += 1
+                            self.stats["success"] += 1
+                            lat = (time.time() - t0) * 1000
+                            self.stats["total_latency_ms"] += lat
+                            self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
+                            return entry['data']
+
+                # 2. Negative cache check
+                if cache_key in self._negative_cache:
+                    neg_ts = self._negative_cache[cache_key]
+                    if time.time() - neg_ts < self._negative_cache_ttl:
+                        self.stats["cache_hits"] += 1
+                        self.stats["negative_cache_hits"] += 1
+                        lat = (time.time() - t0) * 1000
+                        self.stats["total_latency_ms"] += lat
+                        self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
+                        if cache_key in self._cache:
+                            entry = self._cache[cache_key]
+                            if isinstance(entry, dict) and bool(entry.get('data')):
+                                return entry['data']
+                        elif stale_fallback_data:
+                            return stale_fallback_data
+                        return []
+
+                # 3. Retained stale cache entry check
+                if cache_key in self._cache:
+                    entry = self._cache[cache_key]
+                    if isinstance(entry, dict) and bool(entry.get('data')):
+                        return entry['data']
+
+                # 4. Captured stale fallback data
+                if stale_fallback_data:
+                    return stale_fallback_data
+
+                return []
+
+        # Owner thread execution
+        fetch_success = False
+        ohlcv_list = []
+
+        try:
+            try:
+                ticker = yf.Ticker(formatted_symbol, session=self._session)
+                df = ticker.history(period=period, interval=interval)
+
+                if df is not None and not df.empty:
+                    df.dropna(subset=['Open', 'High', 'Low', 'Close', 'Volume'], inplace=True)
+                    if not df.empty:
+                        ohlcv_list = []
+                        for index, row in df.iterrows():
+                            ohlcv_list.append(
+                                OHLCV(
+                                    timestamp=index.to_pydatetime() if hasattr(index, 'to_pydatetime') else index,
+                                    open=float(row['Open']),
+                                    high=float(row['High']),
+                                    low=float(row['Low']),
+                                    close=float(row['Close']),
+                                    volume=int(row['Volume'])
+                                )
+                            )
+                        if ohlcv_list:
+                            fetch_success = True
+
+                if not fetch_success:
+                    logger.warning(f"Yahoo Finance returned empty history for {formatted_symbol} ({interval}, {period})")
+            except Exception as e:
+                err_msg = str(e)
+                if "429" in err_msg or "Too Many Requests" in err_msg:
+                    with self._cache_lock:
+                        self.stats["http_429"] += 1
+                    logger.warning(f"Yahoo Finance rate limit (429) hit for {formatted_symbol}: {e}")
+                else:
+                    logger.warning(f"Fetch failed for {formatted_symbol} ({interval}, {period}): {e}")
+
+            if fetch_success:
+                now_ts = time.time()
+                with self._cache_lock:
+                    self._cache[cache_key] = {
+                        'timestamp': now_ts,
+                        'data': ohlcv_list
+                    }
+                    self._negative_cache.pop(cache_key, None)
+                    self._batch_misses.pop(cache_key, None)
+                    self.stats["success"] += 1
+                    self.stats["successful_downloads"] += 1
+                    lat = (now_ts - t0) * 1000
+                    self.stats["total_latency_ms"] += lat
+                    self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
+                return ohlcv_list
+
+            # Failed refresh handling: record negative cache, preserve failure statistics, and serve stale cached data if available
+            with self._cache_lock:
+                self._negative_cache[cache_key] = time.time()
+                self.stats["failed_symbols"] += 1
+                self.stats["failure"] += 1
+
+                current_entry = self._cache.get(cache_key)
+                if isinstance(current_entry, dict) and bool(current_entry.get('data')):
+                    # Check if another thread completed a successful refresh in the meantime
+                    if current_entry.get('timestamp', 0.0) > stale_timestamp:
+                        logger.info(f"Serving newer cache entry for {cache_key} updated by concurrent request")
+                        return current_entry['data']
+                    else:
+                        # Serve the retained stale entry without modifying its original timestamp
+                        age_sec = round(time.time() - current_entry.get('timestamp', 0.0), 1)
+                        logger.warning(
+                            f"Serving stale cached OHLCV data for {cache_key} (age: {age_sec}s) because refresh failed"
+                        )
+                        return current_entry['data']
+                elif stale_fallback_data:
+                    # If current_entry was purged externally, restore our captured fallback data with original timestamp
+                    self._cache[cache_key] = {
+                        'timestamp': stale_timestamp,
+                        'data': stale_fallback_data
+                    }
+                    logger.warning(
+                        f"Restoring and serving stale cached OHLCV data for {cache_key} because refresh failed"
+                    )
+                    return stale_fallback_data
+
+                # No valid cache entry exists
+                if cache_key in self._cache:
+                    del self._cache[cache_key]
+
+            return []
+        finally:
+            with self._cache_lock:
+                self._in_flight.pop(cache_key, None)
+                in_flight_event.set()
 
     def get_volume(self, symbol: str) -> int:
         """

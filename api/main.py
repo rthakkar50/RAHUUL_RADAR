@@ -3,7 +3,7 @@ from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from utils.logger import get_logger
 import time
-from typing import Any, Optional, Dict, List, Union
+from typing import Any, Optional, Dict, List, Union, Tuple
 
 import threading
 import os
@@ -742,6 +742,37 @@ def _is_valid_complete_cache(new_data: dict, existing_data: dict, is_existing_ex
 
     return True
 
+
+# SPRINT-262 STEP 121: Standardized Scanner Signal Categories and Reconciled Breakdown Counts
+SCANNER_BUY_SIGNALS = frozenset({"BUY", "STRONG_BUY", "INSTITUTIONAL_BUY"})
+SCANNER_SELL_SIGNALS = frozenset({"SELL", "STRONG_SELL", "INSTITUTIONAL_SELL", "EARLY SELL"})
+SCANNER_WATCH_SIGNALS = frozenset({"WATCH", "READY"})
+
+
+def _compute_scanner_breakdown_counts(items: Any) -> Tuple[int, int, int]:
+    """
+    Computes (buy_count, sell_count, watch_count) from a collection of scan results.
+    Each item is classified into at most one category (BUY, SELL, or WATCH).
+    Unmapped or unknown signals are ignored safely without crashing.
+    """
+    if not isinstance(items, (list, tuple)):
+        return 0, 0, 0
+    buy_c = 0
+    sell_c = 0
+    watch_c = 0
+    for x in items:
+        if not isinstance(x, dict):
+            continue
+        sig = str(x.get("Signal", x.get("signal", ""))).strip().upper()
+        if sig in SCANNER_BUY_SIGNALS:
+            buy_c += 1
+        elif sig in SCANNER_SELL_SIGNALS:
+            sell_c += 1
+        elif sig in SCANNER_WATCH_SIGNALS:
+            watch_c += 1
+    return buy_c, sell_c, watch_c
+
+
 def _run_enterprise_orchestration():
     global _SCANNER_CACHE, _INTRADAY_CACHE, _ORCHESTRATION_IS_RUNNING
     try:
@@ -791,26 +822,33 @@ def _run_enterprise_orchestration():
             intra_signals = intra_res or []
         
         # 3. Orchestrate Signals
-        orchestrator = SignalOrchestrator()
-        merged_signals = orchestrator.merge_and_resolve({
-            "swing": swing_signals,
-            "intraday": intra_signals
-        })
-        
-        final_swing = [s for s in merged_signals if s.get("source_engine") == "swing"]
-        final_intra = [s for s in merged_signals if s.get("source_engine") == "intraday"]
+        try:
+            orchestrator = SignalOrchestrator()
+            merged_signals = orchestrator.merge_and_resolve({
+                "swing": swing_signals,
+                "intraday": intra_signals
+            })
 
-        display_swing = final_swing if final_swing else swing_signals
-        display_intra = final_intra if final_intra else (intra_signals if intra_signals else swing_signals)
+            final_swing = [s for s in merged_signals if s.get("source_engine") == "swing"]
+            final_intra = [s for s in merged_signals if s.get("source_engine") == "intraday"]
+
+            display_swing = final_swing
+            display_intra = final_intra
+        except Exception as orch_err:
+            logger.error(f"Signal orchestration failed, preserving raw scanner outputs: {orch_err}", exc_info=True)
+            display_swing = swing_signals
+            display_intra = intra_signals or []
         
         # Final Swing Cache Update: Reconcile counts post-orchestration (STEP 70)
         json_swing["qualified_results"] = json.loads(json.dumps(display_swing, default=str))
         json_swing["cache_timestamp"] = time.time()
         json_swing["pre_orchestration_qualified_count"] = json_swing.get("qualified_count", len(swing_signals))
         json_swing["qualified_count"] = len(display_swing)
-        json_swing["buy_count"] = sum(1 for x in display_swing if str(x.get("Signal", x.get("signal", ""))).upper() in ["BUY", "STRONG_BUY", "INSTITUTIONAL_BUY"])
-        json_swing["sell_count"] = sum(1 for x in display_swing if str(x.get("Signal", x.get("signal", ""))).upper() in ["SELL", "STRONG_SELL", "INSTITUTIONAL_SELL"])
-        json_swing["watch_count"] = sum(1 for x in display_swing if str(x.get("Signal", x.get("signal", ""))).upper() == "WATCH")
+        (
+            json_swing["buy_count"],
+            json_swing["sell_count"],
+            json_swing["watch_count"],
+        ) = _compute_scanner_breakdown_counts(display_swing)
         tot_scanned_swing = json_swing.get("total_scanned", len(display_swing))
         if isinstance(tot_scanned_swing, int) and tot_scanned_swing > 0:
             json_swing["filter_rejected_count"] = max(0, tot_scanned_swing - len(display_swing))
@@ -833,9 +871,7 @@ def _run_enterprise_orchestration():
         fno_symbols = get_fno_symbols()
         total_universe = len(fno_symbols)
         qualified_count = len(display_intra)
-        buy_count = sum(1 for x in display_intra if str(x.get("Signal", x.get("signal", ""))).upper() in ["BUY", "STRONG_BUY", "INSTITUTIONAL_BUY"])
-        sell_count = sum(1 for x in display_intra if str(x.get("Signal", x.get("signal", ""))).upper() in ["SELL", "STRONG_SELL", "INSTITUTIONAL_SELL"])
-        watch_count = sum(1 for x in display_intra if str(x.get("Signal", x.get("signal", ""))).upper() == "WATCH")
+        buy_count, sell_count, watch_count = _compute_scanner_breakdown_counts(display_intra)
 
         intra_candle_ts = None
         intra_coverage_verified = False
@@ -1003,9 +1039,7 @@ def _normalize_scanner_response(
         }
         
     if isinstance(data, list):
-        buy_c = sum(1 for x in data if isinstance(x, dict) and str(x.get("Signal", x.get("signal", ""))).upper() in ["BUY", "STRONG_BUY", "INSTITUTIONAL_BUY"])
-        sell_c = sum(1 for x in data if isinstance(x, dict) and str(x.get("Signal", x.get("signal", ""))).upper() in ["SELL", "STRONG_SELL", "INSTITUTIONAL_SELL"])
-        watch_c = sum(1 for x in data if isinstance(x, dict) and str(x.get("Signal", x.get("signal", ""))).upper() == "WATCH")
+        buy_c, sell_c, watch_c = _compute_scanner_breakdown_counts(data)
         scan_ts = float(cache_timestamp) if (cache_timestamp is not None and float(cache_timestamp) > 0) else None
         cache_age = round(max(0.0, server_ts - scan_ts), 2) if scan_ts is not None else None
         is_stale = True if (cache_age is None or cache_age > ttl_seconds) else False
@@ -1189,16 +1223,21 @@ def _normalize_scanner_response(
                     res_dict["pre_orchestration_qualified_count"] = res_dict["qualified_count"]
                 res_dict["qualified_count"] = actual_len
 
-            # Align breakdown counts if they diverge from actual displayed items
+            c_buy, c_sell, c_watch = _compute_scanner_breakdown_counts(qr)
+            # Align breakdown counts if they diverge from actual displayed items or are missing
             if any(k in res_dict for k in ("buy_count", "sell_count", "watch_count")):
-                c_buy = sum(1 for x in qr if isinstance(x, dict) and str(x.get("Signal", x.get("signal", ""))).upper() in ["BUY", "STRONG_BUY", "INSTITUTIONAL_BUY"])
-                c_sell = sum(1 for x in qr if isinstance(x, dict) and str(x.get("Signal", x.get("signal", ""))).upper() in ["SELL", "STRONG_SELL", "INSTITUTIONAL_SELL"])
-                c_watch = sum(1 for x in qr if isinstance(x, dict) and str(x.get("Signal", x.get("signal", ""))).upper() == "WATCH")
                 existing_breakdown_sum = (res_dict.get("buy_count") or 0) + (res_dict.get("sell_count") or 0) + (res_dict.get("watch_count") or 0)
-                if existing_breakdown_sum != actual_len:
+                if (existing_breakdown_sum != actual_len or
+                        res_dict.get("buy_count") != c_buy or
+                        res_dict.get("sell_count") != c_sell or
+                        res_dict.get("watch_count") != c_watch):
                     res_dict["buy_count"] = c_buy
                     res_dict["sell_count"] = c_sell
                     res_dict["watch_count"] = c_watch
+            else:
+                res_dict["buy_count"] = c_buy
+                res_dict["sell_count"] = c_sell
+                res_dict["watch_count"] = c_watch
 
         if "total_attempted" not in res_dict:
             res_dict["total_attempted"] = res_dict.get("total_universe", total_universe)

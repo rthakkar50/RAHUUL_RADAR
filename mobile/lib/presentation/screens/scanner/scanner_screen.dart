@@ -14,6 +14,22 @@ import '../../widgets/footer_status_widget.dart';
 class ScannerScreen extends StatefulWidget {
   const ScannerScreen({super.key});
 
+  static const Set<String> supportedSwingSignals = {
+    'BUY',
+    'STRONG_BUY',
+    'INSTITUTIONAL_BUY',
+    'SELL',
+    'STRONG_SELL',
+    'INSTITUTIONAL_SELL',
+    'EARLY SELL',
+    'WATCH',
+    'READY',
+  };
+
+  static bool isSupportedSwingSignal(String rawSignal) {
+    return supportedSwingSignals.contains(rawSignal.trim().toUpperCase());
+  }
+
   @override
   State<ScannerScreen> createState() => _ScannerScreenState();
 }
@@ -474,8 +490,8 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
     final results = activeResponse?.qualifiedResults ?? [];
     final totalScanned = activeResponse?.totalScanned ?? 0;
     final buyCount = results.where((r) => ['BUY', 'STRONG_BUY', 'INSTITUTIONAL_BUY'].contains(r.signal.toUpperCase())).length;
-    final sellCount = results.where((r) => ['SELL', 'STRONG_SELL', 'INSTITUTIONAL_SELL'].contains(r.signal.toUpperCase())).length;
-    final watchCount = results.where((r) => r.signal.toUpperCase() == 'WATCH').length;
+    final sellCount = results.where((r) => ['SELL', 'STRONG_SELL', 'INSTITUTIONAL_SELL', 'EARLY SELL'].contains(r.signal.toUpperCase())).length;
+    final watchCount = results.where((r) => ['WATCH', 'READY'].contains(r.signal.toUpperCase())).length;
     final qualCount = results.length;
 
     return DecisionCenterWidget(
@@ -610,14 +626,7 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
 
     // DATA SOURCE: /api/v1/scanner/swing
     final swingList = swingFiltered.where((r) {
-      final sig = r.signal.toUpperCase();
-      return sig == 'BUY' ||
-          sig == 'STRONG_BUY' ||
-          sig == 'INSTITUTIONAL_BUY' ||
-          sig == 'SELL' ||
-          sig == 'STRONG_SELL' ||
-          sig == 'INSTITUTIONAL_SELL' ||
-          sig == 'WATCH';
+      return ScannerScreen.isSupportedSwingSignal(r.signal);
     }).toList();
 
     // DATA SOURCE: /api/v1/scanner/intraday

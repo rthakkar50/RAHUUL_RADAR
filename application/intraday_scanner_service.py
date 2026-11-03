@@ -3,8 +3,9 @@ import csv
 import json
 import logging
 import time
+import threading
 from datetime import datetime
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 from config.config import AppConfig
 from market.yahoo_provider import YahooFinanceProvider
@@ -126,6 +127,158 @@ def _normalize_candle_timestamp(ts_input: Any) -> Optional[str]:
     except Exception:
         pass
     return None
+
+
+def _normalize_ohlcv_container(data: Any) -> List[Any]:
+    """Convert DataFrame or candle sequence to List[OHLCV] or list of candle objects."""
+    if data is None:
+        return []
+    if isinstance(data, list):
+        return data
+    if hasattr(data, "empty") and data.empty:
+        return []
+    from market.data_provider import OHLCV
+    candles = []
+    if hasattr(data, "iterrows"):
+        for idx, row in data.iterrows():
+            ts = row.get("Datetime", row.get("Date", row.get("timestamp", idx)))
+            candles.append(OHLCV(
+                timestamp=ts,
+                open=float(row.get("Open", row.get("open", 0.0))),
+                high=float(row.get("High", row.get("high", 0.0))),
+                low=float(row.get("Low", row.get("low", 0.0))),
+                close=float(row.get("Close", row.get("close", 0.0))),
+                volume=float(row.get("Volume", row.get("volume", 0.0)))
+            ))
+        return candles
+    return list(data) if hasattr(data, "__iter__") else []
+
+
+def _resolve_reusable_timeframe(
+    result: Any,
+    target_timeframe: str,
+    cache_key: Tuple[str, str, str],
+    cache_provider: Optional[Any],
+    fallback_fn: Any,
+    reject_mismatched: bool = False
+) -> List[Any]:
+    """
+    STEP 132: Reuses in-memory OHLCV/DataFrame for target timeframe if available on ScanResult
+    or in the scan cache; otherwise calls the legitimate fallback fetcher.
+    Strictly rejects improper timeframe substitution (e.g. 1wk for 1d).
+    """
+    norm_tf = target_timeframe.lower()
+
+    # 1. Attribute resolution mappings on result (ScanResult)
+    attr_names: List[str] = []
+    if norm_tf in ["5m", "intra"]:
+        attr_names = ["ohlcv_5m", "ohlcv_intra", "df_5m", "df", "candles_5m"]
+    elif norm_tf in ["15m"]:
+        attr_names = ["ohlcv_15m", "df_15m", "candles_15m"]
+    elif norm_tf in ["1h", "60m"]:
+        attr_names = ["ohlcv_1h", "df_1h", "candles_1h"]
+    elif norm_tf in ["1d", "daily"]:
+        attr_names = ["ohlcv_1d", "df_1d", "candles_1d"]
+
+    for attr in attr_names:
+        cand = getattr(result, attr, None)
+        if cand is not None:
+            # Check explicit timeframe metadata if present on the candle container
+            cand_tf = str(getattr(cand, "timeframe", getattr(cand, "interval", norm_tf))).lower()
+            if norm_tf in ["1d", "daily"] and cand_tf not in ["1d", "daily", "day"]:
+                logger.warning(
+                    f"Rejected mismatched timeframe '{cand_tf}' substituted for required '1d' on {getattr(result, 'symbol', 'UNKNOWN')}"
+                )
+                continue
+            if norm_tf in ["5m", "intra"] and cand_tf not in ["5m", "intra", "intraday"]:
+                continue
+            if norm_tf in ["15m"] and cand_tf not in ["15m"]:
+                continue
+            if norm_tf in ["1h", "60m"] and cand_tf not in ["1h", "60m"]:
+                continue
+
+            normalized = _normalize_ohlcv_container(cand)
+            if normalized:
+                return normalized
+
+    # 2. Check in-memory provider cache populated during scan_market()
+    if cache_provider is not None and hasattr(cache_provider, "get_cached_ohlcv"):
+        cached = cache_provider.get_cached_ohlcv(cache_key[0], cache_key[1], cache_key[2])
+        if cached is not None:
+            normalized = _normalize_ohlcv_container(cached)
+            if normalized:
+                return normalized
+
+    # 3. Fallback to existing retrieval path
+    try:
+        fetched = fallback_fn()
+        return _normalize_ohlcv_container(fetched)
+    except Exception as e:
+        logger.error(f"Fallback fetch failed for {cache_key}: {e}")
+        return []
+
+
+class _IntradayMarketDataCacheWrapper:
+    """
+    Thread-safe transparent in-memory caching wrapper for Intraday market data provider.
+    Caches OHLCV datasets fetched during scan_market() so downstream stages can reuse
+    them without redundant network calls.
+    """
+    def __init__(self, provider: Any):
+        self._provider = provider
+        self._cache: Dict[Tuple[str, str, str], Any] = {}
+        self._lock = threading.Lock()
+
+    def get_cached_ohlcv(self, symbol: str, interval: str, period: str) -> Optional[Any]:
+        with self._lock:
+            return self._cache.get((symbol, interval, period))
+
+    def get_ohlcv(self, symbol: str, interval: str = "1d", period: str = "3mo") -> Any:
+        key = (symbol, interval, period)
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+        data = self._provider.get_ohlcv(symbol, interval=interval, period=period)
+        if data:
+            with self._lock:
+                self._cache[key] = data
+        return data
+
+    def get_intraday(self, symbol: str, interval: str = "15m", period: str = "5d") -> Any:
+        key = (symbol, interval, period)
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+        data = self._provider.get_intraday(symbol, interval=interval, period=period)
+        if data:
+            with self._lock:
+                self._cache[key] = data
+        return data
+
+    def get_historical(self, symbol: str, interval: str = "1d", period: str = "3mo") -> Any:
+        key = (symbol, interval, period)
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+        data = self._provider.get_historical(symbol, interval=interval, period=period)
+        if data:
+            with self._lock:
+                self._cache[key] = data
+        return data
+
+    def get_history(self, symbol: str, interval: str = "1d", period: str = "3mo") -> Any:
+        key = (symbol, interval, period)
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+        data = self._provider.get_history(symbol, interval=interval, period=period)
+        if data:
+            with self._lock:
+                self._cache[key] = data
+        return data
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._provider, name)
 
 
 class IntradayScanResultList(list):
@@ -347,7 +500,7 @@ class IntradayScannerService:
             market_provider = getattr(self.config, 'market_provider', getattr(self.config, 'data_provider', 'yahoo'))
             manager = MarketDataManager()
             manager.connect()
-            data_provider = manager
+            data_provider = _IntradayMarketDataCacheWrapper(manager)
             
             logger.info(f"Provider Class: {type(data_provider).__name__}")
             logger.info(f"Market Provider: {market_provider}")
@@ -402,7 +555,26 @@ class IntradayScannerService:
             
             if progress_callback:
                 progress_callback(20)
-                
+
+            # STEP 136: Bulk pre-cache 5m/5d and 15m/5d data on shared manager to prime provider cache
+            symbols_to_precache = [s.symbol for s in stock_list if getattr(s, "symbol", None)]
+            if symbols_to_precache and hasattr(manager, "pre_cache"):
+                logger.info(f"Initiating bulk pre-cache for {len(symbols_to_precache)} symbols across 5m and 15m timeframes...")
+                for tf, period in [("5m", "5d"), ("15m", "5d")]:
+                    try:
+                        logger.info(f"Pre-caching intraday universe for timeframe={tf}, period={period}")
+                        manager.pre_cache(symbols_to_precache, interval=tf, period=period)
+                    except Exception as e:
+                        logger.error(f"Bulk pre-cache failed unexpectedly for timeframe={tf}, period={period}: {e}")
+
+            # STEP 146: Bulk pre-cache 1wk/1y data via central MarketDataManager gateway
+            if symbols_to_precache and hasattr(manager, "pre_cache"):
+                try:
+                    logger.info(f"Pre-caching weekly universe (1wk/1y) for {len(symbols_to_precache)} symbols via MarketDataManager gateway...")
+                    manager.pre_cache(symbols_to_precache, interval="1wk", period="1y")
+                except Exception as e:
+                    logger.warning(f"Bulk pre-cache failed for 1wk/1y (falling back to per-candidate fetch): {e}")
+
             # 3. Use Shared Scanner Engine
             raw_results = scanner.scan_market(
                 stock_list, 
@@ -412,6 +584,22 @@ class IntradayScannerService:
             
             if progress_callback:
                 progress_callback(80)
+
+            # STEP 132: Populate in-memory timeframe cache onto ScanResult candidates to prevent redundant fetches
+            if hasattr(data_provider, "_cache"):
+                with getattr(data_provider, "_lock", threading.Lock()):
+                    cache_snapshot = dict(data_provider._cache)
+                for cand_r in raw_results:
+                    cand_sym = getattr(cand_r, 'symbol', None)
+                    if cand_sym:
+                        if (cand_sym, "5m", "5d") in cache_snapshot and not getattr(cand_r, 'ohlcv_5m', None):
+                            setattr(cand_r, 'ohlcv_5m', cache_snapshot[(cand_sym, "5m", "5d")])
+                            if not getattr(cand_r, 'ohlcv_intra', None):
+                                setattr(cand_r, 'ohlcv_intra', cache_snapshot[(cand_sym, "5m", "5d")])
+                        if (cand_sym, "15m", "5d") in cache_snapshot and not getattr(cand_r, 'ohlcv_15m', None):
+                            setattr(cand_r, 'ohlcv_15m', cache_snapshot[(cand_sym, "15m", "5d")])
+                        if (cand_sym, "1h", "1mo") in cache_snapshot and not getattr(cand_r, 'ohlcv_1h', None):
+                            setattr(cand_r, 'ohlcv_1h', cache_snapshot[(cand_sym, "1h", "1mo")])
                 
             processed_results = []
             total = len(raw_results)
@@ -439,14 +627,44 @@ class IntradayScannerService:
                     # 3.5. Evaluate with IntradayEngine (Sprint 81A Integration)
                     if decision_str not in ["WAIT", "NO_DATA", "EXCLUDED"]:
                         try:
-                            ohlcv_intra = manager.get_history(symbol, interval="5m", period="5d")
+                            # STEP 132: Reuse existing timeframe data from ScanResult / data_provider cache
+                            ohlcv_intra = _resolve_reusable_timeframe(
+                                result=r,
+                                target_timeframe="5m",
+                                cache_key=(symbol, "5m", "5d"),
+                                cache_provider=data_provider,
+                                fallback_fn=lambda: manager.get_history(symbol, interval="5m", period="5d")
+                            )
                             if ohlcv_intra and hasattr(ohlcv_intra[-1], 'timestamp'):
                                 parsed_intra_ts = _normalize_candle_timestamp(ohlcv_intra[-1].timestamp)
                                 if parsed_intra_ts:
                                     observed_candle_timestamps[symbol] = parsed_intra_ts
-                            ohlcv_15m = manager.get_history(symbol, interval="15m", period="5d")
-                            ohlcv_1h = manager.get_history(symbol, interval="1h", period="1mo")
-                            ohlcv_1d = manager.get_history(symbol, interval="1d", period="1mo")
+
+                            ohlcv_15m = _resolve_reusable_timeframe(
+                                result=r,
+                                target_timeframe="15m",
+                                cache_key=(symbol, "15m", "5d"),
+                                cache_provider=data_provider,
+                                fallback_fn=lambda: manager.get_history(symbol, interval="15m", period="5d")
+                            )
+
+                            ohlcv_1h = _resolve_reusable_timeframe(
+                                result=r,
+                                target_timeframe="1h",
+                                cache_key=(symbol, "1h", "1mo"),
+                                cache_provider=data_provider,
+                                fallback_fn=lambda: manager.get_history(symbol, interval="1h", period="1mo")
+                            )
+
+                            # 1d is genuinely absent from ScanResult in INTRADAY mode; strictly reject weekly substitution
+                            ohlcv_1d = _resolve_reusable_timeframe(
+                                result=r,
+                                target_timeframe="1d",
+                                cache_key=(symbol, "1d", "1mo"),
+                                cache_provider=data_provider,
+                                fallback_fn=lambda: manager.get_history(symbol, interval="1d", period="1mo"),
+                                reject_mismatched=True
+                            )
                             
                             trend_result = getattr(r, 'trend_direction', "NEUTRAL")
                             

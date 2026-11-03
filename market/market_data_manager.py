@@ -22,7 +22,11 @@ class MarketDataManager(MarketDataProvider):
     
     def __init__(self, yahoo_provider=None, paytm_provider=None, dhan_provider=None):
         self.yahoo = yahoo_provider or YahooFinanceProvider()
-        self.paytm = paytm_provider or PaytmMoneyProvider()
+        if paytm_provider is None:
+            self.paytm = PaytmMoneyProvider()
+            self.paytm.fallback = self.yahoo
+        else:
+            self.paytm = paytm_provider
         self.dhan = dhan_provider
         self.logger = logging.getLogger(self.__class__.__name__)
         self.rest_fallback_count = 0
@@ -89,15 +93,52 @@ class MarketDataManager(MarketDataProvider):
 
     def pre_cache(self, symbols: List[str], interval: str = "1d", period: str = "3mo") -> bool:
         """
-        Pre-cache routing:
-        - Daily/Weekly -> Pre-cache Yahoo
-        - Intraday -> Subscribe Paytm WebSocket stream
+        Unified pre-cache routing:
+        - Intraday ('5m', '15m') -> Paytm Money primary (transparently populating Paytm fallback cache)
+        - Historical / MTF ('1h', '1wk', '1mo') -> Yahoo Finance ONLY
+        - Daily ('1d') -> Paytm Money primary (with transparent Yahoo fallback)
+        - Unrelated / Stream intervals -> Subscribe Paytm WebSocket stream
         """
-        if interval in ["1d", "1wk", "1mo"]:
-            if hasattr(self.yahoo, 'pre_cache'):
-                return self.yahoo.pre_cache(symbols, interval=interval, period=period)
+        if not symbols:
+            return True
+
+        norm_interval = str(interval).lower().strip()
+
+        if norm_interval in ["5m", "15m"]:
+            if self.paytm and hasattr(self.paytm, "pre_cache"):
+                res = self.paytm.pre_cache(symbols, interval=interval, period=period)
+                return True if res is None else bool(res)
+            elif self.paytm and hasattr(getattr(self.paytm, "fallback", None), "pre_cache"):
+                res = self.paytm.fallback.pre_cache(symbols, interval=interval, period=period)
+                return True if res is None else bool(res)
+            elif self.yahoo and hasattr(self.yahoo, "pre_cache"):
+                res = self.yahoo.pre_cache(symbols, interval=interval, period=period)
+                return True if res is None else bool(res)
+
+        elif norm_interval in ["1h", "1wk", "1mo"]:
+            if self.yahoo and hasattr(self.yahoo, "pre_cache"):
+                res = self.yahoo.pre_cache(symbols, interval=interval, period=period)
+                return True if res is None else bool(res)
+
+        elif norm_interval in ["1d", "daily"]:
+            dispatched = False
+            if self.paytm and hasattr(self.paytm, "pre_cache"):
+                self.paytm.pre_cache(symbols, interval=interval, period=period)
+                dispatched = True
+            elif self.paytm and hasattr(getattr(self.paytm, "fallback", None), "pre_cache"):
+                self.paytm.fallback.pre_cache(symbols, interval=interval, period=period)
+                dispatched = True
+
+            if self.yahoo and hasattr(self.yahoo, "pre_cache"):
+                paytm_fb = getattr(self.paytm, "fallback", None)
+                if paytm_fb is not self.yahoo or not dispatched:
+                    self.yahoo.pre_cache(symbols, interval=interval, period=period)
+                    dispatched = True
+            return True if dispatched else True
+
         else:
-            return self.subscribe(symbols)
+            return bool(self.subscribe(symbols))
+
         return True
 
     def get_last_price(self, symbol: str) -> float:

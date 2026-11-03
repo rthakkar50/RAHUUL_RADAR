@@ -90,10 +90,12 @@ def normalize_momentum_score(val, default=0.0) -> float:
 class SwingScannerService:
     _instance = None
 
-    def __init__(self):
+    def __init__(self, market_data_manager: Optional[Any] = None):
         SwingScannerService._instance = self
         self.config = AppConfig()
         self.config.load()
+        self.market_data_manager = market_data_manager
+        self.data_manager = market_data_manager
         
         self.engines = {
             "trend": TrendEngine(),
@@ -223,17 +225,26 @@ class SwingScannerService:
     def scan_all(self, progress_callback=None) -> List[Dict[str, Any]]:
         return self.execute_swing_scan(progress_callback=progress_callback)
 
-    def execute_swing_scan(self, progress_callback=None) -> List[Dict[str, Any]]:
+    def execute_swing_scan(self, progress_callback=None, *, market_data_manager: Optional[Any] = None) -> List[Dict[str, Any]]:
         self.is_scanning = True
         start_time = time.time()
         logger.info(f"Entered Function: execute_swing_scan in core/swing_scanner_service.py")
         logger.info(f"Input: progress_callback present = {progress_callback is not None}")
         
         try:
-            manager = MarketDataManager()
+            manager = market_data_manager or self.market_data_manager
+            if manager is None:
+                manager = MarketDataManager()
+            self.market_data_manager = manager
+            self.data_manager = manager
+
             if hasattr(manager, 'paytm') and hasattr(manager, 'yahoo') and manager.paytm and manager.yahoo:
                 manager.paytm.fallback = manager.yahoo
-            manager.connect()
+            try:
+                if hasattr(manager, 'connect') and callable(manager.connect):
+                    manager.connect()
+            except Exception as conn_err:
+                logger.warning(f"MarketDataManager connection warning: {conn_err}")
             data_provider = manager
             
             logger.info("Fetching Symbol Universe...")
@@ -313,18 +324,23 @@ class SwingScannerService:
             if progress_callback:
                 progress_callback(20)
                 
-            if hasattr(data_provider, 'pre_cache'):
+            if callable(getattr(data_provider, 'pre_cache', None)):
                 logger.info("Pre-caching market data for SWING scan...")
                 syms = [s.symbol for s in stock_list]
-                from concurrent.futures import ThreadPoolExecutor
-                def _cache_job(args):
-                    interval, period = args
-                    data_provider.pre_cache(syms, interval, period)
-                with ThreadPoolExecutor(max_workers=2) as executor:
-                    executor.map(_cache_job, [
-                        ("1d", "3mo"),
-                        ("1wk", "1y")
-                    ])
+
+                # 1. Independent Daily Pre-Cache (1d/3mo)
+                try:
+                    logger.info(f"Pre-caching daily historical data (1d/3mo) for {len(syms)} symbols...")
+                    data_provider.pre_cache(syms, interval="1d", period="3mo")
+                except Exception as e:
+                    logger.warning(f"Daily bulk pre-cache failed (falling back to cached data / per-candidate fetch): {e}")
+
+                # 2. Independent Weekly Pre-Cache (1wk/1y)
+                try:
+                    logger.info(f"Pre-caching weekly MTCE data (1wk/1y) for {len(syms)} symbols...")
+                    data_provider.pre_cache(syms, interval="1wk", period="1y")
+                except Exception as e:
+                    logger.warning(f"Weekly bulk pre-cache failed (falling back to cached data / per-candidate fetch): {e}")
                 
             raw_results = scanner.scan_market(
                 stock_list, 
@@ -415,14 +431,31 @@ class SwingScannerService:
                 is_early_sell = (bearish_score >= 50 and bullish_score < 60)
 
                 score_delta = bullish_score - bearish_score
-                if score_delta >= buy_thresh:
-                    final_signal = "BUY"
-                elif score_delta <= sell_thresh:
-                    final_signal = "SELL"
-                elif is_early_sell:
-                    final_signal = "EARLY SELL"
-                else:
+
+                # STEP 123: Direction-aware signal assignment respecting upstream decisions
+                upstream_upper = str(upstream_decision).upper()
+                if upstream_upper in ["SELL", "STRONG_SELL"]:
+                    # Upstream SELL must not be converted to BUY (Section 2.C)
+                    final_signal = "EARLY SELL" if is_early_sell else "SELL"
+                    # Map engine_score to bearish scale for SELL setups
+                    if bullish_score <= 50:
+                        bearish_score = max(bearish_score, 100 - bullish_score)
+                    else:
+                        bearish_score = max(bearish_score, bullish_score)
+                    bullish_score = 100 - bearish_score
+                    score_delta = bullish_score - bearish_score
+                elif upstream_upper in ["WATCH", "NEUTRAL"]:
+                    # Upstream WATCH must not bypass READY stage and become BUY (Section 2.A)
                     final_signal = "WATCH"
+                else:
+                    if score_delta >= buy_thresh:
+                        final_signal = "BUY"
+                    elif score_delta <= sell_thresh:
+                        final_signal = "SELL"
+                    elif is_early_sell:
+                        final_signal = "EARLY SELL"
+                    else:
+                        final_signal = "WATCH"
 
                 # SPRINT-236 TASK-2: WEAK TREND FILTER (Filter out low ADX / flat trends)
                 if ("SIDEWAYS" in trend_dir or "NEUTRAL" in trend_dir) and (0.0 < adx_val < 15.0):
@@ -439,20 +472,22 @@ class SwingScannerService:
                 decision_str = final_signal
                 score = bullish_score if final_signal == "BUY" else (bearish_score if final_signal in ["SELL", "EARLY SELL"] else max(bullish_score, bearish_score))
 
-                # SPRINT-236 & 237 TASK-3: CONFIDENCE NORMALIZATION & CONFIDENCE BOOST
-                raw_delta_conf = float(abs(score_delta))
-                if bullish_score >= 50 and bearish_score >= 50:
+                # STEP 123: Preserve genuine confidence from pipeline calibration or engine (Section 2.D)
+                conf_from_pipeline = pipeline_res.get("calibrated_confidence", None)
+                conf_from_engine = getattr(r, 'confidence', None)
+                if conf_from_pipeline is not None and safe_float(conf_from_pipeline, -1) >= 0:
+                    confidence = safe_float(conf_from_pipeline, 0.0)
+                elif conf_from_engine is not None and safe_float(conf_from_engine, -1) >= 0:
+                    confidence = safe_float(conf_from_engine, 0.0)
+                else:
                     raw_delta_conf = float(abs(score_delta))
-                
-                confidence = min(100.0, max(50.0, raw_delta_conf))
-
-                # SPRINT-237 TASK-3: CONFIDENCE BOOST (If trend + momentum aligned)
-                momentum_score_val = safe_float(getattr(r, 'momentum_score', 50.0), 50.0)
-                norm_mom_val = normalize_momentum_score(momentum_score_val)
-                is_trend_aligned = ("BULL" in trend_dir and final_signal == "BUY") or ("BEAR" in trend_dir and final_signal in ["SELL", "EARLY SELL"])
-                is_mom_aligned = (norm_mom_val >= 50.0 if final_signal == "BUY" else norm_mom_val < 50.0)
-                if is_trend_aligned and is_mom_aligned and final_signal in ["BUY", "SELL", "EARLY SELL"]:
-                    confidence = min(100.0, confidence + 10.0)
+                    confidence = min(100.0, max(0.0, raw_delta_conf))
+                    momentum_score_val = safe_float(getattr(r, 'momentum_score', 50.0), 50.0)
+                    norm_mom_val = normalize_momentum_score(momentum_score_val)
+                    is_trend_aligned = ("BULL" in trend_dir and final_signal == "BUY") or ("BEAR" in trend_dir and final_signal in ["SELL", "EARLY SELL"])
+                    is_mom_aligned = (norm_mom_val >= 50.0 if final_signal == "BUY" else norm_mom_val < 50.0)
+                    if is_trend_aligned and is_mom_aligned and final_signal in ["BUY", "SELL", "EARLY SELL"]:
+                        confidence = min(100.0, confidence + 10.0)
 
                 pipeline_res["calibrated_confidence"] = confidence
 
@@ -650,7 +685,7 @@ class SwingScannerService:
                     logger.warning(f"Signal/Trend Conflict for {symbol}: Trend is {trend_display} but Signal is BUY.")
                 
                 # Attach data for Analysis Panel
-                radar_analysis = getattr(r, "breakdown_detail", {}).get("Radar_Analysis", {})
+                radar_analysis = (getattr(r, "breakdown_detail", {}) or {}).get("Radar_Analysis", {})
                 radar_analysis["Market Trend"] = pipeline_res.get("Market Trend", trend_display)
                 pipeline_res["data"] = radar_analysis
                 
@@ -986,22 +1021,36 @@ class SwingScannerService:
                     symbol_decision_traces.append(trace_entry)
                     continue
 
-                # SPRINT-235 TASK-5: Relaxed thresholds (min_score = 60, min_confidence = 60)
-                min_score = 60.0
-                min_conf = 60.0
-                min_rr = 1.5
+                # STEP 123: Restore configured signal-mode strictness thresholds (Section 2.B)
+                mode = getattr(self.config, 'swing_signal_mode', 'Balanced')
+                if mode == 'Conservative':
+                    min_score = 80.0
+                    min_conf = 75.0
+                    min_rr = 2.0
+                elif mode == 'Aggressive':
+                    min_score = 70.0
+                    min_conf = 65.0
+                    min_rr = 1.5
+                else:  # Balanced
+                    min_score = 75.0
+                    min_conf = 70.0
+                    min_rr = 1.8
 
                 if signal in ["BUY", "STRONG_BUY", "SELL", "STRONG_SELL", "EARLY SELL"]:
                     downgrade_reasons = []
-                    directional_min_conf = 50.0 if signal in ["SELL", "STRONG_SELL", "EARLY SELL"] else min_conf
+                    directional_min_conf = min_conf
                     directional_min_score = 50.0 if signal == "EARLY SELL" else min_score
-                    if conf < directional_min_conf: downgrade_reasons.append("Confidence below directional threshold")
-                    if score < directional_min_score: downgrade_reasons.append(f"Score below directional threshold")
-                    if rr < min_rr: downgrade_reasons.append("RR below minimum threshold")
+                    if conf < directional_min_conf:
+                        downgrade_reasons.append("Confidence below directional threshold")
+                    if score < directional_min_score:
+                        downgrade_reasons.append("Score below directional threshold")
+                    if rr < min_rr:
+                        downgrade_reasons.append("RR below minimum threshold")
                     if downgrade_reasons:
                         item["Signal"] = "WATCH"
                         signal = "WATCH"
-                        if "_reasons" not in item: item["_reasons"] = []
+                        if "_reasons" not in item:
+                            item["_reasons"] = []
                         item["_reasons"].extend(downgrade_reasons)
 
                 if signal == "WATCH" and score >= min_score and conf >= min_conf and rr >= min_rr:
@@ -1138,16 +1187,16 @@ class SwingScannerService:
             if progress_callback: progress_callback(100)
                 
             scan_stats = getattr(scanner, "last_scan_stats", {})
-            no_data_count = scan_stats.get("no_data", 0)
-            error_count = scan_stats.get("errors", 0)
+            no_data_count = safe_int(scan_stats.get("no_data", 0), 0) if isinstance(scan_stats, dict) else 0
+            error_count = safe_int(scan_stats.get("errors", 0), 0) if isinstance(scan_stats, dict) else 0
             wait_count = len(processed_results) - num_qualified
 
             if no_data_count > 0:
                 rejection_analytics["Missing Data"] += no_data_count
 
-            buy_count = sum(1 for x in qualified_results if x.get("Signal", x.get("signal")) == "BUY")
-            sell_count = sum(1 for x in qualified_results if x.get("Signal", x.get("signal")) == "SELL")
-            watch_count = sum(1 for x in qualified_results if x.get("Signal", x.get("signal")) == "WATCH")
+            buy_count = sum(1 for x in qualified_results if str(x.get("Signal", x.get("signal", ""))).strip().upper() in ("BUY", "STRONG_BUY", "INSTITUTIONAL_BUY"))
+            sell_count = sum(1 for x in qualified_results if str(x.get("Signal", x.get("signal", ""))).strip().upper() in ("SELL", "STRONG_SELL", "INSTITUTIONAL_SELL", "EARLY SELL"))
+            watch_count = sum(1 for x in qualified_results if str(x.get("Signal", x.get("signal", ""))).strip().upper() in ("WATCH", "READY"))
             qualified_count = len(qualified_results)
             rejected_count = len(stock_list) - qualified_count
 
@@ -1444,16 +1493,27 @@ class SwingScannerService:
                 "cpu_usage_pct": cpu_pct
             }
 
-            # SPRINT-165 SCANNER METRICS RECONCILIATION:
-            # 1. filter_rejected_count = total_scanned - qualified_count (e.g. 37 - 20 = 17)
-            # 2. no_data_count = total_universe - total_scanned (e.g. 200 - 37 = 163)
-            # 3. rejected_count = filter_rejected_count + no_data_count (e.g. 17 + 163 = 180 for backward compatibility)
+            # STEP 152 SCANNER METRICS RECONCILIATION:
+            # 1. qualified_count = buy_count + sell_count + watch_count
+            # 2. filter_rejected_count = max(0, total_scanned - qualified_count)
+            # 3. total_scanned = qualified_count + filter_rejected_count
+            # 4. total_universe = total_scanned + no_data_count + error_count
             total_universe_val = len(stock_list)
             total_scanned_val = len(processed_results)
             qualified_cnt_val = qualified_count
             
             filter_rejected_cnt = max(0, total_scanned_val - qualified_cnt_val)
-            no_data_cnt_val = max(0, total_universe_val - total_scanned_val)
+
+            # Inspect actual scan_stats object from ScannerEngine for authoritative counts
+            scan_stats = getattr(scanner, "last_scan_stats", None)
+            if isinstance(scan_stats, dict) and ("no_data" in scan_stats or "errors" in scan_stats):
+                no_data_cnt_val = max(0, safe_int(scan_stats.get("no_data", 0), 0))
+                error_count = max(0, safe_int(scan_stats.get("errors", 0), 0))
+            else:
+                # Documented backward-compatible fallback: subtract actual errors from unprocessed universe
+                unprocessed = max(0, total_universe_val - total_scanned_val)
+                no_data_cnt_val = max(0, unprocessed - error_count)
+
             rejected_cnt_val = filter_rejected_cnt + no_data_cnt_val
             print(f"\n[SPRINT-235] Total BUY: {buy_count} | Total SELL: {sell_count} | Total WATCH: {watch_count}")
             logger.info(f"[SPRINT-235] Total BUY: {buy_count} | Total SELL: {sell_count} | Total WATCH: {watch_count}")
