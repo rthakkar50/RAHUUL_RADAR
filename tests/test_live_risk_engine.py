@@ -54,10 +54,18 @@ def tracker(tmp_path):
 
 @pytest.fixture
 def engine(tmp_config, tmp_path, monkeypatch):
-    """LiveRiskEngine wired to a fresh tracker and config, broker fallback disabled."""
+    """LiveRiskEngine wired to a fresh tracker, config, and deterministic connected mock broker."""
+    from types import SimpleNamespace
     from core.live_risk_engine import LiveRiskEngine, DailyRiskTracker
     LiveRiskEngine._instance = None
     DailyRiskTracker._instance = None
+
+    class _MockPaytmBroker:
+        is_connected = True
+        def get_funds(self):
+            return SimpleNamespace(available_margin=850000.0)
+
+    monkeypatch.setattr("broker.paytm.paytm_broker.PaytmBroker", lambda *a, **kw: _MockPaytmBroker())
 
     eng = LiveRiskEngine(config_path=tmp_config)
     # Override tracker to use temp DB
@@ -70,12 +78,18 @@ def engine(tmp_config, tmp_path, monkeypatch):
 
 def make_req(symbol="RELIANCE", action="BUY", qty=10, price=2500.0, **kwargs):
     from core.live_risk_engine import OrderRiskRequest, SizingMethod
+    if "stop_loss" in kwargs:
+        stop_loss = kwargs["stop_loss"]
+    elif str(action).strip().upper() == "SELL":
+        stop_loss = round(float(price) * 1.02, 2)
+    else:
+        stop_loss = round(float(price) * 0.98, 2)
     return OrderRiskRequest(
         symbol=symbol,
         action=action,
         quantity=qty,
         price=price,
-        stop_loss=kwargs.get("stop_loss", 2450.0),
+        stop_loss=stop_loss,
         atr=kwargs.get("atr", 0.0),
         sector=kwargs.get("sector", "ENERGY"),
         product=kwargs.get("product", "I"),
@@ -279,11 +293,69 @@ class TestKillSwitch:
         assert result.is_approved
 
     def test_cancel_all_pending_clears_locks(self, engine):
-        engine.tracker.lock_order("A", "BUY", 5, 100.0)
-        engine.tracker.lock_order("B", "SELL", 5, 200.0)
-        assert len(engine.tracker.pending_order_keys) == 2
+        """
+        Verifies that cancel_all_pending() protects active execution locks
+        while safely clearing non-executing / idle pending locks.
+        """
+        from core.live_risk_engine import DuplicateOrderLockError
+
+        # Active in-flight execution lock (Lock A)
+        active_token_a = engine.tracker.lock_order("A", "BUY", 5, 100.0)
+        key_a = active_token_a.split("::")[0]
+
+        # Non-executing / idle pending locks (Lock B and Lock C)
+        idle_token_b = engine.tracker.lock_order("B", "SELL", 5, 200.0)
+        key_b = idle_token_b.split("::")[0]
+
+        idle_token_c = engine.tracker.lock_order("C", "BUY", 10, 300.0)
+        key_c = idle_token_c.split("::")[0]
+
+        with engine.tracker._lock:
+            engine.tracker._active_locks[key_b].is_executing = False
+            engine.tracker._active_locks[key_c].is_executing = False
+
+        assert len(engine.tracker.pending_order_keys) == 3
+        assert key_a in engine.tracker.pending_order_keys
+        assert key_b in engine.tracker.pending_order_keys
+        assert key_c in engine.tracker.pending_order_keys
+
         cancelled = engine.cancel_all_pending()
+
+        # 1. Active execution locks remain after cancel_all_pending()
+        assert key_a in engine.tracker.pending_order_keys
+        assert key_a in engine.tracker._active_locks
+        assert engine.tracker._active_locks[key_a].is_executing is True
+
+        # 2. Non-executing idle locks are cleared
+        assert key_b not in engine.tracker.pending_order_keys
+        assert key_b not in engine.tracker._active_locks
+        assert key_c not in engine.tracker.pending_order_keys
+        assert key_c not in engine.tracker._active_locks
+
+        # 3. cancelled_locks reports the exact number of cleared idle locks
         assert cancelled["cancelled_locks"] == 2
+        assert len(engine.tracker.pending_order_keys) == 1
+
+        # 4. Owner tokens for active locks remain valid
+        assert engine.tracker._active_locks[key_a].owner_token == active_token_a.split("::")[1]
+        assert engine.tracker.release_order_lock(f"{key_a}::forged_token") is False
+        assert key_a in engine.tracker.pending_order_keys
+
+        # 6. Duplicate acquisition remains blocked while the active lock exists
+        with pytest.raises(DuplicateOrderLockError):
+            engine.tracker.lock_order("A", "BUY", 5, 100.0)
+
+        # 5. Active owner can release its own lock afterward
+        assert engine.tracker.release_order_lock(active_token_a) is True
+        assert key_a not in engine.tracker.pending_order_keys
+        assert key_a not in engine.tracker._active_locks
+        assert len(engine.tracker.pending_order_keys) == 0
+
+        # 7. Duplicate acquisition succeeds after the owner releases the lock
+        new_token_a = engine.tracker.lock_order("A", "BUY", 5, 100.0)
+        assert new_token_a is not None
+        assert key_a in engine.tracker.pending_order_keys
+        assert engine.tracker.release_order_lock(new_token_a) is True
         assert len(engine.tracker.pending_order_keys) == 0
 
 

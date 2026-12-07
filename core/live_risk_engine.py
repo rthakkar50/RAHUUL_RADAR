@@ -10,19 +10,183 @@ import json
 import logging
 import sqlite3
 import uuid
+import math
 import threading
-from datetime import datetime, date
-from typing import Dict, List, Optional, Tuple, Any
+import warnings
+from datetime import datetime, date, timezone
+from zoneinfo import ZoneInfo
+from typing import Dict, List, Optional, Tuple, Any, Union
 from enum import Enum
+from decimal import Decimal
 from dataclasses import dataclass, field, asdict
+from contextlib import contextmanager
 
 
 logger = logging.getLogger("RiskEngine")
+IST_TZ = ZoneInfo("Asia/Kolkata")
+
+
+def _current_ist_date_str(now_dt: Optional[datetime] = None) -> str:
+    """Returns the active YYYY-MM-DD calendar date in Asia/Kolkata."""
+    if now_dt is None:
+        return datetime.now(IST_TZ).date().isoformat()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    return now_dt.astimezone(IST_TZ).date().isoformat()
+
+
+def _publish_risk_alert(
+    signal: str,
+    event_id: str,
+    *,
+    symbol: str = "PORTFOLIO",
+    timestamp: Optional[str] = None,
+    engine: str = "LiveRiskEngine",
+) -> int:
+    """
+    Non-blocking, fail-safe WebSocket risk_alert publisher via MarketBroadcaster.
+    Must only be called AFTER risk state updates/persistence and OUTSIDE risk locks.
+    Never raises or alters risk decisions.
+    """
+    if not signal or not event_id:
+        return 0
+    try:
+        from market.stream_manager import MarketBroadcaster
+        broadcaster = MarketBroadcaster.get_instance()
+        ts = timestamp or datetime.now(IST_TZ).isoformat()
+        return broadcaster.publish_alert_event(
+            event_type="risk_alert",
+            symbol=symbol,
+            signal=signal,
+            timestamp=ts,
+            event_id=event_id,
+            engine=engine,
+        )
+    except Exception as pub_err:
+        logger.warning(f"Risk alert WebSocket publish failed ({signal}): {type(pub_err).__name__}")
+        return 0
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Enums & Result Types
 # ─────────────────────────────────────────────────────────────────────────────
+
+class DuplicateOrderLockError(Exception):
+    """Raised when an order deduplication lock cannot be acquired because the key is already pending."""
+    pass
+
+
+class DuplicatePendingOrderError(DuplicateOrderLockError):
+    """Raised when an order intent cannot be reserved due to an existing active pending order or confirmed position."""
+    pass
+
+
+class InsufficientPositionError(Exception):
+    """Raised when a SELL order intent exceeds available confirmed position quantity."""
+    pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Durable Pending Order Lifecycle Constants
+# ─────────────────────────────────────────────────────────────────────────────
+
+ACTIVE_PENDING_STATES = frozenset({
+    "PREPARED",
+    "SUBMITTING",
+    "SUBMITTED",
+    "OPEN",
+    "TRIGGER_PENDING",
+    "PARTIALLY_FILLED",
+    "CANCEL_PENDING",
+    "UNKNOWN",
+})
+
+TERMINAL_PENDING_STATES = frozenset({
+    "COMPLETE",
+    "FILLED",
+    "CANCELLED",
+    "REJECTED",
+    "EXPIRED",
+})
+
+
+class OrderDispatchBlockedError(Exception):
+    """Raised when live order dispatch to the broker is blocked by the dispatch gate or active Kill Switch."""
+    pass
+
+
+@dataclass
+class ActiveOrderLock:
+    """Represents an active in-flight order execution lock with ownership validation."""
+    key: str
+    owner_token: str
+    thread: Optional[threading.Thread] = None
+    thread_id: int = 0
+    created_at: float = field(default_factory=lambda: datetime.now().timestamp())
+    is_executing: bool = True
+    explicit_protect: bool = False
+
+
+@dataclass
+class FillRecordResult:
+    """Represents the outcome of an execution fill recording attempt."""
+    success: bool
+    status: str              # "RECORDED", "DUPLICATE", "DISCREPANCY", "REJECTED", "NOT_FOUND"
+    fill_id: Optional[str] = None
+    delta_qty: int = 0
+    effective_fill_price: float = 0.0
+    cumulative_filled_qty: int = 0
+    cumulative_avg_price: float = 0.0
+    discrepancy_reason: Optional[str] = None
+    order_intent_id: Optional[str] = None
+    order_no: Optional[str] = None
+
+    def __bool__(self) -> bool:
+        return self.success
+
+    def __getitem__(self, item: str) -> Any:
+        return getattr(self, item)
+
+    def get(self, item: str, default: Any = None) -> Any:
+        return getattr(self, item, default)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class PositionApplicationResult:
+    """Represents the outcome of applying an immutable fill to open positions."""
+    success: bool
+    status: str              # "APPLIED", "ALREADY_APPLIED", "DISCREPANCY", "NOT_FOUND", "REJECTED"
+    fill_id: Optional[str] = None
+    order_intent_id: Optional[str] = None
+    order_no: Optional[str] = None
+    account_id: str = "PRIMARY"
+    symbol: Optional[str] = None
+    action: Optional[str] = None
+    applied_qty: int = 0
+    effective_fill_price: float = 0.0
+    realized_pnl: float = 0.0
+    post_qty: int = 0
+    post_entry_price: float = 0.0
+    position_closed: bool = False
+    metadata_status: str = "SYNCHRONIZED"   # "INHERITED", "METADATA_UNAVAILABLE", "SYNCHRONIZED"
+    pnl_attribution_status: str = "EXECUTION_DATE_UNVERIFIED"
+    discrepancy_reason: Optional[str] = None
+
+    def __bool__(self) -> bool:
+        return self.success
+
+    def __getitem__(self, item: str) -> Any:
+        return getattr(self, item)
+
+    def get(self, item: str, default: Any = None) -> Any:
+        return getattr(self, item, default)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
 
 class RiskDecision(str, Enum):
     APPROVED  = "APPROVED"
@@ -150,17 +314,39 @@ class DailyRiskTracker:
     _instance = None
     _lock = threading.Lock()
 
+    @staticmethod
+    def _normalize_db_path(db_path: str) -> str:
+        if db_path is None or not isinstance(db_path, (str, os.PathLike)):
+            raise ValueError("db_path must be a non-empty path string.")
+        raw = str(db_path).strip()
+        if not raw:
+            raise ValueError("db_path must be a non-empty path string.")
+        if raw == ":memory:" or raw.startswith("file:"):
+            return raw
+        return os.path.realpath(os.path.abspath(os.path.expanduser(raw)))
+
     @classmethod
     def get_instance(cls, db_path: str = "data/risk_state.db") -> "DailyRiskTracker":
+        requested_path = cls._normalize_db_path(db_path)
         with cls._lock:
             if cls._instance is None:
                 cls._instance = DailyRiskTracker(db_path)
+                return cls._instance
+            existing_path = cls._normalize_db_path(cls._instance.db_path)
+            if existing_path != requested_path:
+                raise ValueError(
+                    f"DailyRiskTracker singleton already initialized for db_path "
+                    f"'{cls._instance.db_path}' (resolved '{existing_path}'), "
+                    f"cannot reuse for different db_path '{db_path}' (resolved '{requested_path}'). "
+                    f"Construct an explicit DailyRiskTracker(db_path=...) instance instead."
+                )
         return cls._instance
 
     def __init__(self, db_path: str = "data/risk_state.db"):
         self._lock = threading.Lock()
+        self._dispatch_gate = threading.Lock()
         self.db_path = db_path
-        self._today = str(date.today())
+        self._today = self._get_current_ist_date()
 
         # In-memory state for the current session
         self.daily_realized_pnl: float = 0.0
@@ -168,90 +354,358 @@ class DailyRiskTracker:
         self.consecutive_losses: int = 0
         self.open_positions: Dict[str, Dict] = {}      # symbol -> {qty, entry, sl, sector}
         self.pending_order_keys: set = set()           # dedup set: "SYMBOL-ACTION-QTY-PRICE"
+        self._active_locks: Dict[str, ActiveOrderLock] = {}  # key -> ActiveOrderLock
         self.executed_order_ids: set = set()
         self.kill_switch: bool = False
         self.auto_trading: bool = True
+        self._kill_switch_episode: int = 0
+        self._daily_loss_halted: bool = False
+        self._daily_loss_episode: int = 0
+        self._consec_loss_halted: bool = False
+        self._consec_loss_episode: int = 0
+        self._persistence_fault_unresolved: bool = False
+        self._kill_switch_fault_path: Optional[str] = (
+            None if self.db_path == ":memory:" else f"{self.db_path}.kill_switch_fault.json"
+        )
 
         self._init_db()
         self._load_today_from_db()
 
+    def _get_connection(self, timeout: float = 10.0) -> sqlite3.Connection:
+        """Helper to create a configured SQLite connection with busy_timeout."""
+        conn = sqlite3.connect(self.db_path, timeout=timeout)
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
     def _init_db(self):
         os.makedirs(os.path.dirname(self.db_path) if os.path.dirname(self.db_path) else ".", exist_ok=True)
-        conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS daily_state (
-                trade_date TEXT PRIMARY KEY,
-                realized_pnl REAL DEFAULT 0.0,
-                orders_count INTEGER DEFAULT 0,
-                consecutive_losses INTEGER DEFAULT 0,
-                kill_switch INTEGER DEFAULT 0,
-                auto_trading INTEGER DEFAULT 1
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS open_positions (
-                symbol TEXT PRIMARY KEY,
-                trade_date TEXT,
-                qty INTEGER,
-                entry_price REAL,
-                stop_loss REAL,
-                sector TEXT DEFAULT 'GENERAL',
-                product TEXT DEFAULT 'I'
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS order_events (
-                event_id TEXT PRIMARY KEY,
-                trade_date TEXT,
-                timestamp TEXT,
-                symbol TEXT,
-                action TEXT,
-                quantity INTEGER,
-                price REAL,
-                result TEXT,
-                pnl REAL DEFAULT 0.0
-            )
-        """)
-        conn.commit()
-        conn.close()
+        conn = self._get_connection(timeout=10.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            c = conn.cursor()
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS daily_state (
+                    trade_date TEXT PRIMARY KEY,
+                    realized_pnl REAL DEFAULT 0.0,
+                    orders_count INTEGER DEFAULT 0,
+                    consecutive_losses INTEGER DEFAULT 0,
+                    kill_switch INTEGER DEFAULT 0,
+                    auto_trading INTEGER DEFAULT 1,
+                    kill_switch_episode INTEGER DEFAULT 0,
+                    daily_loss_halted INTEGER DEFAULT 0,
+                    daily_loss_episode INTEGER DEFAULT 0,
+                    consec_loss_halted INTEGER DEFAULT 0,
+                    consec_loss_episode INTEGER DEFAULT 0
+                )
+            """)
+            c.execute("PRAGMA table_info(daily_state)")
+            existing_daily_cols = {row[1] for row in c.fetchall()}
+            for col_name in (
+                "kill_switch_episode",
+                "daily_loss_halted",
+                "daily_loss_episode",
+                "consec_loss_halted",
+                "consec_loss_episode",
+            ):
+                if col_name not in existing_daily_cols:
+                    c.execute(f"ALTER TABLE daily_state ADD COLUMN {col_name} INTEGER DEFAULT 0")
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS open_positions (
+                    symbol TEXT PRIMARY KEY,
+                    trade_date TEXT,
+                    qty INTEGER,
+                    entry_price REAL,
+                    stop_loss REAL,
+                    sector TEXT DEFAULT 'GENERAL',
+                    product TEXT DEFAULT 'I'
+                )
+            """)
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS order_events (
+                    event_id TEXT PRIMARY KEY,
+                    trade_date TEXT,
+                    timestamp TEXT,
+                    symbol TEXT,
+                    action TEXT,
+                    quantity INTEGER,
+                    price REAL,
+                    result TEXT,
+                    pnl REAL DEFAULT 0.0
+                )
+            """)
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS pending_orders (
+                    order_intent_id TEXT PRIMARY KEY,
+                    order_no TEXT UNIQUE,
+                    account_id TEXT NOT NULL DEFAULT 'PRIMARY',
+                    symbol TEXT NOT NULL,
+                    exchange TEXT NOT NULL DEFAULT 'NSE',
+                    product TEXT NOT NULL DEFAULT 'I',
+                    action TEXT NOT NULL,
+                    order_type TEXT NOT NULL,
+                    requested_qty INTEGER NOT NULL,
+                    filled_qty INTEGER NOT NULL DEFAULT 0,
+                    remaining_qty INTEGER NOT NULL,
+                    requested_price REAL NOT NULL,
+                    avg_fill_price REAL DEFAULT NULL,
+                    trigger_price REAL DEFAULT 0.0,
+                    status TEXT NOT NULL,
+                    reconciliation_state TEXT NOT NULL DEFAULT 'SYNCHRONIZED',
+                    error_message TEXT DEFAULT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    stop_loss REAL DEFAULT NULL,
+                    sector TEXT DEFAULT NULL
+                )
+            """)
+            c.execute("PRAGMA table_info(pending_orders)")
+            po_cols = {row[1] for row in c.fetchall()}
+            if "stop_loss" not in po_cols:
+                c.execute("ALTER TABLE pending_orders ADD COLUMN stop_loss REAL DEFAULT NULL")
+            if "sector" not in po_cols:
+                c.execute("ALTER TABLE pending_orders ADD COLUMN sector TEXT DEFAULT NULL")
+            c.execute("""
+                CREATE INDEX IF NOT EXISTS idx_pending_orders_order_no 
+                ON pending_orders (order_no);
+            """)
+            c.execute("""
+                CREATE INDEX IF NOT EXISTS idx_pending_orders_symbol_status 
+                ON pending_orders (symbol, status);
+            """)
+            c.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_active_buy_symbol 
+                ON pending_orders (symbol) 
+                WHERE action = 'BUY' 
+                  AND status IN ('PREPARED', 'SUBMITTING', 'SUBMITTED', 'OPEN', 'TRIGGER_PENDING', 'PARTIALLY_FILLED', 'CANCEL_PENDING', 'UNKNOWN');
+            """)
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS order_fills (
+                    fill_id TEXT PRIMARY KEY,
+                    order_intent_id TEXT NOT NULL,
+                    order_no TEXT NOT NULL,
+                    account_id TEXT NOT NULL DEFAULT 'PRIMARY',
+                    symbol TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    exchange TEXT NOT NULL DEFAULT 'NSE',
+                    product TEXT NOT NULL DEFAULT 'I',
+                    previous_cumulative_qty INTEGER NOT NULL,
+                    cumulative_filled_qty INTEGER NOT NULL,
+                    delta_qty INTEGER NOT NULL,
+                    previous_cumulative_avg_price REAL NOT NULL,
+                    cumulative_avg_price REAL NOT NULL,
+                    previous_cumulative_value REAL NOT NULL,
+                    cumulative_value REAL NOT NULL,
+                    delta_value REAL NOT NULL,
+                    effective_fill_price REAL NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    broker_client_id TEXT DEFAULT NULL,
+                    identity_verified INTEGER NOT NULL DEFAULT 0,
+                    identity_evidence_source TEXT DEFAULT NULL,
+                    UNIQUE (order_no, cumulative_filled_qty)
+                )
+            """)
+            # Additive, idempotent migration for databases created before durable
+            # broker identity evidence was introduced. Existing rows intentionally
+            # remain unverified (NULL / 0 / NULL).
+            c.execute("PRAGMA table_info(order_fills)")
+            fill_cols = {row[1] for row in c.fetchall()}
+            if "broker_client_id" not in fill_cols:
+                c.execute("ALTER TABLE order_fills ADD COLUMN broker_client_id TEXT DEFAULT NULL")
+            if "identity_verified" not in fill_cols:
+                c.execute("ALTER TABLE order_fills ADD COLUMN identity_verified INTEGER NOT NULL DEFAULT 0")
+            if "identity_evidence_source" not in fill_cols:
+                c.execute("ALTER TABLE order_fills ADD COLUMN identity_evidence_source TEXT DEFAULT NULL")
+            c.execute("""
+                CREATE INDEX IF NOT EXISTS idx_order_fills_order_no 
+                ON order_fills (order_no);
+            """)
+            c.execute("""
+                CREATE INDEX IF NOT EXISTS idx_order_fills_order_intent_id 
+                ON order_fills (order_intent_id);
+            """)
+            c.execute("""
+                CREATE INDEX IF NOT EXISTS idx_order_fills_symbol 
+                ON order_fills (symbol);
+            """)
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS position_fill_applications (
+                    application_id TEXT PRIMARY KEY,
+                    fill_id TEXT NOT NULL UNIQUE,
+                    order_intent_id TEXT NOT NULL,
+                    order_no TEXT NOT NULL,
+                    account_id TEXT NOT NULL DEFAULT 'PRIMARY',
+                    symbol TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    applied_qty INTEGER NOT NULL,
+                    effective_fill_price REAL NOT NULL,
+                    realized_pnl REAL NOT NULL DEFAULT 0.0,
+                    post_qty INTEGER NOT NULL,
+                    post_entry_price REAL NOT NULL,
+                    accounting_status TEXT NOT NULL,
+                    metadata_status TEXT NOT NULL,
+                    pnl_attribution_status TEXT NOT NULL DEFAULT 'EXECUTION_DATE_UNVERIFIED',
+                    observed_at TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                )
+            """)
+            c.execute("""
+                CREATE INDEX IF NOT EXISTS idx_pfa_symbol 
+                ON position_fill_applications (symbol);
+            """)
+            c.execute("""
+                CREATE INDEX IF NOT EXISTS idx_pfa_order_no 
+                ON position_fill_applications (order_no);
+            """)
+            c.execute("""
+                CREATE INDEX IF NOT EXISTS idx_pfa_order_intent_id 
+                ON position_fill_applications (order_intent_id);
+            """)
+            conn.commit()
+        finally:
+            conn.close()
 
     def _load_today_from_db(self):
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = self._get_connection(timeout=5.0)
             conn.row_factory = sqlite3.Row
             c = conn.cursor()
 
             c.execute("SELECT * FROM daily_state WHERE trade_date = ?", (self._today,))
             row = c.fetchone()
             if row:
-                self.daily_realized_pnl  = float(row["realized_pnl"])
-                self.orders_today        = int(row["orders_count"])
-                self.consecutive_losses  = int(row["consecutive_losses"])
+                row_keys = set(row.keys())
+                self.daily_realized_pnl  = float(row["realized_pnl"] or 0.0)
+                self.orders_today        = int(row["orders_count"] or 0)
+                self.consecutive_losses  = int(row["consecutive_losses"] or 0)
                 self.kill_switch         = bool(row["kill_switch"])
                 self.auto_trading        = bool(row["auto_trading"])
+                if "kill_switch_episode" in row_keys:
+                    self._kill_switch_episode = int(row["kill_switch_episode"] or 0)
+                if "daily_loss_halted" in row_keys:
+                    self._daily_loss_halted = bool(row["daily_loss_halted"] or 0)
+                if "daily_loss_episode" in row_keys:
+                    self._daily_loss_episode = int(row["daily_loss_episode"] or 0)
+                if "consec_loss_halted" in row_keys:
+                    self._consec_loss_halted = bool(row["consec_loss_halted"] or 0)
+                if "consec_loss_episode" in row_keys:
+                    self._consec_loss_episode = int(row["consec_loss_episode"] or 0)
 
-            c.execute("SELECT * FROM open_positions WHERE trade_date = ?", (self._today,))
+            c.execute("SELECT * FROM open_positions")
             for r in c.fetchall():
                 self.open_positions[r["symbol"]] = {
                     "qty":         int(r["qty"]),
                     "entry_price": float(r["entry_price"]),
-                    "stop_loss":   float(r["stop_loss"]),
-                    "sector":      r["sector"],
-                    "product":     r["product"],
+                    "stop_loss":   float(r["stop_loss"]) if r["stop_loss"] is not None else 0.0,
+                    "sector":      r["sector"] or "GENERAL",
+                    "product":     r["product"] or "I",
+                    "trade_date":  r["trade_date"],
                 }
             conn.close()
         except Exception as e:
             logger.warning(f"DailyRiskTracker could not load from DB: {e}")
+        finally:
+            self._apply_kill_switch_fault_marker_on_startup()
 
-    def _persist_daily_state(self):
+    def _write_kill_switch_fault_marker(self, *, trade_date: str, reason: str) -> bool:
+        """Atomically persists an independent kill-switch persistence fault marker outside SQLite."""
+        if not self._kill_switch_fault_path:
+            logger.critical(
+                "CRITICAL: Kill-switch persistence failed on in-memory DB; durable restart recovery unavailable."
+            )
+            return False
+        tmp_path = f"{self._kill_switch_fault_path}.{uuid.uuid4().hex}.tmp"
+        payload = {
+            "kill_switch": True,
+            "auto_trading": False,
+            "trade_date": trade_date,
+            "reason": reason,
+            "recorded_at": datetime.now(IST_TZ).isoformat(),
+        }
         try:
-            conn = sqlite3.connect(self.db_path)
+            parent = os.path.dirname(self._kill_switch_fault_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self._kill_switch_fault_path)
+            return True
+        except Exception as marker_err:
+            logger.critical(
+                f"CRITICAL: Failed to write independent kill-switch fault marker ({type(marker_err).__name__}); "
+                "restart durability cannot be guaranteed."
+            )
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+            return False
+
+    def _read_kill_switch_fault_marker(self) -> Optional[Dict[str, Any]]:
+        """Reads the independent kill-switch fault marker if present; fails closed on corrupt markers."""
+        if not self._kill_switch_fault_path or not os.path.exists(self._kill_switch_fault_path):
+            return None
+        try:
+            with open(self._kill_switch_fault_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+            return {"kill_switch": True, "reason": "non_dict_fault_marker"}
+        except Exception as read_err:
+            logger.critical(f"Kill-switch fault marker present but unreadable ({type(read_err).__name__}); failing closed.")
+            return {"kill_switch": True, "reason": "unreadable_fault_marker"}
+
+    def _clear_kill_switch_fault_marker(self) -> bool:
+        """Removes the independent fault marker only after primary DB persistence succeeds."""
+        if not self._kill_switch_fault_path or not os.path.exists(self._kill_switch_fault_path):
+            return True
+        try:
+            os.remove(self._kill_switch_fault_path)
+            return True
+        except Exception as rm_err:
+            logger.error(f"Failed to remove kill-switch fault marker ({type(rm_err).__name__}).")
+            return False
+
+    def _apply_kill_switch_fault_marker_on_startup(self) -> None:
+        """Forces fail-closed kill-switch state if an unresolved persistence fault marker exists on disk."""
+        marker = self._read_kill_switch_fault_marker()
+        if marker is not None:
+            self._persistence_fault_unresolved = True
+            self.kill_switch = True
+            self.auto_trading = False
+            logger.critical(
+                "🔴 Unresolved kill-switch persistence fault marker detected on startup; "
+                "forcing fail-closed kill_switch=True until authorized reconciliation."
+            )
+
+    def has_unresolved_persistence_fault(self) -> bool:
+        with self._lock:
+            return bool(self._persistence_fault_unresolved)
+
+    def _persist_daily_state(self) -> bool:
+        try:
+            conn = self._get_connection(timeout=5.0)
             c = conn.cursor()
             c.execute("""
                 INSERT OR REPLACE INTO daily_state
-                (trade_date, realized_pnl, orders_count, consecutive_losses, kill_switch, auto_trading)
-                VALUES (?, ?, ?, ?, ?, ?)
+                (
+                    trade_date,
+                    realized_pnl,
+                    orders_count,
+                    consecutive_losses,
+                    kill_switch,
+                    auto_trading,
+                    kill_switch_episode,
+                    daily_loss_halted,
+                    daily_loss_episode,
+                    consec_loss_halted,
+                    consec_loss_episode
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 self._today,
                 self.daily_realized_pnl,
@@ -259,70 +713,366 @@ class DailyRiskTracker:
                 self.consecutive_losses,
                 int(self.kill_switch),
                 int(self.auto_trading),
+                int(self._kill_switch_episode),
+                int(self._daily_loss_halted),
+                int(self._daily_loss_episode),
+                int(self._consec_loss_halted),
+                int(self._consec_loss_episode),
             ))
             conn.commit()
             conn.close()
+            return True
         except Exception as e:
             logger.error(f"Failed to persist daily risk state: {e}")
+            return False
+
+    @staticmethod
+    def _get_current_ist_date() -> str:
+        """Returns the current Asia/Kolkata calendar date string (YYYY-MM-DD)."""
+        return _current_ist_date_str()
+
+    def _ensure_current_trading_date_locked(self) -> bool:
+        """
+        Checks whether the Asia/Kolkata calendar date has changed while holding self._lock.
+        If changed, atomically initializes/loads the new day's daily_state row in SQLite
+        while preserving historical daily_state rows, open_positions, pending_orders,
+        order_fills, position_fill_applications, kill_switch, and auto_trading.
+        Updates in-memory state strictly AFTER SQLite COMMIT succeeds.
+        Returns True if a rollover occurred, False otherwise.
+        """
+        current_date = self._get_current_ist_date()
+        if current_date == self._today:
+            return False
+
+        conn = self._get_connection(timeout=10.0)
+        conn.isolation_level = None
+        conn.row_factory = sqlite3.Row
+        c = conn.cursor()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("SELECT * FROM daily_state WHERE trade_date = ?", (current_date,))
+            row = c.fetchone()
+            if row is not None:
+                row_keys = set(row.keys())
+                new_pnl = float(row["realized_pnl"] or 0.0)
+                new_orders = int(row["orders_count"] or 0)
+                new_consec = int(row["consecutive_losses"] or 0)
+                new_kill_switch = bool(row["kill_switch"]) or self.kill_switch
+                new_auto_trading = bool(row["auto_trading"]) and self.auto_trading
+                new_ks_ep = int(row["kill_switch_episode"] or 0) if "kill_switch_episode" in row_keys else 0
+                new_dl_halted = bool(row["daily_loss_halted"] or 0) if "daily_loss_halted" in row_keys else False
+                new_dl_ep = int(row["daily_loss_episode"] or 0) if "daily_loss_episode" in row_keys else 0
+                new_cl_halted = bool(row["consec_loss_halted"] or 0) if "consec_loss_halted" in row_keys else False
+                new_cl_ep = int(row["consec_loss_episode"] or 0) if "consec_loss_episode" in row_keys else 0
+                if new_kill_switch != bool(row["kill_switch"]) or new_auto_trading != bool(row["auto_trading"]):
+                    c.execute("""
+                        UPDATE daily_state
+                        SET kill_switch = ?, auto_trading = ?
+                        WHERE trade_date = ?
+                    """, (int(new_kill_switch), int(new_auto_trading), current_date))
+            else:
+                new_pnl = 0.0
+                new_orders = 0
+                new_consec = 0
+                new_kill_switch = self.kill_switch
+                new_auto_trading = self.auto_trading
+                new_ks_ep = 0
+                new_dl_halted = False
+                new_dl_ep = 0
+                new_cl_halted = False
+                new_cl_ep = 0
+                c.execute("""
+                    INSERT INTO daily_state
+                    (
+                        trade_date,
+                        realized_pnl,
+                        orders_count,
+                        consecutive_losses,
+                        kill_switch,
+                        auto_trading,
+                        kill_switch_episode,
+                        daily_loss_halted,
+                        daily_loss_episode,
+                        consec_loss_halted,
+                        consec_loss_episode
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    current_date,
+                    new_pnl,
+                    new_orders,
+                    new_consec,
+                    int(new_kill_switch),
+                    int(new_auto_trading),
+                    new_ks_ep,
+                    int(new_dl_halted),
+                    new_dl_ep,
+                    int(new_cl_halted),
+                    new_cl_ep,
+                ))
+            c.execute("COMMIT")
+
+            # Strictly update in-memory state only after COMMIT succeeds
+            self._today = current_date
+            self.daily_realized_pnl = new_pnl
+            self.orders_today = new_orders
+            self.consecutive_losses = new_consec
+            self.kill_switch = new_kill_switch
+            self.auto_trading = new_auto_trading
+            self._kill_switch_episode = new_ks_ep
+            self._daily_loss_halted = new_dl_halted
+            self._daily_loss_episode = new_dl_ep
+            self._consec_loss_halted = new_cl_halted
+            self._consec_loss_episode = new_cl_ep
+            return True
+        except Exception:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
     # ── Public API ────────────────────────────────────────────────────────────
 
     def register_order_attempt(self, symbol: str, action: str, qty: int, price: float):
         with self._lock:
+            self._ensure_current_trading_date_locked()
             self.orders_today += 1
             self._persist_daily_state()
 
     def register_order_executed(self, symbol: str, action: str, qty: int,
                                  price: float, sl: float = 0.0,
                                  sector: str = "GENERAL", product: str = "I"):
-        """Called after a live order is successfully placed."""
+        """
+        DEPRECATED legacy compatibility method for isolated fixture/unit-test setup.
+        This method is NOT a broker order submission or fill-reconciliation API.
+        Verified broker fills must use reserve_order_intent() -> record_fill() -> apply_fill_to_position().
+
+        Limitation: Because this legacy signature has no unique broker fill_id or
+        order_intent_id, repeated partial SELL calls cannot be deduplicated idempotently.
+        """
+        warnings.warn(
+            "DailyRiskTracker.register_order_executed() is deprecated and retained only for "
+            "isolated legacy fixture/compatibility tests. Verified broker fills must use "
+            "reserve_order_intent() -> record_fill() -> apply_fill_to_position().",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        logger.warning(
+            "Deprecated legacy method DailyRiskTracker.register_order_executed() invoked; "
+            "verified broker fills must use the modern execution/reconciliation lifecycle."
+        )
+
+        if not symbol or not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError("Invalid symbol for register_order_executed().")
+        sym_clean = symbol.strip().upper()
+
+        act_clean = str(action or "").strip().upper()
+        if act_clean not in ("BUY", "SELL"):
+            raise ValueError(f"Invalid action '{action}' for register_order_executed(). Must be 'BUY' or 'SELL'.")
+
+        if qty is None or isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
+            raise ValueError(f"Invalid quantity {qty!r} for register_order_executed(). Must be a positive integer.")
+
+        if price is None or isinstance(price, bool):
+            raise ValueError(f"Invalid price {price!r} for register_order_executed().")
+        try:
+            price_f = float(price)
+        except (ValueError, TypeError):
+            raise ValueError(f"Invalid price {price!r} for register_order_executed().")
+        if math.isnan(price_f) or math.isinf(price_f) or price_f <= 0.0:
+            raise ValueError(f"Invalid price {price!r} for register_order_executed(). Must be finite and > 0.")
+
+        if sl is None or isinstance(sl, bool):
+            raise ValueError(f"Invalid stop_loss {sl!r} for register_order_executed().")
+        try:
+            sl_f = float(sl)
+        except (ValueError, TypeError):
+            raise ValueError(f"Invalid stop_loss {sl!r} for register_order_executed().")
+        if math.isnan(sl_f) or math.isinf(sl_f) or sl_f < 0.0:
+            raise ValueError(f"Invalid stop_loss {sl!r} for register_order_executed(). Must be finite and >= 0.")
+
+        if not isinstance(product, str) or not product.strip():
+            raise ValueError(f"Missing or invalid product metadata {product!r} for register_order_executed().")
+        prod_clean = product.strip().upper()
+        if prod_clean not in ("I", "C"):
+            raise ValueError(f"Unsupported product '{prod_clean}' for register_order_executed(). Must be 'I' or 'C'.")
+
+        sector_clean = sector.strip().upper() if isinstance(sector, str) and sector.strip() else "GENERAL"
+
         with self._lock:
+            self._ensure_current_trading_date_locked()
             eid = f"EVT-{uuid.uuid4().hex[:10].upper()}"
-            if action.upper() == "BUY":
-                self.open_positions[symbol] = {
-                    "qty": qty,
-                    "entry_price": price,
-                    "stop_loss": sl,
-                    "sector": sector,
-                    "product": product,
-                }
-                # Persist position
-                try:
-                    conn = sqlite3.connect(self.db_path)
-                    c = conn.cursor()
+            conn = self._get_connection(timeout=10.0)
+            conn.isolation_level = None
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                active_placeholders = ",".join(f"'{s}'" for s in ACTIVE_PENDING_STATES)
+
+                if act_clean == "BUY":
+                    c.execute("SELECT qty, product FROM open_positions WHERE symbol = ?", (sym_clean,))
+                    existing_db = c.fetchone()
+                    if existing_db is not None or sym_clean in self.open_positions:
+                        c.execute("ROLLBACK")
+                        raise DuplicatePendingOrderError(
+                            f"Cannot register BUY for {sym_clean}: open position already exists."
+                        )
+
+                    c.execute(f"""
+                        SELECT order_intent_id, order_no, status
+                        FROM pending_orders
+                        WHERE symbol = ? AND status IN ({active_placeholders})
+                        LIMIT 1
+                    """, (sym_clean,))
+                    active_pending = c.fetchone()
+                    if active_pending is not None:
+                        c.execute("ROLLBACK")
+                        raise DuplicatePendingOrderError(
+                            f"Cannot register BUY for {sym_clean}: active pending order "
+                            f"({active_pending['order_no'] or active_pending['order_intent_id']}) exists."
+                        )
+
                     c.execute("""
-                        INSERT OR REPLACE INTO open_positions
+                        INSERT INTO open_positions
                         (symbol, trade_date, qty, entry_price, stop_loss, sector, product)
                         VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """, (symbol, self._today, qty, price, sl, sector, product))
-                    conn.commit()
-                    conn.close()
-                except Exception as e:
-                    logger.error(f"Failed to persist open position: {e}")
+                    """, (sym_clean, self._today, qty, price_f, sl_f, sector_clean, prod_clean))
 
-            elif action.upper() == "SELL" and symbol in self.open_positions:
-                pos = self.open_positions.pop(symbol, {})
-                pnl = (price - pos.get("entry_price", price)) * qty
-                self.daily_realized_pnl += pnl
-                if pnl < 0:
-                    self.consecutive_losses += 1
-                else:
-                    self.consecutive_losses = 0
-                try:
-                    conn = sqlite3.connect(self.db_path)
-                    c = conn.cursor()
-                    c.execute("DELETE FROM open_positions WHERE symbol = ?", (symbol,))
+                    c.execute("""
+                        INSERT OR REPLACE INTO daily_state
+                        (trade_date, realized_pnl, orders_count, consecutive_losses, kill_switch, auto_trading)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (
+                        self._today,
+                        self.daily_realized_pnl,
+                        self.orders_today,
+                        self.consecutive_losses,
+                        int(self.kill_switch),
+                        int(self.auto_trading),
+                    ))
+                    c.execute("COMMIT")
+
+                    self.open_positions[sym_clean] = {
+                        "qty": qty,
+                        "entry_price": price_f,
+                        "stop_loss": sl_f,
+                        "sector": sector_clean,
+                        "product": prod_clean,
+                        "trade_date": self._today,
+                    }
+
+                else:  # SELL
+                    c.execute("SELECT * FROM open_positions WHERE symbol = ?", (sym_clean,))
+                    existing_db = c.fetchone()
+                    if existing_db is None:
+                        c.execute("ROLLBACK")
+                        raise InsufficientPositionError(
+                            f"Cannot register SELL for {sym_clean}: no confirmed open position exists."
+                        )
+
+                    held_qty = int(existing_db["qty"] or 0)
+                    if held_qty <= 0:
+                        c.execute("ROLLBACK")
+                        raise InsufficientPositionError(
+                            f"Cannot register SELL for {sym_clean}: held quantity ({held_qty}) is non-positive."
+                        )
+
+                    raw_pos_prod = existing_db["product"]
+                    if not isinstance(raw_pos_prod, str) or not raw_pos_prod.strip():
+                        c.execute("ROLLBACK")
+                        raise ValueError(
+                            f"Cannot register SELL for {sym_clean}: existing position is missing product metadata."
+                        )
+                    pos_prod = raw_pos_prod.strip().upper()
+                    if prod_clean != pos_prod:
+                        c.execute("ROLLBACK")
+                        raise ValueError(
+                            f"Cannot register SELL for {sym_clean}: product mismatch "
+                            f"(SELL '{prod_clean}' != position '{pos_prod}')."
+                        )
+
+                    c.execute(f"""
+                        SELECT COALESCE(SUM(remaining_qty), 0) AS reserved_qty
+                        FROM pending_orders
+                        WHERE symbol = ? AND action = 'SELL' AND status IN ({active_placeholders})
+                    """, (sym_clean,))
+                    res_row = c.fetchone()
+                    reserved_sell_qty = int(res_row["reserved_qty"]) if res_row else 0
+                    available_qty = held_qty - reserved_sell_qty
+                    if qty > available_qty:
+                        c.execute("ROLLBACK")
+                        raise InsufficientPositionError(
+                            f"Cannot register SELL for {sym_clean}: requested qty {qty} exceeds "
+                            f"available qty {max(0, available_qty)} ({held_qty} held - {reserved_sell_qty} reserved)."
+                        )
+
+                    entry_price = float(existing_db["entry_price"])
+                    d_pnl = Decimal(str(qty)) * (Decimal(str(price_f)) - Decimal(str(entry_price)))
+                    pnl = float(d_pnl)
+                    new_qty = held_qty - qty
+                    new_daily_pnl = self.daily_realized_pnl + pnl
+                    new_consecutive_losses = (self.consecutive_losses + 1) if pnl < 0 else 0
+
+                    if new_qty == 0:
+                        c.execute("DELETE FROM open_positions WHERE symbol = ?", (sym_clean,))
+                    else:
+                        c.execute("UPDATE open_positions SET qty = ? WHERE symbol = ?", (new_qty, sym_clean))
+
                     c.execute("""
                         INSERT INTO order_events (event_id, trade_date, timestamp, symbol, action, quantity, price, result, pnl)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, (eid, self._today, datetime.now().isoformat(), symbol, action, qty, price,
-                          "WIN" if pnl >= 0 else "LOSS", round(pnl, 2)))
-                    conn.commit()
-                    conn.close()
-                except Exception as e:
-                    logger.error(f"Failed to record exit event: {e}")
+                    """, (
+                        eid,
+                        self._today,
+                        datetime.now().isoformat(),
+                        sym_clean,
+                        act_clean,
+                        qty,
+                        price_f,
+                        "WIN" if pnl >= 0 else "LOSS",
+                        round(pnl, 2),
+                    ))
+                    c.execute("""
+                        INSERT OR REPLACE INTO daily_state
+                        (trade_date, realized_pnl, orders_count, consecutive_losses, kill_switch, auto_trading)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (
+                        self._today,
+                        new_daily_pnl,
+                        self.orders_today,
+                        new_consecutive_losses,
+                        int(self.kill_switch),
+                        int(self.auto_trading),
+                    ))
+                    c.execute("COMMIT")
 
-            self._persist_daily_state()
+                    self.daily_realized_pnl = new_daily_pnl
+                    self.consecutive_losses = new_consecutive_losses
+                    if new_qty == 0:
+                        self.open_positions.pop(sym_clean, None)
+                    elif sym_clean in self.open_positions:
+                        self.open_positions[sym_clean]["qty"] = new_qty
+                    else:
+                        self.open_positions[sym_clean] = {
+                            "qty": new_qty,
+                            "entry_price": entry_price,
+                            "stop_loss": float(existing_db["stop_loss"]) if existing_db["stop_loss"] is not None else 0.0,
+                            "sector": existing_db["sector"] or "GENERAL",
+                            "product": pos_prod,
+                            "trade_date": existing_db["trade_date"],
+                        }
+            except Exception:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
 
     def make_dedup_key(self, symbol: str, action: str, qty: int, price: float) -> str:
         rounded_price = round(price, 1)
@@ -334,36 +1084,386 @@ class DailyRiskTracker:
             return key in self.pending_order_keys
 
     def lock_order(self, symbol: str, action: str, qty: int, price: float) -> str:
+        """
+        Atomically checks and acquires an execution deduplication lock for the order.
+        Guarantees intra-process thread safety via self._lock.
+        Raises DuplicateOrderLockError if a lock for the same dedup key is already pending.
+        Returns an ownership-bound lock token of format '{key}::{owner_token}'.
+        Note: For multi-worker deployments, a distributed lock (e.g. Redis) would be required.
+        """
+        key = self.make_dedup_key(symbol, action, qty, price)
         with self._lock:
-            key = self.make_dedup_key(symbol, action, qty, price)
+            if key in self.pending_order_keys:
+                raise DuplicateOrderLockError(
+                    f"Duplicate order lock rejected: Order '{key}' is already pending execution."
+                )
+            owner_token = uuid.uuid4().hex
+            lock_token = f"{key}::{owner_token}"
+            current_t = threading.current_thread()
+            self._active_locks[key] = ActiveOrderLock(
+                key=key,
+                owner_token=owner_token,
+                thread=current_t,
+                thread_id=threading.get_ident(),
+                created_at=datetime.now().timestamp(),
+                is_executing=True,
+            )
             self.pending_order_keys.add(key)
-            return key
+            return lock_token
 
-    def release_order_lock(self, key: str):
+    def release_order_lock(self, lock_identifier: str) -> bool:
+        """
+        Safely releases the pending deduplication lock for the given lock token or key.
+        Requires the owner token returned by lock_order() to prevent accidental release
+        of another request's active lock.
+        Handles None, empty strings, and non-existent keys gracefully without error.
+        Returns True if the lock was released, False otherwise.
+        """
+        if not lock_identifier or not isinstance(lock_identifier, str):
+            return False
+
         with self._lock:
+            if "::" in lock_identifier:
+                key, token = lock_identifier.split("::", 1)
+            else:
+                key, token = lock_identifier, None
+
+            lock_info = self._active_locks.get(key)
+            if not lock_info:
+                # Key is not in active locks; ensure cleaned from pending_order_keys
+                self.pending_order_keys.discard(key)
+                return False
+
+            # Lock ownership validation:
+            # If an owner_token is registered on the active lock, caller must provide matching token.
+            # A failed duplicate acquisition or foreign caller with only the bare key cannot release.
+            if lock_info.owner_token:
+                if token != lock_info.owner_token:
+                    logger.warning(
+                        f"Lock release rejected for '{key}': owner token mismatch "
+                        f"(provided: {token!r}, active: {lock_info.owner_token!r})."
+                    )
+                    return False
+
+            self._active_locks.pop(key, None)
             self.pending_order_keys.discard(key)
+            return True
+
+    def _is_lock_protected(self, lock_info: 'ActiveOrderLock') -> bool:
+        """
+        Shared predicate: returns True when an ActiveOrderLock must NOT be cleared.
+
+        A lock is protected when any of:
+          1. is_executing is True AND the owner thread is alive (or thread ref is None).
+          2. explicit_protect is True.
+
+        IMPORTANT: Callers MUST already hold self._lock. This method does NOT
+        acquire it to avoid nested acquisition on the non-reentrant threading.Lock.
+        """
+        if getattr(lock_info, "explicit_protect", False):
+            return True
+        if lock_info.is_executing:
+            is_live_thread = lock_info.thread is None or lock_info.thread.is_alive()
+            if is_live_thread:
+                return True
+        return False
+
+    def clear_pending_locks(self) -> int:
+        """
+        Safely clears non-executing or orphan pending order locks within self._lock.
+        Active execution locks currently held by running threads are protected
+        from cancellation regardless of which thread calls this method.
+        Returns the number of cancelled locks.
+        """
+        with self._lock:
+            keys_to_clear = []
+
+            for key in list(self.pending_order_keys):
+                lock_info = self._active_locks.get(key)
+                if lock_info is not None and self._is_lock_protected(lock_info):
+                    continue
+
+                keys_to_clear.append(key)
+
+            for key in keys_to_clear:
+                self._active_locks.pop(key, None)
+                self.pending_order_keys.discard(key)
+
+            return len(keys_to_clear)
+
+    def _cancel_pending_for_kill_switch(self) -> int:
+        """
+        Cancels pending order locks during Kill Switch activation inside self._lock.
+        Active execution locks are protected using the same invariant as
+        clear_pending_locks() to prevent duplicate order execution races,
+        regardless of which thread calls this method.
+        Returns the number of cancelled locks.
+        """
+        with self._lock:
+            keys_to_clear = []
+            for key in list(self.pending_order_keys):
+                lock_info = self._active_locks.get(key)
+                if lock_info is not None and self._is_lock_protected(lock_info):
+                    continue
+                keys_to_clear.append(key)
+            for key in keys_to_clear:
+                self._active_locks.pop(key, None)
+                self.pending_order_keys.discard(key)
+            return len(keys_to_clear)
+
+    def protect_lock(self, key_or_token: str, protect: bool = True):
+        """Helper to explicitly mark a lock as protected/executing (e.g. for test simulation)."""
+        key = key_or_token.split("::", 1)[0] if "::" in key_or_token else key_or_token
+        with self._lock:
+            if key in self._active_locks:
+                self._active_locks[key].explicit_protect = protect
+
+    @contextmanager
+    def order_dispatch_guard(self, lock_token: str):
+        """
+        Dedicated synchronization gate that serializes live broker order dispatch
+        with Kill Switch state transitions.
+
+        Lock Order:
+          1. self._dispatch_gate (outer, held across protected yield section)
+          2. self._lock (inner, short-lived for state inspection only, released before yield)
+
+        Guarantees:
+          - Rejects dispatch if lock_token is missing, invalid, or released.
+          - Rejects dispatch if Kill Switch is active.
+          - Rejects dispatch if lock owner token does not match.
+          - Rejects dispatch if lock is marked non-executing / idle or owner thread is dead.
+          - Releases self._lock BEFORE yielding to caller.
+          - Holds self._dispatch_gate across the entire caller yield block.
+          - Releases self._dispatch_gate reliably on normal completion and all exceptions.
+        """
+        self._dispatch_gate.acquire()
+        try:
+            with self._lock:
+                if not lock_token or not isinstance(lock_token, str) or "::" not in lock_token:
+                    raise OrderDispatchBlockedError(
+                        f"Order dispatch blocked: Invalid or malformed lock token ({lock_token!r})."
+                    )
+
+                key, token = lock_token.split("::", 1)
+
+                if self.kill_switch:
+                    raise OrderDispatchBlockedError(
+                        "🔴 Order dispatch blocked: Kill Switch is ACTIVE."
+                    )
+
+                lock_info = self._active_locks.get(key)
+                if not lock_info or key not in self.pending_order_keys:
+                    raise OrderDispatchBlockedError(
+                        f"Order dispatch blocked: Deduplication lock '{key}' not found or already released."
+                    )
+
+                if lock_info.owner_token != token:
+                    raise OrderDispatchBlockedError(
+                        f"Order dispatch blocked: Owner token mismatch for lock '{key}'."
+                    )
+
+                if not lock_info.is_executing:
+                    raise OrderDispatchBlockedError(
+                        f"Order dispatch blocked: Lock '{key}' is marked non-executing / idle."
+                    )
+
+                if lock_info.thread is not None and not lock_info.thread.is_alive():
+                    raise OrderDispatchBlockedError(
+                        f"Order dispatch blocked: Owner thread for lock '{key}' has terminated."
+                    )
+
+            # self._lock is now released before yielding
+            # self._dispatch_gate remains held across the yield section
+            yield
+        finally:
+            self._dispatch_gate.release()
+
+    @contextmanager
+    def protective_exit_dispatch_guard(self, lock_token: str, symbol: str, quantity: int):
+        """
+        Dedicated dispatch guard for verified risk-reducing protective SELL exits.
+        Serializes with Kill Switch transitions via self._dispatch_gate while
+        allowing confirmed long-position reductions even when kill_switch is ACTIVE.
+        Never disables kill_switch or re-enables auto_trading.
+        """
+        self._dispatch_gate.acquire()
+        try:
+            sym_clean = str(symbol or "").strip().upper()
+            if not sym_clean or not isinstance(quantity, int) or isinstance(quantity, bool) or quantity <= 0:
+                raise OrderDispatchBlockedError(
+                    f"Protective exit dispatch blocked: invalid symbol ({symbol!r}) or quantity ({quantity!r})."
+                )
+
+            with self._lock:
+                if not lock_token or not isinstance(lock_token, str) or "::" not in lock_token:
+                    raise OrderDispatchBlockedError(
+                        f"Protective exit dispatch blocked: Invalid or malformed lock token ({lock_token!r})."
+                    )
+
+                key, token = lock_token.split("::", 1)
+                lock_info = self._active_locks.get(key)
+                if not lock_info or key not in self.pending_order_keys:
+                    raise OrderDispatchBlockedError(
+                        f"Protective exit dispatch blocked: Deduplication lock '{key}' not found or already released."
+                    )
+
+                if lock_info.owner_token != token:
+                    raise OrderDispatchBlockedError(
+                        f"Protective exit dispatch blocked: Owner token mismatch for lock '{key}'."
+                    )
+
+                if not lock_info.is_executing:
+                    raise OrderDispatchBlockedError(
+                        f"Protective exit dispatch blocked: Lock '{key}' is marked non-executing / idle."
+                    )
+
+                if lock_info.thread is not None and not lock_info.thread.is_alive():
+                    raise OrderDispatchBlockedError(
+                        f"Protective exit dispatch blocked: Owner thread for lock '{key}' has terminated."
+                    )
+
+                confirmed_pos = self.open_positions.get(sym_clean)
+                confirmed_qty = int(confirmed_pos.get("qty", 0)) if confirmed_pos else 0
+                if confirmed_qty <= 0 or quantity > confirmed_qty:
+                    raise OrderDispatchBlockedError(
+                        f"Protective exit dispatch blocked: requested qty {quantity} exceeds confirmed long qty {confirmed_qty} for {sym_clean}."
+                    )
+
+            yield
+        finally:
+            self._dispatch_gate.release()
 
     def activate_kill_switch(self):
+        should_publish = False
+        trading_day = None
+        episode_num = 0
+        with self._dispatch_gate:
+            with self._lock:
+                self._ensure_current_trading_date_locked()
+                was_active = bool(self.kill_switch)
+                prev_ep = self._kill_switch_episode
+                self.kill_switch = True
+                self.auto_trading = False
+                if not was_active:
+                    self._kill_switch_episode += 1
+                persisted_ok = self._persist_daily_state()
+                logger.critical("🔴 KILL SWITCH ACTIVATED — All trading halted.")
+                if not was_active:
+                    if persisted_ok:
+                        should_publish = True
+                        trading_day = self._today
+                        episode_num = self._kill_switch_episode
+                    else:
+                        self._kill_switch_episode = prev_ep
+                if not persisted_ok:
+                    self._persistence_fault_unresolved = True
+                    self._write_kill_switch_fault_marker(
+                        trade_date=self._today,
+                        reason="kill_switch_persist_failed",
+                    )
+        if should_publish and trading_day:
+            _publish_risk_alert(
+                signal="KILL_SWITCH_ACTIVE",
+                symbol="PORTFOLIO",
+                event_id=f"risk:KILL_SWITCH_ACTIVE:PORTFOLIO:{trading_day}:ep{episode_num}",
+                timestamp=datetime.now(IST_TZ).isoformat(),
+            )
+
+    def claim_daily_loss_episode(self, breached: bool, trading_day: Optional[str] = None) -> Optional[str]:
+        """Tracks daily-loss halt episodes under lock and persists state; returns deterministic event_id once per episode."""
         with self._lock:
-            self.kill_switch = True
-            self.auto_trading = False
-            self._persist_daily_state()
-            logger.critical("🔴 KILL SWITCH ACTIVATED — All trading halted.")
+            self._ensure_current_trading_date_locked()
+            if not breached:
+                if self._daily_loss_halted:
+                    self._daily_loss_halted = False
+                    self._persist_daily_state()
+                return None
+            if self._daily_loss_halted:
+                return None
+            prev_ep = self._daily_loss_episode
+            self._daily_loss_halted = True
+            self._daily_loss_episode += 1
+            if not self._persist_daily_state():
+                self._daily_loss_halted = False
+                self._daily_loss_episode = prev_ep
+                return None
+            day_str = trading_day or self._today
+            return f"risk:DAILY_LOSS_LIMIT:PORTFOLIO:{day_str}:ep{self._daily_loss_episode}"
+
+    def claim_consecutive_loss_episode(self, breached: bool, trading_day: Optional[str] = None) -> Optional[str]:
+        """Tracks consecutive-loss halt episodes under lock and persists state; returns deterministic event_id once per episode."""
+        with self._lock:
+            self._ensure_current_trading_date_locked()
+            if not breached:
+                if self._consec_loss_halted:
+                    self._consec_loss_halted = False
+                    self._persist_daily_state()
+                return None
+            if self._consec_loss_halted:
+                return None
+            prev_ep = self._consec_loss_episode
+            self._consec_loss_halted = True
+            self._consec_loss_episode += 1
+            if not self._persist_daily_state():
+                self._consec_loss_halted = False
+                self._consec_loss_episode = prev_ep
+                return None
+            day_str = trading_day or self._today
+            return f"risk:MAX_CONSECUTIVE_LOSSES:PORTFOLIO:{day_str}:ep{self._consec_loss_episode}"
 
     def deactivate_kill_switch(self):
-        with self._lock:
-            self.kill_switch = False
-            self.auto_trading = True   # re-enable trading together with kill switch reset
-            self._persist_daily_state()
-            logger.info("🟢 Kill switch deactivated. Auto trading re-enabled.")
+        with self._dispatch_gate:
+            with self._lock:
+                self._ensure_current_trading_date_locked()
+                prev_ks = self.kill_switch
+                prev_auto = self.auto_trading
+                prev_fault = self._persistence_fault_unresolved
+                self.kill_switch = False
+                self.auto_trading = True   # re-enable trading together with kill switch reset
+                if not self._persist_daily_state():
+                    self.kill_switch = True if (prev_ks or prev_fault) else prev_ks
+                    self.auto_trading = False if (prev_ks or prev_fault) else prev_auto
+                    self._persistence_fault_unresolved = True
+                    self._write_kill_switch_fault_marker(
+                        trade_date=self._today,
+                        reason="kill_switch_deactivate_persist_failed",
+                    )
+                    raise RuntimeError("Cannot deactivate kill switch: primary daily_state persistence failed.")
+                self._persistence_fault_unresolved = False
+                self._clear_kill_switch_fault_marker()
+                logger.info("🟢 Kill switch deactivated. Auto trading re-enabled.")
+
+    def reconcile_kill_switch_persistence_fault(self) -> bool:
+        """
+        Explicitly reconciles an unresolved kill-switch persistence fault by persisting
+        the protective kill_switch=True state to SQLite before clearing the fault marker.
+        """
+        with self._dispatch_gate:
+            with self._lock:
+                self._ensure_current_trading_date_locked()
+                self.kill_switch = True
+                self.auto_trading = False
+                if not self._persist_daily_state():
+                    self._persistence_fault_unresolved = True
+                    return False
+                self._persistence_fault_unresolved = False
+                self._clear_kill_switch_fault_marker()
+                logger.info("Reconciled kill-switch persistence fault with primary DB (kill_switch remains active).")
+                return True
 
     def disable_auto_trading(self):
         with self._lock:
+            self._ensure_current_trading_date_locked()
             self.auto_trading = False
             self._persist_daily_state()
 
     def enable_auto_trading(self):
         with self._lock:
+            self._ensure_current_trading_date_locked()
+            if self._persistence_fault_unresolved or self.kill_switch:
+                self.auto_trading = False
+                raise RuntimeError("Cannot enable auto trading while kill switch or persistence fault is active.")
             self.auto_trading = True
             self._persist_daily_state()
 
@@ -379,14 +1479,18 @@ class DailyRiskTracker:
         )
 
     def sector_exposure(self, sector: str) -> float:
+        if not sector:
+            return 0.0
+        sec_upper = str(sector).strip().upper()
         return sum(
             p.get("entry_price", 0.0) * p.get("qty", 0)
             for p in self.open_positions.values()
-            if p.get("sector", "").upper() == sector.upper()
+            if (p.get("sector") or "").strip().upper() == sec_upper
         )
 
     def get_snapshot(self) -> Dict[str, Any]:
         with self._lock:
+            self._ensure_current_trading_date_locked()
             return {
                 "trade_date":           self._today,
                 "daily_realized_pnl":   round(self.daily_realized_pnl, 2),
@@ -398,6 +1502,1373 @@ class DailyRiskTracker:
                 "auto_trading":         self.auto_trading,
                 "open_positions":       dict(self.open_positions),
             }
+
+    # ── Durable Pending Order API ────────────────────────────────────────────
+
+    def reserve_order_intent(
+        self,
+        symbol: str,
+        action: str,
+        quantity: int,
+        price: float,
+        order_type: str = "MARKET",
+        product: str = "I",
+        trigger_price: float = 0.0,
+        exchange: str = "NSE",
+        account_id: str = "PRIMARY",
+        order_intent_id: Optional[str] = None,
+        stop_loss: Optional[float] = None,
+        sector: Optional[str] = None,
+    ) -> str:
+        """
+        Atomically checks risk limits and reserves a durable order intent before broker dispatch.
+        Guarantees process-safe and thread-safe reservation using SQLite BEGIN IMMEDIATE and
+        partial unique index constraints.
+
+        Raises DuplicatePendingOrderError or InsufficientPositionError if reservation fails.
+        Returns the confirmed order_intent_id.
+        """
+        if not symbol or not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError("Invalid symbol for order intent reservation.")
+
+        sym_clean = symbol.strip().upper()
+        act_clean = str(action or "").strip().upper()
+        if act_clean not in ("BUY", "SELL"):
+            raise ValueError(f"Invalid order action '{action}'. Must be 'BUY' or 'SELL'.")
+
+        if quantity is None or not isinstance(quantity, int) or quantity <= 0:
+            raise ValueError(f"Invalid quantity {quantity}. Must be an integer greater than zero.")
+
+        ot_clean = str(order_type or "MARKET").strip().upper()
+        prod_clean = str(product or "I").strip().upper()
+        exch_clean = str(exchange or "NSE").strip().upper()
+        acc_clean = str(account_id or "PRIMARY").strip()
+
+        req_price = 0.0 if ot_clean == "MARKET" else float(price or 0.0)
+        trig_price = float(trigger_price or 0.0)
+
+        # Validate optional risk metadata (stop_loss, sector)
+        validated_sl: Optional[float] = None
+        if stop_loss is not None:
+            if isinstance(stop_loss, bool):
+                raise ValueError(f"Invalid stop_loss {stop_loss!r}: boolean values are not permitted.")
+            try:
+                sl_val = float(stop_loss)
+            except (ValueError, TypeError):
+                raise ValueError(f"Invalid stop_loss {stop_loss!r}: must be a numeric value.")
+            if math.isnan(sl_val) or math.isinf(sl_val) or sl_val < 0:
+                raise ValueError(f"Invalid stop_loss {stop_loss!r}: must be finite and non-negative.")
+            validated_sl = float(round(sl_val, 4))
+
+        validated_sector: Optional[str] = None
+        if sector is not None:
+            if not isinstance(sector, str) or not sector.strip():
+                raise ValueError(f"Invalid sector {sector!r}: must be a non-empty string.")
+            validated_sector = str(sector).strip().upper()
+
+        if not order_intent_id:
+            intent_id = f"INT-{uuid.uuid4().hex[:12].upper()}"
+        else:
+            intent_id = str(order_intent_id).strip()
+
+        now_iso = datetime.now().isoformat()
+
+        conn = self._get_connection(timeout=10.0)
+        conn.isolation_level = None  # Autocommit mode to allow explicit transaction control
+        c = conn.cursor()
+
+        try:
+            c.execute("BEGIN IMMEDIATE")
+
+            if act_clean == "BUY":
+                # 1. Check confirmed open position in SQLite and in-memory cache
+                c.execute("SELECT qty FROM open_positions WHERE symbol = ?", (sym_clean,))
+                pos_row = c.fetchone()
+                db_pos_qty = int(pos_row[0]) if (pos_row and pos_row[0]) else 0
+                with self._lock:
+                    mem_pos = self.open_positions.get(sym_clean)
+                    mem_pos_qty = int(mem_pos.get("qty", 0)) if mem_pos else 0
+
+                if db_pos_qty > 0 or mem_pos_qty > 0:
+                    c.execute("ROLLBACK")
+                    qty_held = max(db_pos_qty, mem_pos_qty)
+                    raise DuplicatePendingOrderError(
+                        f"Cannot reserve BUY intent for {sym_clean}: Confirmed open position already exists ({qty_held} shares)."
+                    )
+
+                # 2. Check existing active pending BUY orders in pending_orders
+                active_placeholders = ",".join(f"'{s}'" for s in ACTIVE_PENDING_STATES)
+                c.execute(f"""
+                    SELECT order_intent_id, order_no, status, remaining_qty 
+                    FROM pending_orders
+                    WHERE symbol = ? AND action = 'BUY'
+                      AND status IN ({active_placeholders})
+                """, (sym_clean,))
+                active_buy = c.fetchone()
+                if active_buy:
+                    c.execute("ROLLBACK")
+                    existing_id = active_buy[1] or active_buy[0]
+                    existing_st = active_buy[2]
+                    raise DuplicatePendingOrderError(
+                        f"Cannot reserve BUY intent for {sym_clean}: Active pending BUY order already exists "
+                        f"(id={existing_id}, status={existing_st})."
+                    )
+
+            elif act_clean == "SELL":
+                # 1. Check confirmed position quantity
+                c.execute("SELECT qty FROM open_positions WHERE symbol = ?", (sym_clean,))
+                pos_row = c.fetchone()
+                db_pos_qty = int(pos_row[0]) if (pos_row and pos_row[0]) else 0
+                with self._lock:
+                    mem_pos = self.open_positions.get(sym_clean)
+                    mem_pos_qty = int(mem_pos.get("qty", 0)) if mem_pos else 0
+
+                confirmed_qty = max(db_pos_qty, mem_pos_qty)
+
+                if confirmed_qty <= 0:
+                    # Check if there is an unfilled active BUY
+                    active_placeholders = ",".join(f"'{s}'" for s in ACTIVE_PENDING_STATES)
+                    c.execute(f"""
+                        SELECT order_intent_id, order_no, status 
+                        FROM pending_orders
+                        WHERE symbol = ? AND action = 'BUY'
+                          AND status IN ({active_placeholders})
+                    """, (sym_clean,))
+                    pending_buy = c.fetchone()
+                    c.execute("ROLLBACK")
+                    if pending_buy:
+                        p_id = pending_buy[1] or pending_buy[0]
+                        raise InsufficientPositionError(
+                            f"Cannot reserve SELL intent for {sym_clean}: BUY order ({p_id}) is still pending execution. "
+                            f"Cancel the pending BUY order instead."
+                        )
+                    else:
+                        raise InsufficientPositionError(
+                            f"Cannot reserve SELL intent for {sym_clean}: No confirmed position exists to sell."
+                        )
+
+                # 2. Check remaining quantities reserved in active pending SELL orders
+                active_placeholders = ",".join(f"'{s}'" for s in ACTIVE_PENDING_STATES)
+                c.execute(f"""
+                    SELECT COALESCE(SUM(remaining_qty), 0)
+                    FROM pending_orders
+                    WHERE symbol = ? AND action = 'SELL'
+                      AND status IN ({active_placeholders})
+                """, (sym_clean,))
+                reserved_row = c.fetchone()
+                reserved_sell_qty = int(reserved_row[0]) if reserved_row else 0
+
+                available_qty = confirmed_qty - reserved_sell_qty
+                if quantity > available_qty:
+                    c.execute("ROLLBACK")
+                    raise InsufficientPositionError(
+                        f"Cannot reserve SELL intent for {sym_clean}: Requested quantity {quantity} exceeds available quantity "
+                        f"{available_qty} ({confirmed_qty} confirmed held - {reserved_sell_qty} already reserved in pending sells)."
+                    )
+
+            # Insert reservation row in PREPARED state
+            c.execute("""
+                INSERT INTO pending_orders (
+                    order_intent_id, order_no, account_id, symbol, exchange, product,
+                    action, order_type, requested_qty, filled_qty, remaining_qty,
+                    requested_price, avg_fill_price, trigger_price, status,
+                    reconciliation_state, error_message, created_at, updated_at,
+                    stop_loss, sector
+                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, ?, 'PREPARED', 'SYNCHRONIZED', NULL, ?, ?, ?, ?)
+            """, (
+                intent_id, acc_clean, sym_clean, exch_clean, prod_clean,
+                act_clean, ot_clean, quantity, quantity, req_price,
+                trig_price, now_iso, now_iso, validated_sl, validated_sector
+            ))
+
+            c.execute("COMMIT")
+            return intent_id
+
+        except sqlite3.IntegrityError as ie:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise DuplicatePendingOrderError(
+                f"Database constraint prevented reservation for {sym_clean} ({act_clean}): {ie}"
+            ) from ie
+        except Exception:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def confirm_order_submitted(self, order_intent_id: str, order_no: str) -> bool:
+        """
+        Updates a PREPARED or SUBMITTING intent to SUBMITTED after broker returns an order_no.
+        Associates the broker order_no with the client order_intent_id atomically.
+        """
+        if not order_intent_id or not order_no:
+            return False
+
+        now_iso = datetime.now().isoformat()
+        conn = self._get_connection(timeout=10.0)
+        conn.isolation_level = None
+        c = conn.cursor()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("""
+                UPDATE pending_orders
+                SET order_no = ?, status = 'SUBMITTED', updated_at = ?
+                WHERE order_intent_id = ?
+            """, (str(order_no).strip(), now_iso, str(order_intent_id).strip()))
+            rows = c.rowcount
+            c.execute("COMMIT")
+            return rows > 0
+        except Exception as e:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            logger.error(f"Failed to confirm order submission for intent {order_intent_id}: {e}")
+            return False
+        finally:
+            conn.close()
+
+    def get_pending_order(self, identifier: str) -> Optional[Dict[str, Any]]:
+        """
+        Retrieves a pending order record by either order_intent_id or broker order_no.
+        Returns a dictionary or None if not found.
+        """
+        if not identifier or not isinstance(identifier, str):
+            return None
+        clean_id = identifier.strip()
+        conn = self._get_connection(timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        c = conn.cursor()
+        try:
+            c.execute("""
+                SELECT * FROM pending_orders
+                WHERE order_intent_id = ? OR order_no = ?
+            """, (clean_id, clean_id))
+            row = c.fetchone()
+            return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"Error fetching pending order '{identifier}': {e}")
+            return None
+        finally:
+            conn.close()
+
+    def get_active_pending_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        Returns all orders currently in an active lifecycle state.
+        Optionally filters by symbol.
+        """
+        conn = self._get_connection(timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        c = conn.cursor()
+        active_placeholders = ",".join(f"'{s}'" for s in ACTIVE_PENDING_STATES)
+        try:
+            if symbol and isinstance(symbol, str) and symbol.strip():
+                sym_clean = symbol.strip().upper()
+                c.execute(f"""
+                    SELECT * FROM pending_orders
+                    WHERE symbol = ? AND status IN ({active_placeholders})
+                    ORDER BY created_at ASC
+                """, (sym_clean,))
+            else:
+                c.execute(f"""
+                    SELECT * FROM pending_orders
+                    WHERE status IN ({active_placeholders})
+                    ORDER BY created_at ASC
+                """)
+            rows = c.fetchall()
+            return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"Error querying active pending orders: {e}")
+            return []
+        finally:
+            conn.close()
+
+    def get_active_pending_order_for_symbol(
+        self,
+        symbol: str,
+        action: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Returns the first active pending order for the symbol (and optional action), or None.
+        """
+        if not symbol or not isinstance(symbol, str) or not symbol.strip():
+            return None
+        sym_clean = symbol.strip().upper()
+        conn = self._get_connection(timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        c = conn.cursor()
+        active_placeholders = ",".join(f"'{s}'" for s in ACTIVE_PENDING_STATES)
+        try:
+            if action and isinstance(action, str) and action.strip():
+                act_clean = action.strip().upper()
+                c.execute(f"""
+                    SELECT * FROM pending_orders
+                    WHERE symbol = ? AND action = ? AND status IN ({active_placeholders})
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                """, (sym_clean, act_clean))
+            else:
+                c.execute(f"""
+                    SELECT * FROM pending_orders
+                    WHERE symbol = ? AND status IN ({active_placeholders})
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                """, (sym_clean,))
+            row = c.fetchone()
+            return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"Error querying active pending order for symbol '{symbol}': {e}")
+            return None
+        finally:
+            conn.close()
+
+    def update_pending_order_status(
+        self,
+        identifier: str,
+        status: str,
+        filled_qty: Optional[int] = None,
+        remaining_qty: Optional[int] = None,
+        avg_fill_price: Optional[float] = None,
+        error_message: Optional[str] = None,
+        reconciliation_state: Optional[str] = None,
+    ) -> bool:
+        """
+        Atomically updates the lifecycle status and execution telemetry of a pending order.
+        Never deletes rows, preserving permanent audit evidence.
+        """
+        if not identifier or not status:
+            return False
+
+        clean_id = str(identifier).strip()
+        st_clean = str(status).strip().upper()
+        now_iso = datetime.now().isoformat()
+
+        updates = ["status = ?", "updated_at = ?"]
+        params: List[Any] = [st_clean, now_iso]
+
+        if filled_qty is not None:
+            updates.append("filled_qty = ?")
+            params.append(int(filled_qty))
+        if remaining_qty is not None:
+            updates.append("remaining_qty = ?")
+            params.append(int(remaining_qty))
+        if avg_fill_price is not None:
+            updates.append("avg_fill_price = ?")
+            params.append(float(avg_fill_price))
+        if error_message is not None:
+            updates.append("error_message = ?")
+            params.append(str(error_message))
+        if reconciliation_state is not None:
+            updates.append("reconciliation_state = ?")
+            params.append(str(reconciliation_state))
+
+        params.extend([clean_id, clean_id])
+        sql = f"""
+            UPDATE pending_orders
+            SET {', '.join(updates)}
+            WHERE order_intent_id = ? OR order_no = ?
+        """
+
+        conn = self._get_connection(timeout=10.0)
+        conn.isolation_level = None
+        c = conn.cursor()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute(sql, params)
+            rows = c.rowcount
+            c.execute("COMMIT")
+            return rows > 0
+        except Exception as e:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            logger.error(f"Failed to update pending order '{identifier}' status to '{status}': {e}")
+            return False
+        finally:
+            conn.close()
+
+    def record_fill(
+        self,
+        order_identifier: str,
+        cumulative_filled_qty: Optional[Union[int, Dict[str, Any]]] = None,
+        cumulative_avg_price: Optional[float] = None,
+        observed_at: Optional[str] = None,
+        order_no: Optional[str] = None,
+        snapshot: Optional[Dict[str, Any]] = None,
+        raw_status: Optional[str] = None,
+        broker_client_id: Optional[str] = None,
+        identity_verified: bool = False,
+        identity_evidence_source: Optional[str] = None,
+    ) -> FillRecordResult:
+        """
+        Atomically records cumulative-snapshot execution evidence into the immutable order_fills table
+        and updates cumulative pending order telemetry.
+
+        Guarantees:
+          - Does NOT create or modify open positions or P&L (Step 1D-R3B3.3 boundary).
+          - Uses pending_orders as the authoritative source of symbol, action, exchange, etc.
+          - Calculates incremental fill quantity (delta_qty) and effective fill price via Decimal arithmetic.
+          - Idempotent against duplicate snapshots (no-op).
+          - Safely flags reconciliation discrepancies without mutating valid data on out-of-order,
+            overselling, impossible value, or NaN/Inf execution prices.
+          - Atomically persists optional broker identity evidence with each new fill row.
+          - Legacy callers remain unverified by default; this method does not verify broker sessions.
+          - Atomic execution in a single SQLite BEGIN IMMEDIATE transaction.
+        """
+        # Validate identity metadata before opening a database connection or beginning
+        # any transaction. False is deliberately strict: integers such as 0/1 are not
+        # accepted as booleans.
+        if type(identity_verified) is not bool:
+            return FillRecordResult(
+                success=False,
+                status="REJECTED",
+                discrepancy_reason="identity_verified must be a bool value.",
+                order_intent_id=str(order_identifier).strip() if order_identifier else None,
+            )
+
+        allowed_identity_source = "PAYTM_API_ORDER_BOOK"
+        validated_broker_client_id = None
+        validated_identity_source = None
+
+        if broker_client_id is not None:
+            if not isinstance(broker_client_id, str) or not broker_client_id.strip():
+                return FillRecordResult(
+                    success=False,
+                    status="REJECTED",
+                    discrepancy_reason="broker_client_id must be a non-empty string when supplied.",
+                    order_intent_id=str(order_identifier).strip() if order_identifier else None,
+                )
+            # Preserve the broker-supplied value exactly; validation does not translate
+            # it into the local PRIMARY account label or normalize its identity.
+            validated_broker_client_id = broker_client_id
+
+        if identity_evidence_source is not None:
+            if not isinstance(identity_evidence_source, str) or not identity_evidence_source.strip():
+                return FillRecordResult(
+                    success=False,
+                    status="REJECTED",
+                    discrepancy_reason="identity_evidence_source must be a non-empty string when supplied.",
+                    order_intent_id=str(order_identifier).strip() if order_identifier else None,
+                )
+            if identity_evidence_source != allowed_identity_source:
+                return FillRecordResult(
+                    success=False,
+                    status="REJECTED",
+                    discrepancy_reason=(
+                        f"Unsupported identity_evidence_source '{identity_evidence_source}'. "
+                        f"Only '{allowed_identity_source}' is supported."
+                    ),
+                    order_intent_id=str(order_identifier).strip() if order_identifier else None,
+                )
+            validated_identity_source = identity_evidence_source
+
+        if identity_verified:
+            if validated_broker_client_id is None:
+                return FillRecordResult(
+                    success=False,
+                    status="REJECTED",
+                    discrepancy_reason="Verified identity requires a non-empty broker_client_id.",
+                    order_intent_id=str(order_identifier).strip() if order_identifier else None,
+                )
+            if validated_identity_source != allowed_identity_source:
+                return FillRecordResult(
+                    success=False,
+                    status="REJECTED",
+                    discrepancy_reason=(
+                        "Verified identity requires identity_evidence_source="
+                        "'PAYTM_API_ORDER_BOOK'."
+                    ),
+                    order_intent_id=str(order_identifier).strip() if order_identifier else None,
+                )
+        elif validated_identity_source is not None and validated_broker_client_id is None:
+            return FillRecordResult(
+                success=False,
+                status="REJECTED",
+                discrepancy_reason="identity_evidence_source cannot be stored without broker_client_id.",
+                order_intent_id=str(order_identifier).strip() if order_identifier else None,
+            )
+
+        identity_verified_db = 1 if identity_verified else 0
+
+        if not order_identifier or not str(order_identifier).strip():
+            return FillRecordResult(
+                success=False,
+                status="REJECTED",
+                discrepancy_reason="Missing order identifier.",
+            )
+
+        clean_id = str(order_identifier).strip()
+
+        # Handle snapshot passed as second positional argument
+        if isinstance(cumulative_filled_qty, dict):
+            if snapshot is None:
+                snapshot = cumulative_filled_qty
+            cumulative_filled_qty = None
+
+        if snapshot and isinstance(snapshot, dict):
+            if cumulative_filled_qty is None:
+                for k in ("filled_qty", "traded_qty", "cumulative_filled_qty", "filled_quantity", "cum_qty"):
+                    if k in snapshot and snapshot[k] is not None:
+                        cumulative_filled_qty = snapshot[k]
+                        break
+            if cumulative_avg_price is None:
+                for k in ("avg_traded_price", "avg_fill_price", "avg_price", "cumulative_avg_price", "average_price", "cum_avg_price"):
+                    if k in snapshot and snapshot[k] is not None:
+                        cumulative_avg_price = snapshot[k]
+                        break
+            if not order_no:
+                for k in ("order_no", "order_id", "broker_order_id"):
+                    if k in snapshot and snapshot[k]:
+                        order_no = str(snapshot[k]).strip()
+                        break
+            if not observed_at:
+                for k in ("observed_at", "timestamp", "order_time", "updated_at"):
+                    if k in snapshot and snapshot[k]:
+                        observed_at = str(snapshot[k]).strip()
+                        break
+            if not raw_status:
+                for k in ("status", "display_status", "order_status"):
+                    if k in snapshot and snapshot[k]:
+                        raw_status = str(snapshot[k]).strip()
+                        break
+
+        if cumulative_filled_qty is None or cumulative_avg_price is None:
+            return FillRecordResult(
+                success=False,
+                status="REJECTED",
+                discrepancy_reason="Missing cumulative filled quantity or average traded price.",
+                order_intent_id=clean_id,
+            )
+
+        try:
+            new_cum_qty = int(cumulative_filled_qty)
+            new_cum_price = float(cumulative_avg_price)
+        except (ValueError, TypeError) as ex:
+            return FillRecordResult(
+                success=False,
+                status="REJECTED",
+                discrepancy_reason=f"Non-numeric cumulative fill parameters: {ex}",
+                order_intent_id=clean_id,
+            )
+
+        if new_cum_qty < 0 or math.isnan(new_cum_price) or math.isinf(new_cum_price) or new_cum_price < 0:
+            return FillRecordResult(
+                success=False,
+                status="REJECTED",
+                discrepancy_reason="Invalid price or quantity (negative, NaN, or Inf).",
+                order_intent_id=clean_id,
+            )
+
+        now_iso = datetime.now().isoformat()
+        observed_iso = str(observed_at).strip() if observed_at else now_iso
+
+        conn = self._get_connection(timeout=10.0)
+        conn.isolation_level = None  # Explicit transaction control
+        c = conn.cursor()
+
+        try:
+            c.execute("BEGIN IMMEDIATE")
+
+            # 1. Locate the correct pending order
+            c.execute("""
+                SELECT order_intent_id, order_no, account_id, symbol, exchange, product,
+                       action, order_type, requested_qty, filled_qty, remaining_qty,
+                       requested_price, avg_fill_price, status, reconciliation_state
+                FROM pending_orders
+                WHERE order_intent_id = ? OR order_no = ?
+            """, (clean_id, clean_id))
+            row = c.fetchone()
+
+            if not row:
+                c.execute("ROLLBACK")
+                return FillRecordResult(
+                    success=False,
+                    status="NOT_FOUND",
+                    discrepancy_reason=f"Pending order not found for identifier '{clean_id}'.",
+                )
+
+            db_intent_id = row[0]
+            db_order_no = row[1]
+            db_acc_id = row[2] or "PRIMARY"
+            db_symbol = row[3]
+            db_exchange = row[4] or "NSE"
+            db_product = row[5] or "I"
+            db_action = row[6]
+            db_order_type = row[7]
+            db_req_qty = int(row[8])
+            db_filled_qty = int(row[9] or 0)
+            db_rem_qty = int(row[10] if row[10] is not None else (db_req_qty - db_filled_qty))
+            db_req_price = float(row[11] or 0.0)
+            db_avg_price = float(row[12] or 0.0) if row[12] is not None else 0.0
+            db_status = row[13]
+            db_recon_state = row[14]
+
+            # 2. Verify broker order identity
+            effective_order_no = (order_no or db_order_no or "").strip()
+            if db_order_no and order_no and str(order_no).strip() != db_order_no:
+                c.execute("ROLLBACK")
+                return FillRecordResult(
+                    success=False,
+                    status="DISCREPANCY",
+                    discrepancy_reason=f"Broker order_no mismatch: expected '{db_order_no}', got '{order_no}'.",
+                    order_intent_id=db_intent_id,
+                    order_no=str(order_no).strip(),
+                )
+
+            if not effective_order_no:
+                effective_order_no = db_intent_id
+
+            # 3. Check overfill discrepancy: cumulative qty > requested qty
+            if new_cum_qty > db_req_qty:
+                c.execute("""
+                    UPDATE pending_orders
+                    SET reconciliation_state = 'DISCREPANCY',
+                        error_message = ?,
+                        updated_at = ?
+                    WHERE order_intent_id = ?
+                """, (f"Discrepancy: Snapshot cumulative quantity ({new_cum_qty}) exceeds requested quantity ({db_req_qty})",
+                      now_iso, db_intent_id))
+                c.execute("COMMIT")
+                return FillRecordResult(
+                    success=False,
+                    status="DISCREPANCY",
+                    discrepancy_reason=f"Cumulative filled quantity {new_cum_qty} exceeds requested quantity {db_req_qty}.",
+                    cumulative_filled_qty=db_filled_qty,
+                    cumulative_avg_price=db_avg_price,
+                    order_intent_id=db_intent_id,
+                    order_no=effective_order_no,
+                )
+
+            # 4. Check lower cumulative quantity discrepancy
+            if new_cum_qty < db_filled_qty:
+                c.execute("""
+                    UPDATE pending_orders
+                    SET reconciliation_state = 'DISCREPANCY',
+                        error_message = ?,
+                        updated_at = ?
+                    WHERE order_intent_id = ?
+                """, (f"Discrepancy: Snapshot cumulative quantity ({new_cum_qty}) is less than recorded filled quantity ({db_filled_qty})",
+                      now_iso, db_intent_id))
+                c.execute("COMMIT")
+                return FillRecordResult(
+                    success=False,
+                    status="DISCREPANCY",
+                    discrepancy_reason=f"Cumulative filled quantity {new_cum_qty} is less than recorded filled quantity {db_filled_qty}.",
+                    cumulative_filled_qty=db_filled_qty,
+                    cumulative_avg_price=db_avg_price,
+                    order_intent_id=db_intent_id,
+                    order_no=effective_order_no,
+                )
+
+            # 5. Check duplicate snapshot or price change with same quantity
+            if new_cum_qty == db_filled_qty:
+                if abs(new_cum_price - db_avg_price) < 1e-5:
+                    c.execute("ROLLBACK")
+                    return FillRecordResult(
+                        success=True,
+                        status="DUPLICATE",
+                        delta_qty=0,
+                        effective_fill_price=db_avg_price,
+                        cumulative_filled_qty=db_filled_qty,
+                        cumulative_avg_price=db_avg_price,
+                        order_intent_id=db_intent_id,
+                        order_no=effective_order_no,
+                    )
+                else:
+                    # Same quantity but changed average price: flag discrepancy
+                    c.execute("""
+                        UPDATE pending_orders
+                        SET reconciliation_state = 'DISCREPANCY',
+                            error_message = ?,
+                            updated_at = ?
+                        WHERE order_intent_id = ?
+                    """, (f"Discrepancy: Snapshot average price ({new_cum_price}) changed from recorded ({db_avg_price}) without quantity change",
+                          now_iso, db_intent_id))
+                    c.execute("COMMIT")
+                    return FillRecordResult(
+                        success=False,
+                        status="DISCREPANCY",
+                        discrepancy_reason=f"Average traded price changed from {db_avg_price} to {new_cum_price} for same quantity {new_cum_qty}.",
+                        cumulative_filled_qty=db_filled_qty,
+                        cumulative_avg_price=db_avg_price,
+                        order_intent_id=db_intent_id,
+                        order_no=effective_order_no,
+                    )
+
+            # 6. Positive Delta Fill Calculation
+            d_new_qty = Decimal(str(new_cum_qty))
+            d_new_price = Decimal(str(new_cum_price))
+            d_prev_qty = Decimal(str(db_filled_qty))
+            d_prev_price = Decimal(str(db_avg_price))
+
+            d_prev_val = d_prev_qty * d_prev_price
+            d_new_val = d_new_qty * d_new_price
+            d_delta_qty = d_new_qty - d_prev_qty
+            d_delta_val = d_new_val - d_prev_val
+
+            if d_delta_val <= Decimal("0"):
+                c.execute("""
+                    UPDATE pending_orders
+                    SET reconciliation_state = 'DISCREPANCY',
+                        error_message = ?,
+                        updated_at = ?
+                    WHERE order_intent_id = ?
+                """, (f"Discrepancy: Non-positive incremental fill value ({d_delta_val}) for positive delta quantity ({d_delta_qty})",
+                      now_iso, db_intent_id))
+                c.execute("COMMIT")
+                return FillRecordResult(
+                    success=False,
+                    status="DISCREPANCY",
+                    discrepancy_reason=f"Calculated incremental fill value {d_delta_val} is non-positive for positive quantity delta {d_delta_qty}.",
+                    cumulative_filled_qty=db_filled_qty,
+                    cumulative_avg_price=db_avg_price,
+                    order_intent_id=db_intent_id,
+                    order_no=effective_order_no,
+                )
+
+            d_eff_price = d_delta_val / d_delta_qty
+            eff_price = float(round(d_eff_price, 4))
+
+            if eff_price <= 0 or math.isnan(eff_price) or math.isinf(eff_price):
+                c.execute("ROLLBACK")
+                return FillRecordResult(
+                    success=False,
+                    status="REJECTED",
+                    discrepancy_reason="Calculated effective fill price is invalid or non-positive.",
+                    order_intent_id=db_intent_id,
+                    order_no=effective_order_no,
+                )
+
+            # 7. Deterministic Fill Identity & Idempotency check
+            fill_id = f"FILL-{effective_order_no}-{new_cum_qty}"
+            c.execute("SELECT fill_id FROM order_fills WHERE fill_id = ?", (fill_id,))
+            existing_fill = c.fetchone()
+            if existing_fill:
+                c.execute("ROLLBACK")
+                return FillRecordResult(
+                    success=True,
+                    status="DUPLICATE",
+                    fill_id=fill_id,
+                    delta_qty=0,
+                    effective_fill_price=eff_price,
+                    cumulative_filled_qty=db_filled_qty,
+                    cumulative_avg_price=db_avg_price,
+                    order_intent_id=db_intent_id,
+                    order_no=effective_order_no,
+                )
+
+            # 8. Insert Immutable Fill Evidence
+            c.execute("""
+                INSERT INTO order_fills (
+                    fill_id, order_intent_id, order_no, account_id, symbol, action,
+                    exchange, product, previous_cumulative_qty, cumulative_filled_qty,
+                    delta_qty, previous_cumulative_avg_price, cumulative_avg_price,
+                    previous_cumulative_value, cumulative_value, delta_value,
+                    effective_fill_price, observed_at, created_at,
+                    broker_client_id, identity_verified, identity_evidence_source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                fill_id,
+                db_intent_id,
+                effective_order_no,
+                db_acc_id,
+                db_symbol,
+                db_action,
+                db_exchange,
+                db_product,
+                db_filled_qty,
+                new_cum_qty,
+                int(d_delta_qty),
+                float(round(d_prev_price, 4)),
+                float(round(d_new_price, 4)),
+                float(round(d_prev_val, 4)),
+                float(round(d_new_val, 4)),
+                float(round(d_delta_val, 4)),
+                eff_price,
+                observed_iso,
+                now_iso,
+                validated_broker_client_id,
+                identity_verified_db,
+                validated_identity_source,
+            ))
+
+            # 9. Update Pending Order Telemetry Atomically
+            new_remaining_qty = max(0, db_req_qty - new_cum_qty)
+            if db_status in TERMINAL_PENDING_STATES and db_status != "FILLED":
+                next_status = db_status
+            elif new_remaining_qty == 0:
+                next_status = "FILLED"
+            else:
+                next_status = "PARTIALLY_FILLED"
+
+            c.execute("""
+                UPDATE pending_orders
+                SET order_no = COALESCE(order_no, ?),
+                    filled_qty = ?,
+                    remaining_qty = ?,
+                    avg_fill_price = ?,
+                    status = ?,
+                    reconciliation_state = 'SYNCHRONIZED',
+                    updated_at = ?
+                WHERE order_intent_id = ?
+            """, (
+                effective_order_no,
+                new_cum_qty,
+                new_remaining_qty,
+                float(round(d_new_price, 4)),
+                next_status,
+                now_iso,
+                db_intent_id,
+            ))
+
+            c.execute("COMMIT")
+
+            return FillRecordResult(
+                success=True,
+                status="RECORDED",
+                fill_id=fill_id,
+                delta_qty=int(d_delta_qty),
+                effective_fill_price=eff_price,
+                cumulative_filled_qty=new_cum_qty,
+                cumulative_avg_price=float(round(d_new_price, 4)),
+                order_intent_id=db_intent_id,
+                order_no=effective_order_no,
+            )
+
+        except sqlite3.IntegrityError as ie:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            return FillRecordResult(
+                success=False,
+                status="DISCREPANCY",
+                discrepancy_reason=f"Database constraint violation recording fill: {ie}",
+                order_intent_id=clean_id,
+            )
+        except Exception as e:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            logger.error(f"Unexpected error in record_fill for '{clean_id}': {e}")
+            raise
+        finally:
+            conn.close()
+
+    def get_order_fills(self, identifier: str) -> List[Dict[str, Any]]:
+        """
+        Retrieves all recorded immutable fill records for an order_no or order_intent_id,
+        ordered chronologically by cumulative_filled_qty ASC.
+        """
+        if not identifier or not isinstance(identifier, str):
+            return []
+        clean_id = identifier.strip()
+        conn = self._get_connection(timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        c = conn.cursor()
+        try:
+            c.execute("""
+                SELECT * FROM order_fills
+                WHERE order_intent_id = ? OR order_no = ?
+                ORDER BY cumulative_filled_qty ASC
+            """, (clean_id, clean_id))
+            rows = c.fetchall()
+            return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"Error querying order fills for '{identifier}': {e}")
+            return []
+        finally:
+            conn.close()
+
+    def apply_fill_to_position(self, fill_id: str) -> PositionApplicationResult:
+        """
+        Atomically applies an immutable fill execution record (from order_fills)
+        to open_positions within a single SQLite BEGIN IMMEDIATE transaction.
+
+        Guarantees:
+          - Idempotent: duplicate application of an already-applied fill returns ALREADY_APPLIED.
+          - BUY: creates open_positions record if absent, or accumulates quantity and updates
+            weighted-average entry price if already held. Inherits risk metadata (stop_loss,
+            sector, product) from pending_orders.
+          - SELL: validates existing position, reduces quantity for partial exit with preserved
+            entry price and metadata, deletes record on complete closure (qty == 0), and
+            computes gross realized P&L = delta_qty * (effective_fill_price - entry_price).
+          - Discrepancy protection: rejects overselling, SELL without existing position, or
+            incompatible product types without mutating open positions.
+          - Crash-safe: updates in-memory open_positions cache inside self._lock ONLY AFTER
+            successful database transaction commit.
+          - Realized P&L Safety: marked with pnl_attribution_status = 'EXECUTION_DATE_UNVERIFIED'
+            and does NOT distort daily_state.realized_pnl (preserving daily loss limits).
+        """
+        if not fill_id or not str(fill_id).strip():
+            return PositionApplicationResult(
+                success=False,
+                status="REJECTED",
+                discrepancy_reason="Missing fill identifier.",
+            )
+
+        clean_fill_id = str(fill_id).strip()
+        with self._lock:
+            conn = self._get_connection(timeout=10.0)
+            conn.isolation_level = None
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+
+            try:
+                c.execute("BEGIN IMMEDIATE")
+
+                # 1. Idempotency Check in position_fill_applications
+                c.execute("SELECT * FROM position_fill_applications WHERE fill_id = ?", (clean_fill_id,))
+                existing_app = c.fetchone()
+                if existing_app:
+                    c.execute("ROLLBACK")
+                    return PositionApplicationResult(
+                        success=True,
+                        status="ALREADY_APPLIED",
+                        fill_id=existing_app["fill_id"],
+                        order_intent_id=existing_app["order_intent_id"],
+                        order_no=existing_app["order_no"],
+                        account_id=existing_app["account_id"],
+                        symbol=existing_app["symbol"],
+                        action=existing_app["action"],
+                        applied_qty=int(existing_app["applied_qty"]),
+                        effective_fill_price=float(existing_app["effective_fill_price"]),
+                        realized_pnl=float(existing_app["realized_pnl"]),
+                        post_qty=int(existing_app["post_qty"]),
+                        post_entry_price=float(existing_app["post_entry_price"]),
+                        position_closed=(int(existing_app["post_qty"]) == 0),
+                        metadata_status=existing_app["metadata_status"],
+                        pnl_attribution_status=existing_app["pnl_attribution_status"],
+                    )
+
+                # 2. Fetch Fill Record from order_fills
+                c.execute("SELECT * FROM order_fills WHERE fill_id = ?", (clean_fill_id,))
+                fill_row = c.fetchone()
+                if not fill_row:
+                    c.execute("ROLLBACK")
+                    return PositionApplicationResult(
+                        success=False,
+                        status="NOT_FOUND",
+                        fill_id=clean_fill_id,
+                        discrepancy_reason=f"Fill record '{clean_fill_id}' not found in order_fills.",
+                    )
+
+                fill_order_intent_id = fill_row["order_intent_id"]
+                fill_order_no = fill_row["order_no"]
+                fill_account_id = fill_row["account_id"] or "PRIMARY"
+                fill_symbol = str(fill_row["symbol"]).strip().upper()
+                fill_action = str(fill_row["action"]).strip().upper()
+                fill_delta_qty = int(fill_row["delta_qty"])
+                fill_eff_price = float(fill_row["effective_fill_price"])
+                fill_observed_at = fill_row["observed_at"]
+                fill_product = fill_row["product"] or "I"
+
+                # 3. Numeric Validation
+                if fill_delta_qty <= 0 or fill_eff_price <= 0 or math.isnan(fill_eff_price) or math.isinf(fill_eff_price):
+                    c.execute("ROLLBACK")
+                    return PositionApplicationResult(
+                        success=False,
+                        status="REJECTED",
+                        fill_id=clean_fill_id,
+                        order_intent_id=fill_order_intent_id,
+                        order_no=fill_order_no,
+                        account_id=fill_account_id,
+                        symbol=fill_symbol,
+                        action=fill_action,
+                        discrepancy_reason=f"Invalid fill delta_qty ({fill_delta_qty}) or effective_fill_price ({fill_eff_price}).",
+                    )
+
+                # 4. Fetch Risk Metadata from pending_orders
+                c.execute("""
+                    SELECT stop_loss, sector, product, created_at 
+                    FROM pending_orders 
+                    WHERE order_intent_id = ? OR order_no = ?
+                """, (fill_order_intent_id, fill_order_no))
+                po_row = c.fetchone()
+                if po_row:
+                    po_stop_loss = po_row["stop_loss"]
+                    po_sector = po_row["sector"]
+                    po_product = po_row["product"] or fill_product
+                    po_created_at = po_row["created_at"]
+                    metadata_status = "INHERITED"
+                else:
+                    po_stop_loss = None
+                    po_sector = "GENERAL"
+                    po_product = fill_product
+                    po_created_at = fill_observed_at
+                    metadata_status = "METADATA_UNAVAILABLE"
+
+                # 5. Fetch Existing Position from open_positions
+                c.execute("SELECT * FROM open_positions WHERE symbol = ?", (fill_symbol,))
+                existing_pos = c.fetchone()
+
+                # 6. Apply BUY or SELL Accounting
+                if fill_action == "BUY":
+                    if existing_pos is None:
+                        new_qty = fill_delta_qty
+                        new_entry_price = fill_eff_price
+                        new_stop_loss = float(po_stop_loss) if po_stop_loss is not None else 0.0
+                        new_sector = po_sector or "GENERAL"
+                        new_product = po_product or "I"
+                        trade_date = po_created_at[:10] if (po_created_at and len(po_created_at) >= 10) else self._today
+                        realized_pnl = 0.0
+                        position_closed = False
+
+                        c.execute("""
+                            INSERT INTO open_positions (symbol, trade_date, qty, entry_price, stop_loss, sector, product)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """, (fill_symbol, trade_date, new_qty, new_entry_price, new_stop_loss, new_sector, new_product))
+                    else:
+                        prev_qty = int(existing_pos["qty"])
+                        prev_entry = float(existing_pos["entry_price"])
+                        prev_sl = float(existing_pos["stop_loss"]) if existing_pos["stop_loss"] is not None else 0.0
+                        prev_sec = existing_pos["sector"] or "GENERAL"
+                        prev_prod = existing_pos["product"] or "I"
+                        prev_trade_date = existing_pos["trade_date"]
+
+                        if po_product != prev_prod:
+                            c.execute("ROLLBACK")
+                            return PositionApplicationResult(
+                                success=False,
+                                status="DISCREPANCY",
+                                fill_id=clean_fill_id,
+                                order_intent_id=fill_order_intent_id,
+                                order_no=fill_order_no,
+                                account_id=fill_account_id,
+                                symbol=fill_symbol,
+                                action=fill_action,
+                                discrepancy_reason=f"Product type mismatch: incoming '{po_product}' does not match existing '{prev_prod}' for {fill_symbol}.",
+                            )
+
+                        d_prev_qty = Decimal(str(prev_qty))
+                        d_prev_entry = Decimal(str(prev_entry))
+                        d_fill_qty = Decimal(str(fill_delta_qty))
+                        d_fill_price = Decimal(str(fill_eff_price))
+                        d_tot_qty = d_prev_qty + d_fill_qty
+                        d_tot_val = (d_prev_qty * d_prev_entry) + (d_fill_qty * d_fill_price)
+                        d_avg_price = d_tot_val / d_tot_qty
+
+                        new_qty = int(d_tot_qty)
+                        new_entry_price = float(round(d_avg_price, 4))
+                        # Phase C: Preserve existing position risk metadata on accumulation
+                        new_stop_loss = prev_sl
+                        new_sector = prev_sec
+                        new_product = prev_prod
+                        trade_date = prev_trade_date
+                        realized_pnl = 0.0
+                        position_closed = False
+
+                        c.execute("""
+                            UPDATE open_positions
+                            SET qty = ?, entry_price = ?, stop_loss = ?, sector = ?, product = ?
+                            WHERE symbol = ?
+                        """, (new_qty, new_entry_price, new_stop_loss, new_sector, new_product, fill_symbol))
+
+                elif fill_action == "SELL":
+                    if existing_pos is None:
+                        c.execute("ROLLBACK")
+                        return PositionApplicationResult(
+                            success=False,
+                            status="DISCREPANCY",
+                            fill_id=clean_fill_id,
+                            order_intent_id=fill_order_intent_id,
+                            order_no=fill_order_no,
+                            account_id=fill_account_id,
+                            symbol=fill_symbol,
+                            action=fill_action,
+                            discrepancy_reason=f"SELL fill received for {fill_symbol} but no open position exists.",
+                        )
+
+                    prev_qty = int(existing_pos["qty"])
+                    prev_entry = float(existing_pos["entry_price"])
+                    prev_sl = float(existing_pos["stop_loss"]) if existing_pos["stop_loss"] is not None else 0.0
+                    prev_sec = existing_pos["sector"] or "GENERAL"
+                    raw_prev_prod = existing_pos["product"]
+                    prev_prod = raw_prev_prod.strip().upper() if isinstance(raw_prev_prod, str) and raw_prev_prod.strip() else None
+                    prev_trade_date = existing_pos["trade_date"]
+
+                    raw_fill_prod = fill_row["product"]
+                    fill_prod_clean = raw_fill_prod.strip().upper() if isinstance(raw_fill_prod, str) and raw_fill_prod.strip() else None
+                    raw_po_prod = po_row["product"] if po_row else None
+                    po_prod_clean = raw_po_prod.strip().upper() if isinstance(raw_po_prod, str) and raw_po_prod.strip() else None
+
+                    if po_row is not None and po_prod_clean is None:
+                        c.execute("ROLLBACK")
+                        return PositionApplicationResult(
+                            success=False,
+                            status="DISCREPANCY",
+                            fill_id=clean_fill_id,
+                            order_intent_id=fill_order_intent_id,
+                            order_no=fill_order_no,
+                            account_id=fill_account_id,
+                            symbol=fill_symbol,
+                            action=fill_action,
+                            discrepancy_reason=f"Missing pending-order product metadata for SELL fill '{clean_fill_id}' ({fill_symbol}).",
+                        )
+
+                    incoming_sell_prod = po_prod_clean if po_row is not None else fill_prod_clean
+                    if incoming_sell_prod is None:
+                        c.execute("ROLLBACK")
+                        return PositionApplicationResult(
+                            success=False,
+                            status="DISCREPANCY",
+                            fill_id=clean_fill_id,
+                            order_intent_id=fill_order_intent_id,
+                            order_no=fill_order_no,
+                            account_id=fill_account_id,
+                            symbol=fill_symbol,
+                            action=fill_action,
+                            discrepancy_reason=f"Missing SELL fill product metadata for '{clean_fill_id}' ({fill_symbol}).",
+                        )
+
+                    if prev_prod is None:
+                        c.execute("ROLLBACK")
+                        return PositionApplicationResult(
+                            success=False,
+                            status="DISCREPANCY",
+                            fill_id=clean_fill_id,
+                            order_intent_id=fill_order_intent_id,
+                            order_no=fill_order_no,
+                            account_id=fill_account_id,
+                            symbol=fill_symbol,
+                            action=fill_action,
+                            discrepancy_reason=f"Missing existing position product metadata for {fill_symbol}; cannot verify SELL product '{incoming_sell_prod}'.",
+                        )
+
+                    if incoming_sell_prod != prev_prod:
+                        c.execute("ROLLBACK")
+                        return PositionApplicationResult(
+                            success=False,
+                            status="DISCREPANCY",
+                            fill_id=clean_fill_id,
+                            order_intent_id=fill_order_intent_id,
+                            order_no=fill_order_no,
+                            account_id=fill_account_id,
+                            symbol=fill_symbol,
+                            action=fill_action,
+                            discrepancy_reason=f"Product type mismatch: incoming '{incoming_sell_prod}' does not match existing '{prev_prod}' for {fill_symbol}.",
+                        )
+
+                    if fill_delta_qty > prev_qty:
+                        c.execute("ROLLBACK")
+                        return PositionApplicationResult(
+                            success=False,
+                            status="DISCREPANCY",
+                            fill_id=clean_fill_id,
+                            order_intent_id=fill_order_intent_id,
+                            order_no=fill_order_no,
+                            account_id=fill_account_id,
+                            symbol=fill_symbol,
+                            action=fill_action,
+                            discrepancy_reason=f"SELL fill delta_qty ({fill_delta_qty}) exceeds open position qty ({prev_qty}) for {fill_symbol}.",
+                        )
+
+                    d_prev_entry = Decimal(str(prev_entry))
+                    d_fill_price = Decimal(str(fill_eff_price))
+                    d_delta_qty = Decimal(str(fill_delta_qty))
+                    d_realized_pnl = d_delta_qty * (d_fill_price - d_prev_entry)
+                    realized_pnl = float(round(d_realized_pnl, 4))
+                    new_qty = prev_qty - fill_delta_qty
+
+                    if new_qty == 0:
+                        c.execute("DELETE FROM open_positions WHERE symbol = ?", (fill_symbol,))
+                        new_entry_price = 0.0
+                        new_stop_loss = 0.0
+                        new_sector = prev_sec
+                        new_product = prev_prod
+                        trade_date = prev_trade_date
+                        position_closed = True
+                    else:
+                        c.execute("UPDATE open_positions SET qty = ? WHERE symbol = ?", (new_qty, fill_symbol))
+                        new_entry_price = prev_entry
+                        new_stop_loss = prev_sl
+                        new_sector = prev_sec
+                        new_product = prev_prod
+                        trade_date = prev_trade_date
+                        position_closed = False
+                else:
+                    c.execute("ROLLBACK")
+                    return PositionApplicationResult(
+                        success=False,
+                        status="REJECTED",
+                        fill_id=clean_fill_id,
+                        order_intent_id=fill_order_intent_id,
+                        order_no=fill_order_no,
+                        account_id=fill_account_id,
+                        symbol=fill_symbol,
+                        action=fill_action,
+                        discrepancy_reason=f"Unsupported action '{fill_action}' for position accounting.",
+                    )
+
+                # 7. Record Immutable Application in position_fill_applications
+                app_id = f"APP-{clean_fill_id}"
+                now_iso = datetime.now().isoformat()
+                pnl_attr_status = "EXECUTION_DATE_UNVERIFIED"
+
+                c.execute("""
+                    INSERT INTO position_fill_applications (
+                        application_id, fill_id, order_intent_id, order_no, account_id,
+                        symbol, action, applied_qty, effective_fill_price, realized_pnl,
+                        post_qty, post_entry_price, accounting_status, metadata_status,
+                        pnl_attribution_status, observed_at, applied_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'APPLIED', ?, ?, ?, ?)
+                """, (
+                    app_id, clean_fill_id, fill_order_intent_id, fill_order_no, fill_account_id,
+                    fill_symbol, fill_action, fill_delta_qty, fill_eff_price, realized_pnl,
+                    new_qty, new_entry_price, metadata_status, pnl_attr_status, fill_observed_at, now_iso
+                ))
+
+                c.execute("COMMIT")
+
+                # 8. In-Memory Open Positions Cache Update (strictly after COMMIT while holding self._lock)
+                if fill_action == "BUY":
+                    self.open_positions[fill_symbol] = {
+                        "qty": new_qty,
+                        "entry_price": new_entry_price,
+                        "stop_loss": new_stop_loss,
+                        "sector": new_sector,
+                        "product": new_product,
+                        "trade_date": trade_date,
+                    }
+                elif fill_action == "SELL":
+                    if position_closed:
+                        self.open_positions.pop(fill_symbol, None)
+                    else:
+                        if fill_symbol in self.open_positions:
+                            self.open_positions[fill_symbol]["qty"] = new_qty
+                        else:
+                            self.open_positions[fill_symbol] = {
+                                "qty": new_qty,
+                                "entry_price": new_entry_price,
+                                "stop_loss": new_stop_loss,
+                                "sector": new_sector,
+                                "product": new_product,
+                                "trade_date": trade_date,
+                            }
+
+                return PositionApplicationResult(
+                    success=True,
+                    status="APPLIED",
+                    fill_id=clean_fill_id,
+                    order_intent_id=fill_order_intent_id,
+                    order_no=fill_order_no,
+                    account_id=fill_account_id,
+                    symbol=fill_symbol,
+                    action=fill_action,
+                    applied_qty=fill_delta_qty,
+                    effective_fill_price=fill_eff_price,
+                    realized_pnl=realized_pnl,
+                    post_qty=new_qty,
+                    post_entry_price=new_entry_price,
+                    position_closed=position_closed,
+                    metadata_status=metadata_status,
+                    pnl_attribution_status=pnl_attr_status,
+                )
+
+            except sqlite3.IntegrityError as ie:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+                return PositionApplicationResult(
+                    success=False,
+                    status="DISCREPANCY",
+                    fill_id=clean_fill_id,
+                    discrepancy_reason=f"Database constraint violation applying fill: {ie}",
+                )
+            except Exception as e:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+                logger.error(f"Unexpected error in apply_fill_to_position for '{clean_fill_id}': {e}")
+                raise
+            finally:
+                conn.close()
+
+    def get_position_fill_applications(
+        self,
+        identifier: Optional[str] = None,
+        symbol: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Retrieves position fill application audit records filtered by identifier (fill_id,
+        order_intent_id, order_no) or symbol, ordered chronologically by applied_at ASC.
+        """
+        conn = self._get_connection(timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        c = conn.cursor()
+        try:
+            if identifier and symbol:
+                clean_id = str(identifier).strip()
+                clean_sym = str(symbol).strip().upper()
+                c.execute("""
+                    SELECT * FROM position_fill_applications
+                    WHERE (fill_id = ? OR order_intent_id = ? OR order_no = ?) AND symbol = ?
+                    ORDER BY applied_at ASC
+                """, (clean_id, clean_id, clean_id, clean_sym))
+            elif identifier:
+                clean_id = str(identifier).strip()
+                c.execute("""
+                    SELECT * FROM position_fill_applications
+                    WHERE fill_id = ? OR order_intent_id = ? OR order_no = ?
+                    ORDER BY applied_at ASC
+                """, (clean_id, clean_id, clean_id))
+            elif symbol:
+                clean_sym = str(symbol).strip().upper()
+                c.execute("""
+                    SELECT * FROM position_fill_applications
+                    WHERE symbol = ?
+                    ORDER BY applied_at ASC
+                """, (clean_sym,))
+            else:
+                c.execute("""
+                    SELECT * FROM position_fill_applications
+                    ORDER BY applied_at ASC
+                """)
+            return [dict(r) for r in c.fetchall()]
+        except Exception as e:
+            logger.error(f"Error querying position fill applications: {e}")
+            return []
+        finally:
+            conn.close()
+
+    def get_unattributed_realized_losses(self) -> Tuple[int, float]:
+        """
+        Inspects position_fill_applications for any negative realized_pnl whose
+        execution-date attribution status is unverified. Positive unattributed P&L
+        never offsets unresolved negative losses, and old records are never ignored.
+        Raises on database/query failure so callers fail closed.
+        """
+        conn = self._get_connection(timeout=5.0)
+        try:
+            c = conn.cursor()
+            c.execute("""
+                SELECT COUNT(*), COALESCE(SUM(realized_pnl), 0.0)
+                FROM position_fill_applications
+                WHERE realized_pnl < 0
+                  AND (
+                    pnl_attribution_status IS NULL
+                    OR UPPER(TRIM(pnl_attribution_status)) NOT IN (
+                        'VERIFIED', 'EXECUTION_DATE_VERIFIED', 'VERIFIED_TODAY', 'ATTRIBUTED'
+                    )
+                  )
+            """)
+            row = c.fetchone()
+            cnt = int(row[0]) if row and row[0] is not None else 0
+            total_loss = float(row[1]) if row and row[1] is not None else 0.0
+            if math.isnan(total_loss) or math.isinf(total_loss):
+                raise ValueError(f"Non-finite unattributed realized loss sum: {total_loss!r}")
+            return cnt, total_loss
+        finally:
+            conn.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -526,15 +2997,22 @@ class LiveRiskEngine:
         warnings: List[str] = []
 
         # Guard: Invalid order price or quantity
-        if request.quantity <= 0 or request.price <= 0:
+        if (
+            request.quantity is None
+            or request.price is None
+            or not math.isfinite(float(request.quantity))
+            or not math.isfinite(float(request.price))
+            or request.quantity <= 0
+            or request.price <= 0
+        ):
             return RiskCheckResult(
                 decision=RiskDecision.REJECTED,
                 approved_quantity=0,
-                reasons=["Invalid order parameters: quantity and price must be greater than zero."],
+                reasons=["Invalid order parameters: quantity and price must be finite and greater than zero."],
             )
 
         # Task 5: Kill Switch — hard stop
-        if self.tracker.kill_switch:
+        if self.tracker.kill_switch or self.tracker.has_unresolved_persistence_fault():
             return RiskCheckResult(
                 decision=RiskDecision.REJECTED,
                 approved_quantity=0,
@@ -565,15 +3043,138 @@ class LiveRiskEngine:
                 reasons=[f"Repeated BUY blocked: Already have an open long position in {request.symbol}."],
             )
 
+        # Task 4B: Durable pending-order state protection
+        try:
+            if request.action.upper() == "BUY":
+                active_buy = self.tracker.get_active_pending_order_for_symbol(request.symbol, action="BUY")
+                if active_buy:
+                    act_id = active_buy.get("order_no") or active_buy.get("order_intent_id")
+                    act_status = active_buy.get("status")
+                    return RiskCheckResult(
+                        decision=RiskDecision.REJECTED,
+                        approved_quantity=0,
+                        reasons=[f"Repeated BUY blocked: Active pending order ({act_id}, status={act_status}) already resting for {request.symbol}."],
+                    )
+            elif request.action.upper() == "SELL":
+                # Check if trying to SELL with no confirmed position
+                confirmed_pos = self.tracker.open_positions.get(request.symbol)
+                confirmed_qty = int(confirmed_pos.get("qty", 0)) if confirmed_pos else 0
+                if confirmed_qty <= 0:
+                    active_buy = self.tracker.get_active_pending_order_for_symbol(request.symbol, action="BUY")
+                    if active_buy:
+                        b_id = active_buy.get("order_no") or active_buy.get("order_intent_id")
+                        return RiskCheckResult(
+                            decision=RiskDecision.REJECTED,
+                            approved_quantity=0,
+                            reasons=[f"SELL blocked: BUY order ({b_id}) is still pending execution. Cancel the pending BUY order instead."],
+                        )
+                    else:
+                        return RiskCheckResult(
+                            decision=RiskDecision.REJECTED,
+                            approved_quantity=0,
+                            reasons=[f"SELL blocked: No confirmed position exists for {request.symbol}."],
+                        )
+                else:
+                    # Check available quantity against active pending SELL orders
+                    active_sells = [
+                        o for o in self.tracker.get_active_pending_orders(request.symbol)
+                        if o.get("action", "").upper() == "SELL"
+                    ]
+                    reserved_sell_qty = sum(int(o.get("remaining_qty", 0)) for o in active_sells)
+                    available_to_sell = confirmed_qty - reserved_sell_qty
+                    if request.quantity > available_to_sell:
+                        return RiskCheckResult(
+                            decision=RiskDecision.REJECTED,
+                            approved_quantity=0,
+                            reasons=[f"Overselling blocked: Requested {request.quantity}, but only {available_to_sell} available ({confirmed_qty} held - {reserved_sell_qty} pending sell)."],
+                        )
+        except Exception as e:
+            self.logger.error(f"Durable pending order validation check failed closed for {request.symbol}: {e}")
+            return RiskCheckResult(
+                decision=RiskDecision.REJECTED,
+                approved_quantity=0,
+                reasons=[f"Pending order safety check failed closed: {e}"],
+            )
+
+        action_upper = str(request.action or "").strip().upper()
+        is_exit_or_reduction = False
+        if action_upper == "SELL":
+            confirmed_pos = self.tracker.open_positions.get(request.symbol)
+            confirmed_qty = int(confirmed_pos.get("qty", 0)) if confirmed_pos else 0
+            if confirmed_qty > 0:
+                is_exit_or_reduction = True
+
+        # Mandatory Entry Stop Loss for new exposure-increasing orders
+        if not is_exit_or_reduction:
+            sl = request.stop_loss
+            if (
+                sl is None
+                or isinstance(sl, bool)
+                or not isinstance(sl, (int, float))
+                or not math.isfinite(float(sl))
+                or float(sl) <= 0.0
+            ):
+                return RiskCheckResult(
+                    decision=RiskDecision.REJECTED,
+                    approved_quantity=0,
+                    reasons=["Mandatory entry Stop Loss missing or invalid: stop_loss must be finite and greater than zero."],
+                )
+            sl_val = float(sl)
+            price_val = float(request.price)
+            if action_upper == "BUY" and sl_val >= price_val:
+                return RiskCheckResult(
+                    decision=RiskDecision.REJECTED,
+                    approved_quantity=0,
+                    reasons=[f"Invalid BUY Stop Loss ({sl_val}): must be strictly below entry price ({price_val})."],
+                )
+            if action_upper == "SELL" and sl_val <= price_val:
+                return RiskCheckResult(
+                    decision=RiskDecision.REJECTED,
+                    approved_quantity=0,
+                    reasons=[f"Invalid SELL Stop Loss ({sl_val}): must be strictly above entry price ({price_val})."],
+                )
+
         # Task 2: Daily loss limit
         snap = self.tracker.get_snapshot()
         if snap["daily_realized_pnl"] <= -self.config.daily_loss_limit:
-            return RiskCheckResult(
+            result = RiskCheckResult(
                 decision=RiskDecision.REJECTED,
                 approved_quantity=0,
                 reasons=[f"Daily Loss Limit hit (₹{abs(snap['daily_realized_pnl']):,.0f} / ₹{self.config.daily_loss_limit:,.0f}). "
                           "Trading halted for the day."],
             )
+            episode_id = self.tracker.claim_daily_loss_episode(True, trading_day=snap.get("date"))
+            if episode_id:
+                _publish_risk_alert(
+                    signal="DAILY_LOSS_LIMIT",
+                    symbol="PORTFOLIO",
+                    event_id=episode_id,
+                    timestamp=datetime.now(IST_TZ).isoformat(),
+                )
+            return result
+        self.tracker.claim_daily_loss_episode(False, trading_day=snap.get("date"))
+
+        # Master Task 14: Fail-closed guard for unattributed negative realized P&L on new entries
+        if not is_exit_or_reduction:
+            try:
+                unattr_count, unattr_loss = self.tracker.get_unattributed_realized_losses()
+            except Exception as unattr_err:
+                self.logger.error(f"Unattributed realized P&L check failed closed for {request.symbol}: {unattr_err}")
+                return RiskCheckResult(
+                    decision=RiskDecision.REJECTED,
+                    approved_quantity=0,
+                    reasons=[f"Unattributed realized P&L safety check failed closed: {unattr_err}"],
+                )
+            if unattr_count > 0:
+                return RiskCheckResult(
+                    decision=RiskDecision.REJECTED,
+                    approved_quantity=0,
+                    reasons=[
+                        f"Unresolved realized P&L attribution blocked new entry: "
+                        f"{unattr_count} unverified negative fill application(s) totaling "
+                        f"₹{abs(unattr_loss):,.2f} require execution-date verification."
+                    ],
+                )
 
         # Task 2: Daily profit target reached — warn but don't block
         if snap["daily_realized_pnl"] >= self.config.daily_profit_target:
@@ -581,12 +3182,22 @@ class LiveRiskEngine:
 
         # Task 2: Max consecutive losses
         if snap["consecutive_losses"] >= self.config.max_consecutive_losses:
-            return RiskCheckResult(
+            result = RiskCheckResult(
                 decision=RiskDecision.REJECTED,
                 approved_quantity=0,
                 reasons=[f"Max Consecutive Losses reached ({snap['consecutive_losses']}). "
                           "Please review strategy before continuing."],
             )
+            episode_id = self.tracker.claim_consecutive_loss_episode(True, trading_day=snap.get("date"))
+            if episode_id:
+                _publish_risk_alert(
+                    signal="MAX_CONSECUTIVE_LOSSES",
+                    symbol="PORTFOLIO",
+                    event_id=episode_id,
+                    timestamp=datetime.now(IST_TZ).isoformat(),
+                )
+            return result
+        self.tracker.claim_consecutive_loss_episode(False, trading_day=snap.get("date"))
 
         # Task 2: Max open trades
         if request.action.upper() == "BUY" and snap["open_trade_count"] >= self.config.max_open_trades:
@@ -605,15 +3216,25 @@ class LiveRiskEngine:
             )
 
         # Task 1: Position sizing — compute approved qty
-        # Try to get live margin from broker; fall back to config capital
-        available_margin = self._get_available_margin()
+        # Require verified live broker margin for new exposure-increasing entries
+        if not is_exit_or_reduction:
+            available_margin, margin_err = self._get_available_margin_checked()
+            if margin_err is not None or available_margin is None:
+                return RiskCheckResult(
+                    decision=RiskDecision.REJECTED,
+                    approved_quantity=0,
+                    reasons=[margin_err or "Broker funds unavailable: cannot validate entry margin."],
+                )
+        else:
+            available_margin = 0.0
+
         size_data = self.sizer.compute(request, available_margin)
         computed_qty = size_data.get("quantity", request.quantity)
         margin_req = size_data.get("margin_required", 0.0)
         trade_val = size_data.get("trade_value", request.price * request.quantity)
 
-        # Task 3: Available margin check
-        if margin_req > available_margin:
+        # Task 3: Available margin check (skip for exposure-reducing exits)
+        if not is_exit_or_reduction and margin_req > available_margin:
             reduced_qty = max(0, int(available_margin / max(request.price * (
                 self.config.get("intraday_margin_pct") / 100.0
                 if request.product == "I"
@@ -694,12 +3315,122 @@ class LiveRiskEngine:
 
     # ── Task 5: Kill Switch Controls ─────────────────────────────────────────
 
+    @contextmanager
+    def order_dispatch_guard(self, lock_token: str):
+        """Context manager delegating to tracker.order_dispatch_guard."""
+        with self.tracker.order_dispatch_guard(lock_token):
+            yield
+
+    @contextmanager
+    def protective_exit_dispatch_guard(self, lock_token: str, symbol: str, quantity: int):
+        """Context manager delegating to tracker.protective_exit_dispatch_guard."""
+        with self.tracker.protective_exit_dispatch_guard(lock_token, symbol, quantity):
+            yield
+
+    def authorize_protective_exit(self, request: OrderRiskRequest) -> RiskCheckResult:
+        """
+        Dedicated authorization path for risk-reducing protective exits.
+        Permits SELL orders reducing a confirmed long position even when Kill Switch
+        is active or auto_trading is disabled, without weakening entry gates or
+        re-enabling auto_trading.
+        """
+        if (
+            request.quantity is None
+            or isinstance(request.quantity, bool)
+            or not isinstance(request.quantity, int)
+            or request.price is None
+            or isinstance(request.price, bool)
+            or not math.isfinite(float(request.quantity))
+            or not math.isfinite(float(request.price))
+            or request.quantity <= 0
+            or request.price <= 0
+        ):
+            return RiskCheckResult(
+                decision=RiskDecision.REJECTED,
+                approved_quantity=0,
+                reasons=["Invalid protective exit parameters: quantity and price must be finite and greater than zero."],
+            )
+
+        action_upper = str(request.action or "").strip().upper()
+        sym_clean = str(request.symbol or "").strip().upper()
+        if action_upper != "SELL":
+            return RiskCheckResult(
+                decision=RiskDecision.REJECTED,
+                approved_quantity=0,
+                reasons=[
+                    f"Protective exit rejected: action '{action_upper}' is not a supported risk-reducing exit "
+                    "(short-position BUY cover is not supported by DailyRiskTracker)."
+                ],
+            )
+
+        if self.tracker.is_duplicate(sym_clean, action_upper, request.quantity, request.price):
+            return RiskCheckResult(
+                decision=RiskDecision.REJECTED,
+                approved_quantity=0,
+                reasons=[f"Duplicate protective exit detected: {sym_clean} SELL {request.quantity}@{request.price}."],
+            )
+
+        try:
+            with self.tracker._lock:
+                confirmed_pos = self.tracker.open_positions.get(sym_clean)
+                confirmed_qty = int(confirmed_pos.get("qty", 0)) if confirmed_pos else 0
+            if confirmed_qty <= 0:
+                return RiskCheckResult(
+                    decision=RiskDecision.REJECTED,
+                    approved_quantity=0,
+                    reasons=[f"Protective exit rejected: No confirmed long position exists for {sym_clean}."],
+                )
+
+            active_sells = [
+                o for o in self.tracker.get_active_pending_orders(sym_clean)
+                if str(o.get("action", "")).upper() == "SELL"
+            ]
+            reserved_sell_qty = sum(int(o.get("remaining_qty", 0)) for o in active_sells)
+            available_to_sell = confirmed_qty - reserved_sell_qty
+            if available_to_sell <= 0 or request.quantity > available_to_sell:
+                return RiskCheckResult(
+                    decision=RiskDecision.REJECTED,
+                    approved_quantity=0,
+                    reasons=[
+                        f"Protective exit overselling blocked: Requested {request.quantity}, "
+                        f"available {max(0, available_to_sell)} ({confirmed_qty} held - {reserved_sell_qty} pending sell)."
+                    ],
+                )
+        except Exception as e:
+            self.logger.error(f"Protective exit authorization failed closed for {sym_clean}: {e}")
+            return RiskCheckResult(
+                decision=RiskDecision.REJECTED,
+                approved_quantity=0,
+                reasons=[f"Protective exit safety check failed closed: {e}"],
+            )
+
+        return RiskCheckResult(
+            decision=RiskDecision.APPROVED,
+            approved_quantity=request.quantity,
+            warnings=(
+                ["Protective exit authorized while Kill Switch is active."]
+                if self.tracker.kill_switch
+                else []
+            ),
+            risk_report={
+                "symbol": sym_clean,
+                "action": "SELL",
+                "approved_quantity": request.quantity,
+                "confirmed_qty": confirmed_qty,
+                "available_to_sell": available_to_sell,
+                "kill_switch": self.tracker.kill_switch,
+            },
+        )
+
     def activate_kill_switch(self):
         """Emergency: stop all trading immediately."""
         self.tracker.activate_kill_switch()
 
     def deactivate_kill_switch(self):
         self.tracker.deactivate_kill_switch()
+
+    def reconcile_kill_switch_persistence_fault(self) -> bool:
+        return self.tracker.reconcile_kill_switch_persistence_fault()
 
     def disable_auto_trading(self):
         self.tracker.disable_auto_trading()
@@ -708,9 +3439,12 @@ class LiveRiskEngine:
         self.tracker.enable_auto_trading()
 
     def cancel_all_pending(self) -> Dict[str, Any]:
-        """Cancels all pending order locks (clears dedup set)."""
-        count = len(self.tracker.pending_order_keys)
-        self.tracker.pending_order_keys.clear()
+        """
+        Cancels pending order locks (clears dedup set) inside tracker mutex.
+        Active in-flight execution locks are protected regardless of caller thread
+        to prevent duplicate live order execution races.
+        """
+        count = self.tracker._cancel_pending_for_kill_switch()
         self.logger.warning(f"Cancelled {count} pending order locks via Kill Switch.")
         return {"cancelled_locks": count}
 
@@ -755,19 +3489,81 @@ class LiveRiskEngine:
             "auto_trading":        snap["auto_trading"],
         }
 
+    # ── Durable Pending Order API Delegates ──────────────────────────────────
+
+    def reserve_order_intent(self, *args, **kwargs) -> str:
+        return self.tracker.reserve_order_intent(*args, **kwargs)
+
+    def confirm_order_submitted(self, *args, **kwargs) -> bool:
+        return self.tracker.confirm_order_submitted(*args, **kwargs)
+
+    def get_pending_order(self, *args, **kwargs) -> Optional[Dict[str, Any]]:
+        return self.tracker.get_pending_order(*args, **kwargs)
+
+    def get_active_pending_orders(self, *args, **kwargs) -> List[Dict[str, Any]]:
+        return self.tracker.get_active_pending_orders(*args, **kwargs)
+
+    def get_active_pending_order_for_symbol(self, *args, **kwargs) -> Optional[Dict[str, Any]]:
+        return self.tracker.get_active_pending_order_for_symbol(*args, **kwargs)
+
+    def update_pending_order_status(self, *args, **kwargs) -> bool:
+        return self.tracker.update_pending_order_status(*args, **kwargs)
+
+    def record_fill(self, *args, **kwargs) -> FillRecordResult:
+        return self.tracker.record_fill(*args, **kwargs)
+
+    def get_order_fills(self, *args, **kwargs) -> List[Dict[str, Any]]:
+        return self.tracker.get_order_fills(*args, **kwargs)
+
+    def apply_fill_to_position(self, *args, **kwargs) -> PositionApplicationResult:
+        return self.tracker.apply_fill_to_position(*args, **kwargs)
+
+    def get_position_fill_applications(self, *args, **kwargs) -> List[Dict[str, Any]]:
+        return self.tracker.get_position_fill_applications(*args, **kwargs)
+
     # ── Internal Helpers ─────────────────────────────────────────────────────
 
-    def _get_available_margin(self) -> float:
-        """Try live Paytm broker funds; fall back to config capital."""
+    def _get_available_margin_checked(self) -> Tuple[Optional[float], Optional[str]]:
+        """Query live Paytm broker funds; fail closed when unavailable or invalid."""
         try:
             from broker.paytm.paytm_broker import PaytmBroker
             broker = PaytmBroker()
-            if broker.is_connected:
-                funds = broker.get_funds()
-                return float(funds.available_margin)
+        except Exception as e:
+            return None, f"Broker funds unavailable: broker initialization failed ({e})."
+
+        if not getattr(broker, "is_connected", False):
+            return None, "Broker funds unavailable: Paytm broker is disconnected."
+
+        try:
+            funds = broker.get_funds()
+        except Exception as e:
+            return None, f"Broker funds unavailable: get_funds() failed ({e})."
+
+        if funds is None:
+            return None, "Broker funds unavailable: get_funds() returned None."
+
+        raw_margin = (
+            funds.get("available_margin")
+            if isinstance(funds, dict)
+            else getattr(funds, "available_margin", None)
+        )
+        if raw_margin is None or isinstance(raw_margin, bool):
+            return None, "Broker funds unavailable: available_margin is missing."
+
+        try:
+            margin = float(raw_margin)
         except Exception:
-            pass
-        return float(self.config.capital) * 0.85  # conservative fallback (85% of config capital)
+            return None, f"Broker funds unavailable: non-numeric available_margin ({raw_margin!r})."
+
+        if not math.isfinite(margin) or margin <= 0.0:
+            return None, f"Broker funds unavailable: invalid available_margin ({raw_margin!r})."
+
+        return margin, None
+
+    def _get_available_margin(self) -> float:
+        """Query live Paytm broker funds for reporting; returns 0.0 when unavailable."""
+        margin, _ = self._get_available_margin_checked()
+        return margin if margin is not None else 0.0
 
     def _build_risk_report(
         self,

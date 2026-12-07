@@ -1854,6 +1854,242 @@ def _delayed_startup_scan():
     except Exception as e:
         logger.warning(f"Background startup scan encountered error (isolated): {e}")
 
+# ── Execution Reconciliation Background Scheduler (Master Task 4) ─────────────
+_reconciliation_task: Optional[asyncio.Task] = None
+_reconciliation_stop_event: Optional[asyncio.Event] = None
+_reconciliation_lock_guard = threading.Lock()
+_reconciliation_startup_lock: Optional[asyncio.Lock] = None
+_reconciliation_startup_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_reconciliation_startup_lock() -> asyncio.Lock:
+    """Returns an asyncio.Lock bound to the currently running event loop."""
+    global _reconciliation_startup_lock, _reconciliation_startup_lock_loop
+    running_loop = asyncio.get_running_loop()
+    with _reconciliation_lock_guard:
+        if _reconciliation_startup_lock is None or _reconciliation_startup_lock_loop is not running_loop:
+            _reconciliation_startup_lock = asyncio.Lock()
+            _reconciliation_startup_lock_loop = running_loop
+        return _reconciliation_startup_lock
+
+
+def _is_execution_reconciliation_enabled() -> bool:
+    """Checks whether the background execution reconciliation scheduler is enabled (disabled by default)."""
+    return os.getenv("EXECUTION_RECONCILIATION_ENABLED", "false").strip().lower() in (
+        "true", "1", "yes", "t", "enabled", "on"
+    )
+
+
+def _get_execution_reconciliation_interval_seconds() -> float:
+    """Parses EXECUTION_RECONCILIATION_INTERVAL_SECONDS with safe default 20s and min clamp 5s."""
+    raw = os.getenv("EXECUTION_RECONCILIATION_INTERVAL_SECONDS", "20").strip()
+    try:
+        val = float(raw)
+        if math.isnan(val) or math.isinf(val):
+            return 20.0
+        return max(5.0, min(3600.0, val))
+    except (ValueError, TypeError):
+        return 20.0
+
+
+def _get_execution_reconciliation_max_backoff_seconds(interval_seconds: Optional[float] = None) -> float:
+    """Parses EXECUTION_RECONCILIATION_MAX_BACKOFF_SECONDS with safe default 180s."""
+    base_interval = interval_seconds if interval_seconds is not None else _get_execution_reconciliation_interval_seconds()
+    raw = os.getenv("EXECUTION_RECONCILIATION_MAX_BACKOFF_SECONDS", "180").strip()
+    try:
+        val = float(raw)
+        if math.isnan(val) or math.isinf(val):
+            val = 180.0
+    except (ValueError, TypeError):
+        val = 180.0
+    return max(base_interval, min(3600.0, val))
+
+
+def _resolve_reconciliation_broker():
+    """Resolves active broker from app.state.broker or BrokerManager without initiating login."""
+    broker = getattr(getattr(app, "state", None), "broker", None)
+    if broker is not None:
+        return broker
+    try:
+        from broker.broker_manager import BrokerManager
+        bm = BrokerManager()
+        return bm.get_broker()
+    except Exception as b_err:
+        logger.debug(f"Reconciliation scheduler could not resolve broker from BrokerManager: {b_err}")
+        return None
+
+
+async def _execution_reconciliation_loop(stop_event: asyncio.Event):
+    """
+    Single-flight background reconciliation loop.
+    Runs ExecutionReconciliationService.run_reconciliation_cycle() in a worker thread
+    under the shared _RECONCILIATION_LOCK. Never places, modifies, cancels, or resubmits orders.
+    """
+    interval = _get_execution_reconciliation_interval_seconds()
+    max_backoff = _get_execution_reconciliation_max_backoff_seconds(interval)
+    current_backoff = 0.0
+
+    while not stop_event.is_set():
+        try:
+            rec_state = getattr(getattr(app, "state", None), "reconciliation_recovery", None)
+            if not rec_state or not rec_state.get("completed") or not rec_state.get("success"):
+                logger.debug("Scheduled reconciliation skipped: startup recovery not completed successfully.")
+            else:
+                broker = _resolve_reconciliation_broker()
+                if broker is None or not getattr(broker, "is_connected", False):
+                    logger.debug("Scheduled reconciliation skipped: broker unavailable or disconnected.")
+                else:
+                    from config.config import AppConfig
+                    from core.live_risk_engine import DailyRiskTracker
+                    from core.execution_reconciliation_service import ExecutionReconciliationService
+
+                    app_cfg = AppConfig()
+                    expected_client_id = app_cfg.get_paytm_client_id()
+                    if not expected_client_id:
+                        logger.warning("Scheduled reconciliation failed closed: missing configured Paytm client_id.")
+                        current_backoff = min(
+                            max_backoff,
+                            current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
+                        )
+                    else:
+                        tracker = DailyRiskTracker.get_instance()
+                        service = ExecutionReconciliationService(
+                            broker=broker,
+                            tracker=tracker,
+                            config=app_cfg,
+                            expected_client_id=expected_client_id,
+                            enforce_identity=True,
+                        )
+
+                        def _run_scheduled_cycle():
+                            acquired = _RECONCILIATION_LOCK.acquire(blocking=False)
+                            if not acquired:
+                                return None, "LOCKED"
+                            try:
+                                res = service.run_reconciliation_cycle()
+                                return res, None
+                            except Exception as run_err:
+                                return None, run_err
+                            finally:
+                                _RECONCILIATION_LOCK.release()
+
+                        cycle_res, status_flag = await asyncio.to_thread(_run_scheduled_cycle)
+
+                        if status_flag == "LOCKED":
+                            logger.debug("Scheduled reconciliation skipped: _RECONCILIATION_LOCK is occupied.")
+                        elif status_flag is not None:
+                            logger.warning(f"Scheduled reconciliation cycle raised error: {status_flag}")
+                            current_backoff = min(
+                                max_backoff,
+                                current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
+                            )
+                        elif cycle_res is None or not getattr(cycle_res, "success", False):
+                            err_count = len(getattr(cycle_res, "errors", []) or [])
+                            disc_count = len(getattr(cycle_res, "discrepancies", []) or [])
+                            logger.warning(
+                                f"Scheduled reconciliation cycle completed with issues "
+                                f"(errors={err_count}, discrepancies={disc_count})."
+                            )
+                            current_backoff = min(
+                                max_backoff,
+                                current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
+                            )
+                        else:
+                            current_backoff = 0.0
+                            logger.debug(
+                                f"Scheduled reconciliation cycle succeeded "
+                                f"(orders={cycle_res.reconciled_orders_count}, "
+                                f"new_fills={cycle_res.new_fills_count}, "
+                                f"applied_fills={cycle_res.applied_fills_count})."
+                            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as loop_err:
+            logger.error(f"Unexpected error in execution reconciliation scheduler loop: {loop_err}")
+            current_backoff = min(
+                max_backoff,
+                current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
+            )
+
+        wait_seconds = current_backoff if current_backoff > 0 else interval
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=wait_seconds)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _maybe_start_execution_reconciliation() -> bool:
+    """
+    Starts the single-flight ExecutionReconciliationService background task
+    when EXECUTION_RECONCILIATION_ENABLED is true and startup recovery succeeded.
+    """
+    if not _is_execution_reconciliation_enabled():
+        return False
+
+    global _reconciliation_task, _reconciliation_stop_event
+    lock = _get_reconciliation_startup_lock()
+    async with lock:
+        if not _is_execution_reconciliation_enabled():
+            return False
+
+        rec_state = getattr(getattr(app, "state", None), "reconciliation_recovery", None)
+        if not rec_state or not rec_state.get("completed") or not rec_state.get("success"):
+            logger.warning("Execution reconciliation scheduler not started: startup recovery failed or incomplete.")
+            return False
+
+        running_loop = asyncio.get_running_loop()
+        if (
+            _reconciliation_task is not None
+            and not _reconciliation_task.done()
+            and getattr(_reconciliation_task, "get_loop", lambda: None)() is running_loop
+        ):
+            logger.info("Execution reconciliation scheduler is already running; skipping duplicate startup.")
+            return True
+
+        stop_event = asyncio.Event()
+        _reconciliation_stop_event = stop_event
+        _reconciliation_task = asyncio.create_task(
+            _execution_reconciliation_loop(stop_event),
+            name="execution_reconciliation_scheduler",
+        )
+        if hasattr(app, "state"):
+            app.state.execution_reconciliation_task = _reconciliation_task
+        logger.info("Execution reconciliation background scheduler started.")
+        return True
+
+
+async def _stop_execution_reconciliation():
+    """Gracefully wakes and awaits the execution reconciliation scheduler task on shutdown."""
+    global _reconciliation_task, _reconciliation_stop_event
+    if _reconciliation_stop_event is not None:
+        _reconciliation_stop_event.set()
+    if _reconciliation_task is not None:
+        try:
+            running_loop = asyncio.get_running_loop()
+            if getattr(_reconciliation_task, "get_loop", lambda: None)() is running_loop:
+                if not _reconciliation_task.done():
+                    logger.info("Waiting for execution reconciliation scheduler to finish...")
+                    await asyncio.wait_for(_reconciliation_task, timeout=15.0)
+        except asyncio.TimeoutError:
+            logger.warning("Execution reconciliation scheduler did not stop within timeout; cancelling.")
+            _reconciliation_task.cancel()
+            try:
+                await _reconciliation_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        except (asyncio.CancelledError, Exception) as e:
+            logger.debug(f"Execution reconciliation scheduler stopped during shutdown: {e}")
+        finally:
+            _reconciliation_task = None
+            _reconciliation_stop_event = None
+            if hasattr(app, "state"):
+                app.state.execution_reconciliation_task = None
+    else:
+        _reconciliation_stop_event = None
+        if hasattr(app, "state"):
+            app.state.execution_reconciliation_task = None
+
+
 _INTRADAY_SCHEDULER_LOCK = threading.Lock()
 _intraday_scheduler_thread: Optional[threading.Thread] = None
 _intraday_scheduler_stop_event: Optional[threading.Event] = None
@@ -1974,6 +2210,102 @@ def _stop_intraday_scheduler(timeout: float = 5.0) -> None:
     if hasattr(app, "state"):
         app.state.intraday_scheduler_thread = None
 
+
+# Single-flight concurrency lock for execution reconciliation (PH4C-B)
+_RECONCILIATION_LOCK = threading.Lock()
+
+def _sync_startup_recovery() -> Dict[str, Any]:
+    """
+    Executes local restart recovery using the shared DailyRiskTracker instance.
+    Runs strictly on local SQLite state without broker network calls.
+    Quarantines unverified legacy fills and reapplies verified unapplied fills.
+    """
+    with _RECONCILIATION_LOCK:
+        try:
+            from core.live_risk_engine import DailyRiskTracker
+            from core.execution_reconciliation_service import ExecutionReconciliationService
+            from config.config import AppConfig
+
+            tracker = DailyRiskTracker.get_instance()
+            app_cfg = AppConfig()
+            expected_cid = app_cfg.get_paytm_client_id()
+
+            svc = ExecutionReconciliationService(
+                tracker=tracker,
+                broker=None,
+                config=app_cfg,
+                expected_client_id=expected_cid,
+            )
+
+            results = svc.recover_unapplied_fills()
+            applied_cnt = sum(1 for r in results if getattr(r, "status", None) in ("APPLIED", "ALREADY_APPLIED"))
+            discrepancy_cnt = sum(1 for r in results if getattr(r, "status", None) == "DISCREPANCY")
+            quarantined_cnt = len(svc.quarantined_fills)
+            failed_cnt = sum(1 for r in results if not getattr(r, "success", False) and getattr(r, "status", None) != "DISCREPANCY")
+
+            success = (discrepancy_cnt == 0 and quarantined_cnt == 0 and failed_cnt == 0)
+
+            errors: List[str] = []
+            if discrepancy_cnt > 0:
+                errors.append(f"{discrepancy_cnt} recovery discrepancies detected")
+            if quarantined_cnt > 0:
+                errors.append(f"{quarantined_cnt} unverified legacy fills quarantined")
+            if failed_cnt > 0:
+                errors.append(f"{failed_cnt} fills failed application")
+
+            status_payload = {
+                "attempted": True,
+                "completed": True,
+                "success": success,
+                "applied_count": applied_cnt,
+                "quarantined_count": quarantined_cnt,
+                "discrepancy_count": discrepancy_cnt,
+                "errors": errors,
+                "timestamp": time.time(),
+            }
+
+            if not success:
+                logger.warning(f"Startup restart recovery completed with discrepancies: {'; '.join(errors)}")
+            else:
+                logger.info(f"Startup restart recovery completed successfully. Applied fills: {applied_cnt}")
+
+            return status_payload
+        except Exception as exc:
+            logger.error(f"Startup restart recovery failed with exception: {exc}", exc_info=True)
+            return {
+                "attempted": True,
+                "completed": False,
+                "success": False,
+                "applied_count": 0,
+                "quarantined_count": 0,
+                "discrepancy_count": 0,
+                "errors": [str(exc)],
+                "timestamp": time.time(),
+            }
+
+async def _run_startup_recovery():
+    """Runs synchronous startup recovery in a thread without blocking the event loop."""
+    res = await asyncio.to_thread(_sync_startup_recovery)
+    app.state.reconciliation_recovery = res
+
+def _get_or_run_recovery_state(request: Optional[Request] = None) -> Dict[str, Any]:
+    """Retrieves recovery status from app.state, running it safely if not yet attempted."""
+    app_obj = None
+    if request is not None:
+        try:
+            if "app" in request.scope:
+                app_obj = getattr(request, "app", None)
+        except Exception:
+            app_obj = None
+    if app_obj is None:
+        app_obj = app
+
+    rec_state = getattr(getattr(app_obj, "state", None), "reconciliation_recovery", None)
+    if rec_state is None or not rec_state.get("attempted", False):
+        rec_state = _sync_startup_recovery()
+        if hasattr(app_obj, "state"):
+            app_obj.state.reconciliation_recovery = rec_state
+    return rec_state
 
 # ── Phase 4 Freshness Telemetry Worker Lifecycle (Task P4-R2D / P4-R2D-FIX1) ─
 import inspect as _inspect
@@ -2427,13 +2759,19 @@ async def _maybe_start_freshness_telemetry() -> bool:
 @app.on_event("startup")
 async def startup_event():
     logger.info("Server booted successfully. Mobile API ready.")
+    # 1. Startup restart recovery for execution reconciliation (PH4C-B)
+    await _run_startup_recovery()
     # 3. Freshness Telemetry Worker (Disabled by default via FRESHNESS_TELEMETRY_ENABLED)
     await _maybe_start_freshness_telemetry()
+    # 4. Execution Reconciliation Scheduler (Disabled by default via EXECUTION_RECONCILIATION_ENABLED)
+    await _maybe_start_execution_reconciliation()
     threading.Thread(target=_delayed_startup_scan, daemon=True).start()
     # 5. Intraday Scanner Scheduler (Disabled by default via INTRADAY_SCHEDULER_ENABLED)
     _maybe_start_intraday_scheduler()
 @app.on_event("shutdown")
 async def shutdown_event():
+    # 0. Gracefully stop Execution Reconciliation Scheduler if running
+    await _stop_execution_reconciliation()
     # 0.1 Gracefully stop Intraday Scanner Scheduler if running
     _stop_intraday_scheduler()
     # 0A. Cleanly cancel and await late-attachment watcher task if running
@@ -4472,6 +4810,21 @@ async def execute_order(request: Request):
     if not req.confirmed:
         raise HTTPException(status_code=400, detail="Order execution unconfirmed. User confirmation required before live placement.")
 
+    # ── Startup Recovery Safeguard (PH4C-B) ──────────────────────────────────
+    recovery_state = _get_or_run_recovery_state(request)
+    if not recovery_state or not recovery_state.get("completed") or not recovery_state.get("success"):
+        err_detail = "Live order submission unavailable: Execution reconciliation recovery not ready or unresolved discrepancies exist."
+        if recovery_state and recovery_state.get("errors"):
+            err_detail += f" Errors: {recovery_state.get('errors')}"
+        elif recovery_state and recovery_state.get("discrepancy_count", 0) > 0:
+            err_detail += f" Unresolved discrepancies: {recovery_state.get('discrepancy_count')}."
+        logger.error(f"Live order execution blocked: {err_detail}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=err_detail,
+        )
+    # ─────────────────────────────────────────────────────────────────────────
+
     try:
         from core.paytm_order_engine import PaytmOrderEngine
         from broker.utils.exceptions import (
@@ -4597,6 +4950,138 @@ async def get_order_audit_logs(limit: int = 50, request: Request = None):
     except Exception as e:
         logger.warning(f"Order audit logs fallback: {e}")
         return {"audit_logs": [], "count": 0, "timestamp": time.time(), "warning": str(e)}
+
+
+@v1_router.post("/orders/reconcile", tags=["Orders"])
+async def reconcile_orders(request: Request):
+    """
+    Controlled Execution Reconciliation Endpoint (PH4C-B).
+    Reconciles actual broker order book into pending orders, immutable fill evidence,
+    and open positions with strict broker client identity verification.
+    """
+    _validate_trading_token(request)
+
+    # 1. Verify startup recovery readiness
+    recovery_status = _get_or_run_recovery_state(request)
+    if not recovery_status or not recovery_status.get("completed") or not recovery_status.get("success"):
+        err_detail = "Reconciliation unavailable: Startup restart recovery has not completed successfully."
+        if recovery_status and recovery_status.get("errors"):
+            err_detail += f" Errors: {recovery_status.get('errors')}"
+        elif recovery_status and recovery_status.get("discrepancy_count", 0) > 0:
+            err_detail += f" Unresolved discrepancies: {recovery_status.get('discrepancy_count')}."
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=err_detail,
+        )
+
+    # 2. Obtain existing connected Paytm broker object
+    app_obj = None
+    try:
+        if "app" in request.scope:
+            app_obj = getattr(request, "app", None)
+    except Exception:
+        app_obj = None
+    if app_obj is None:
+        app_obj = app
+
+    broker = getattr(getattr(app_obj, "state", None), "broker", None)
+    if broker is None:
+        try:
+            from broker.broker_manager import BrokerManager
+            bm = BrokerManager()
+            broker = bm.get_broker()
+        except Exception as b_err:
+            logger.error(f"Failed to obtain broker from BrokerManager: {b_err}")
+            broker = None
+
+    if broker is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reconciliation failed: No active broker adapter available.",
+        )
+
+    if not getattr(broker, "is_connected", False):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reconciliation failed: Active broker is not connected.",
+        )
+
+    # 3. Obtain shared DailyRiskTracker instance
+    from core.live_risk_engine import DailyRiskTracker
+    tracker = DailyRiskTracker.get_instance()
+
+    # 4. Resolve configured Paytm client ID through existing AppConfig contract
+    from config.config import AppConfig
+    app_cfg = AppConfig()
+    expected_client_id = app_cfg.get_paytm_client_id()
+    if not expected_client_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reconciliation failed: Missing or invalid configured Paytm client_id.",
+        )
+
+    # 5. Construct ExecutionReconciliationService using actual inspected constructor
+    from core.execution_reconciliation_service import ExecutionReconciliationService
+    service = ExecutionReconciliationService(
+        broker=broker,
+        tracker=tracker,
+        config=app_cfg,
+        expected_client_id=expected_client_id,
+        enforce_identity=True,
+    )
+
+    # 6. Single-flight non-blocking lock acquisition and execution
+    def _sync_reconciliation_runner():
+        acquired = _RECONCILIATION_LOCK.acquire(blocking=False)
+        if not acquired:
+            return None, "LOCKED"
+        try:
+            res = service.run_reconciliation_cycle()
+            return res, None
+        except Exception as run_err:
+            logger.error(f"Execution reconciliation cycle exception: {run_err}", exc_info=True)
+            return None, run_err
+        finally:
+            _RECONCILIATION_LOCK.release()
+
+    cycle_res, lock_status = await asyncio.to_thread(_sync_reconciliation_runner)
+
+    if lock_status == "LOCKED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A reconciliation cycle is already active. Duplicate concurrent requests rejected.",
+        )
+
+    if isinstance(lock_status, Exception):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Reconciliation cycle encountered error: {str(lock_status)}",
+        )
+
+    # 7. Return safe summary of actual result
+    meta = _get_provider_metadata()
+    return {
+        "status": "ok" if cycle_res.success else "error",
+        "success": cycle_res.success,
+        "reconciled_orders_count": cycle_res.reconciled_orders_count,
+        "new_fills_count": cycle_res.new_fills_count,
+        "applied_fills_count": cycle_res.applied_fills_count,
+        "recovered_fills_count": cycle_res.recovered_fills_count,
+        "quarantined_fills_count": len(cycle_res.quarantined_fills),
+        "discrepancies_count": len(cycle_res.discrepancies),
+        "discrepancies": [
+            {
+                "reason": d.get("reason"),
+                "order_no": d.get("order_no"),
+                "detail": d.get("detail"),
+            }
+            for d in cycle_res.discrepancies
+        ],
+        "unmatched_broker_orders_count": len(cycle_res.unmatched_broker_orders),
+        "errors": cycle_res.errors,
+        "timestamp": time.time(),
+        **meta,
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
