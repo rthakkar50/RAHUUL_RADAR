@@ -10,25 +10,48 @@ import os
 import sys
 import json
 import math
+import hmac
 from datetime import datetime, timezone, timedelta
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 from market.universe import get_fno_symbols, get_nifty200_symbols
 logger = get_logger(__name__)
 
-# Initialize FastAPI App
+# Initialize FastAPI App (Documentation Default OFF; Strict Whitelist Opt-In)
+raw_env = os.getenv("ENVIRONMENT", "").strip().lower()
+raw_enable_docs = os.getenv("ENABLE_API_DOCS", "").strip().lower()
+
+# Whitelist of allowed non-production environments for documentation
+ALLOWED_DOCS_ENVIRONMENTS = {"development", "local", "test"}
+
+docs_enabled = (
+    raw_env in ALLOWED_DOCS_ENVIRONMENTS
+    and raw_enable_docs in ("true", "1", "yes")
+)
+
 app = FastAPI(
     title="RAHUUL_RADAR Mobile API",
     description="API for the RAHUUL_RADAR Flutter Mobile Application",
-    version="1.0.0"
+    version="1.0.0",
+    docs_url="/docs" if docs_enabled else None,
+    redoc_url="/redoc" if docs_enabled else None,
+    openapi_url="/openapi.json" if docs_enabled else None,
 )
 
-# Security & CORS Configuration
-allowed_origins = os.getenv("ALLOWED_ORIGINS", "*").split(",")
+# Security & CORS Configuration (Default-Deny Credentials & Explicit Origins)
+raw_origins = os.getenv("ALLOWED_ORIGINS", "").strip()
+allowed_origins: List[str] = [orig.strip() for orig in raw_origins.split(",") if orig.strip()]
+
+cors_allow_creds_raw = os.getenv("CORS_ALLOW_CREDENTIALS", "false").strip().lower()
+cors_allow_credentials = cors_allow_creds_raw in ("true", "1", "yes", "t", "enabled", "on")
+
+# Wildcard Safety Force: If "*" is present anywhere in origins, force credentials FALSE
+if "*" in allowed_origins or any(o == "*" for o in allowed_origins):
+    cors_allow_credentials = False
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins if allowed_origins != ["*"] else ["*"],
-    allow_credentials=True,
+    allow_origins=allowed_origins if allowed_origins else [],
+    allow_credentials=cors_allow_credentials,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
@@ -40,7 +63,8 @@ async def add_security_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
-    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if request.url.scheme == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
 # Global Exception Handler (Sanitized for Production)
@@ -2517,7 +2541,9 @@ _PORTFOLIO_DB = _os.path.join(_os.path.dirname(_os.path.dirname(__file__)), "dat
 _STARTING_CAPITAL = 1_000_000.0  # matches AppConfig default
 
 @v1_router.get("/portfolio", tags=["Portfolio"])
-async def get_portfolio():
+async def get_portfolio(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Portfolio endpoint called")
     try:
         summary = {
@@ -2657,19 +2683,25 @@ async def get_portfolio():
 
 # Trade Journal API Routes (SPRINT-233)
 @v1_router.get("/journal/open", tags=["Journal"])
-async def get_open_journal_trades():
+async def get_open_journal_trades(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     from core.live_trade_journal import journal_engine
     trades = journal_engine.get_open_trades()
     return {"status": "ok", "count": len(trades), "trades": trades}
 
 @v1_router.get("/journal/closed", tags=["Journal"])
-async def get_closed_journal_trades():
+async def get_closed_journal_trades(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     from core.live_trade_journal import journal_engine
     trades = journal_engine.get_closed_trades()
     return {"status": "ok", "count": len(trades), "trades": trades}
 
 @v1_router.get("/journal/{trade_id}", tags=["Journal"])
-async def get_journal_trade_by_id(trade_id: str):
+async def get_journal_trade_by_id(trade_id: str, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     from core.live_trade_journal import journal_engine
     trade = journal_engine.get_trade_by_id(trade_id)
     if not trade:
@@ -2677,7 +2709,9 @@ async def get_journal_trade_by_id(trade_id: str):
     return {"status": "ok", "trade": trade}
 
 @v1_router.get("/journal", tags=["Journal"])
-async def get_trade_journal():
+async def get_trade_journal(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Trade journal endpoint called")
     try:
         from core.live_trade_journal import journal_engine
@@ -3211,10 +3245,12 @@ async def get_global_macro_analysis():
 
 # AI Forensics API Route (SPRINT-250)
 @v1_router.get("/forensics", tags=["AI Forensics"])
-async def get_ai_forensics_analysis():
+async def get_ai_forensics_analysis(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("AI Forensics endpoint called")
     try:
-        journal_res = await get_trade_journal()
+        journal_res = await get_trade_journal(request)
         all_trades = journal_res.get("trades", []) if isinstance(journal_res, dict) else []
         analytics_data = journal_res.get("analytics", {}) if isinstance(journal_res, dict) else {}
         
@@ -3331,14 +3367,16 @@ async def get_ai_forensics_analysis():
 
 # AI Portfolio Optimizer API Route (SPRINT-251)
 @v1_router.get("/portfolio-optimizer", tags=["Portfolio Optimizer"])
-async def get_ai_portfolio_optimizer_analysis():
+async def get_ai_portfolio_optimizer_analysis(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("AI Portfolio Optimizer endpoint called")
     try:
-        portfolio_res = await get_portfolio()
+        portfolio_res = await get_portfolio(request)
         holdings = portfolio_res.get("positions", []) if isinstance(portfolio_res, dict) else []
         summary = portfolio_res.get("summary", {}) if isinstance(portfolio_res, dict) else {}
         
-        risk_res = await get_risk_report()
+        risk_res = await get_risk_report(request)
         risk_data = risk_res.get("risk_metrics", {}) if isinstance(risk_res, dict) else {}
 
         if not holdings:
@@ -3422,14 +3460,16 @@ async def get_ai_portfolio_optimizer_analysis():
 
 # AI Risk Command Center API Route (SPRINT-252)
 @v1_router.get("/risk-command", tags=["Risk Command Center"])
-async def get_ai_risk_command_analysis():
+async def get_ai_risk_command_analysis(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("AI Risk Command Center endpoint called")
     try:
-        portfolio_res = await get_portfolio()
+        portfolio_res = await get_portfolio(request)
         holdings = portfolio_res.get("positions", []) if isinstance(portfolio_res, dict) else []
         summary = portfolio_res.get("summary", {}) if isinstance(portfolio_res, dict) else {}
         
-        risk_res = await get_risk_report()
+        risk_res = await get_risk_report(request)
         risk_metrics = risk_res.get("risk_metrics", {}) if isinstance(risk_res, dict) else {}
         
         if not holdings:
@@ -3599,10 +3639,12 @@ async def get_fno_option_chain(symbol: str = "NIFTY", expiry: Optional[str] = No
 
 # Quant Lab API Route (SPRINT-255)
 @v1_router.get("/quant/backtest", tags=["Quant Lab"])
-async def get_quant_backtest_analysis(symbol: Optional[str] = None):
+async def get_quant_backtest_analysis(symbol: Optional[str] = None, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Quant Lab backtest endpoint called")
     try:
-        journal_res = await get_trade_journal()
+        journal_res = await get_trade_journal(request)
         all_trades = journal_res.get("trades", []) if isinstance(journal_res, dict) else []
         analytics_data = journal_res.get("analytics", {}) if isinstance(journal_res, dict) else {}
         
@@ -3722,7 +3764,9 @@ class OrderExecutionReq(BaseModel):
     confirmed: bool = Field(True, description="Must be true for live order execution")
 
 @v1_router.post("/orders/preview", tags=["Orders"])
-async def preview_order(req: OrderPreviewReq):
+async def preview_order(req: OrderPreviewReq, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info(f"Order preview request for {req.symbol} {req.action} {req.quantity}")
     try:
         from core.paytm_order_engine import PaytmOrderEngine
@@ -3743,8 +3787,169 @@ async def preview_order(req: OrderPreviewReq):
         logger.error(f"Order preview failed: {e}")
         raise HTTPException(status_code=500, detail=f"Preview failed: {str(e)}")
 
+def _is_api_auth_enforced() -> bool:
+    """Returns True if trading API key authentication is strictly enforced."""
+    val = os.getenv("ENFORCE_API_AUTH", "false").strip().lower()
+    return val in ("true", "1", "yes", "t", "enabled", "on")
+
+
+def _validate_trading_token(request: Request) -> bool:
+    """
+    Validates trading API key authentication for Category 4 endpoints.
+    Inspects all supplied credential headers: X-Api-Key, Authorization, and X-Admin-Token.
+    Fails closed (HTTP 401) if any supplied credential header is invalid, malformed, empty, or conflicting.
+    
+    Staged vs Enforced Policy:
+    - Staged mode (ENFORCE_API_AUTH=false) permits the request ONLY when ABSOLUTELY NO credential headers are supplied.
+    - If ANY credential header is supplied (including X-Admin-Token), credentials MUST be fully validated.
+    - An Admin Token alone NEVER authorizes trading endpoints (rejects with HTTP 401).
+    - If both Admin Token and Trading Key are supplied, both must be valid.
+    """
+    # Duplicate header pollution check
+    if len(request.headers.getlist("x-api-key")) > 1 or len(request.headers.getlist("authorization")) > 1 or len(request.headers.getlist("x-admin-token")) > 1:
+        logger.warning("Trading auth rejected: ambiguous duplicate credential headers supplied.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: Ambiguous duplicate credential headers supplied.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    server_key = os.getenv("RADAR_API_KEY")
+    server_admin = os.getenv("RADAR_ADMIN_TOKEN") or os.getenv("ADMIN_API_KEY")
+
+    x_api_key_raw = request.headers.get("x-api-key")
+    auth_header_raw = request.headers.get("authorization")
+    x_admin_token_raw = request.headers.get("x-admin-token")
+
+    # Step 1: Inspect Authorization header syntax if present
+    auth_bearer_token: Optional[str] = None
+    if auth_header_raw is not None:
+        auth_header_str = auth_header_raw.strip()
+        if not auth_header_str:
+            logger.warning("Trading auth rejected: empty Authorization header.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Malformed or empty Authorization header.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        parts = auth_header_str.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            logger.warning("Trading auth rejected: malformed Authorization header or empty Bearer token.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Malformed Authorization header; expected 'Bearer <token>'.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        auth_bearer_token = parts[1].strip()
+
+    # Step 2: Inspect X-Api-Key header if present
+    x_api_key: Optional[str] = None
+    if x_api_key_raw is not None:
+        val = x_api_key_raw.strip()
+        if not val:
+            logger.warning("Trading auth rejected: empty X-Api-Key header.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Empty X-Api-Key header.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        x_api_key = val
+
+    # Step 3: Inspect X-Admin-Token header if present
+    x_admin_token: Optional[str] = None
+    if x_admin_token_raw is not None:
+        val = x_admin_token_raw.strip()
+        if not val:
+            logger.warning("Trading auth rejected: empty X-Admin-Token header.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Empty X-Admin-Token header.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        x_admin_token = val
+        if not server_admin or not server_admin.strip():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Admin service unavailable: server administrative credentials not configured."
+            )
+        if not hmac.compare_digest(x_admin_token.encode("utf-8"), server_admin.strip().encode("utf-8")):
+            logger.warning("Trading auth rejected: invalid asserted X-Admin-Token.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Invalid admin credentials provided on trading endpoint.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    # Step 4: If ABSOLUTELY NO credentials provided:
+    if x_api_key is None and auth_bearer_token is None and x_admin_token is None:
+        if not _is_api_auth_enforced():
+            logger.warning(
+                "Trading endpoint accessed without credentials in staged mode "
+                "(ENFORCE_API_AUTH is disabled/unset). Permitted for legacy clients compatibility."
+            )
+            return True
+        logger.warning("Trading endpoint rejected: missing trading API key in enforced mode.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: Trading API key required in X-Api-Key or Authorization header.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Step 5: Admin Token supplied alone without Trading Key -> MUST REJECT WITH 401
+    if x_api_key is None and auth_bearer_token is None:
+        logger.warning("Trading auth rejected: Admin Token supplied alone without Trading API Key.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: Trading API key required in X-Api-Key or Authorization header (Admin Token alone insufficient).",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Step 6: Validate server trading key configuration
+    if not server_key or not server_key.strip():
+        logger.error("Trading endpoint rejected: server trading API key not configured (RADAR_API_KEY).")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Trading service unavailable: server trading API key not configured."
+        )
+    server_key_bytes = server_key.strip().encode("utf-8")
+
+    # Step 7: Validate every supplied trading credential
+    if x_api_key is not None:
+        if not hmac.compare_digest(x_api_key.encode("utf-8"), server_key_bytes):
+            logger.warning("Trading auth rejected: invalid X-Api-Key.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Invalid trading API key in X-Api-Key.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    if auth_bearer_token is not None:
+        if not hmac.compare_digest(auth_bearer_token.encode("utf-8"), server_key_bytes):
+            logger.warning("Trading auth rejected: invalid Bearer token.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Invalid trading API key in Authorization Bearer token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    return True
+
+
 @v1_router.post("/orders/execute", tags=["Orders"])
-async def execute_order(req: OrderExecutionReq):
+async def execute_order(request: Request):
+    _validate_trading_token(request)
+
+    # Body parsing happens strictly after authentication
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid request body: expected JSON object.")
+        req = OrderExecutionReq(**body)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid order request body: {str(e)}")
+
     logger.info(f"Live order execution attempt for {req.symbol} {req.action} {req.quantity}")
     if not req.confirmed:
         raise HTTPException(status_code=400, detail="Order execution unconfirmed. User confirmation required before live placement.")
@@ -3766,6 +3971,8 @@ async def execute_order(req: OrderExecutionReq):
             product=req.product
         )
         return result
+    except HTTPException:
+        raise
     except (BrokerAuthError, TokenExpiredError) as e:
         logger.error(f"Order execution auth error: {e}")
         raise HTTPException(status_code=401, detail=f"Authentication Failure: {str(e)}")
@@ -3789,7 +3996,9 @@ async def execute_order(req: OrderExecutionReq):
         raise HTTPException(status_code=500, detail=f"Order Execution Failed: {str(e)}")
 
 @v1_router.get("/orders/book", tags=["Orders"])
-async def get_order_book():
+async def get_order_book(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     try:
         from core.paytm_order_engine import PaytmOrderEngine
         engine = PaytmOrderEngine()
@@ -3816,7 +4025,9 @@ async def get_order_book():
         }
 
 @v1_router.get("/orders/trades", tags=["Orders"])
-async def get_trade_book():
+async def get_trade_book(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     try:
         from core.paytm_order_engine import PaytmOrderEngine
         engine = PaytmOrderEngine()
@@ -3843,18 +4054,23 @@ async def get_trade_book():
         }
 
 @v1_router.post("/orders/cancel/{order_id}", tags=["Orders"])
-async def cancel_order(order_id: str):
+async def cancel_order(request: Request, order_id: str):
+    _validate_trading_token(request)
     try:
         from core.paytm_order_engine import PaytmOrderEngine
         engine = PaytmOrderEngine()
         res = engine.cancel_live_order(order_id)
         return {"success": res, "order_id": order_id, "timestamp": time.time()}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to cancel order {order_id}: {e}")
         raise HTTPException(status_code=400, detail=str(e))
 
 @v1_router.get("/orders/audit-log", tags=["Orders"])
-async def get_order_audit_logs(limit: int = 50):
+async def get_order_audit_logs(limit: int = 50, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     try:
         from core.paytm_order_engine import PaytmOrderEngine
         engine = PaytmOrderEngine()
@@ -3870,7 +4086,9 @@ async def get_order_audit_logs(limit: int = 50):
 # ─────────────────────────────────────────────────────────────────────────────
 
 @v1_router.get("/risk/report", tags=["Risk"])
-async def get_risk_report():
+async def get_risk_report(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     """Task 6: Full risk dashboard snapshot — risk used, remaining, margin, exposure, daily P&L."""
     try:
         from core.live_risk_engine import LiveRiskEngine
@@ -3883,6 +4101,8 @@ async def get_risk_report():
 
 @v1_router.post("/risk/validate", tags=["Risk"])
 async def validate_order_risk(request: Request):
+    if request is not None:
+        _validate_trading_token(request)
     """
     Pre-trade risk check.
     Body: {symbol, action, quantity, price, stop_loss, atr, sector, product, sizing_method}
@@ -3919,9 +4139,290 @@ async def validate_order_risk(request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _sanitize_log_text(text: str) -> str:
+    """Sanitizes sensitive bot tokens, JWT tokens, and credentials from log messages."""
+    if not text:
+        return ""
+    try:
+        from alerts.alert_manager import sanitize_log_text
+        return sanitize_log_text(text)
+    except Exception:
+        pass
+    import re
+    s = re.sub(r'eyJ[A-Za-z0-9-_=]+\.[A-Za-z0-9-_=]+\.?[A-Za-z0-9-_.+/=]*', '*************', str(text))
+    s = re.sub(r'(?:(?<=bot)|(?<=/bot)|\b)\d{6,14}:[A-Za-z0-9_-]{20,}\b', '*************', s)
+    return s
+
+
+def _validate_admin_token(request: Request) -> bool:
+    """
+    Validates administrative authentication for Category 2 endpoints.
+    Always strictly enforced, regardless of ENFORCE_API_AUTH.
+    Inspects all supplied credential headers: X-Admin-Token, Authorization, and X-Api-Key.
+    Fails closed (HTTP 401) if any supplied credential header is invalid, malformed, empty, or conflicting.
+    """
+    # Duplicate header pollution check
+    if len(request.headers.getlist("x-admin-token")) > 1 or len(request.headers.getlist("authorization")) > 1 or len(request.headers.getlist("x-api-key")) > 1:
+        logger.warning("Admin auth rejected: ambiguous duplicate credential headers supplied.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: Ambiguous duplicate credential headers supplied.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    server_token = os.getenv("RADAR_ADMIN_TOKEN") or os.getenv("ADMIN_API_KEY")
+
+    x_admin_token_raw = request.headers.get("x-admin-token")
+    auth_header_raw = request.headers.get("authorization")
+    x_api_key_raw = request.headers.get("x-api-key")
+
+    # Step 1: Inspect Authorization header syntax if present
+    auth_bearer_token: Optional[str] = None
+    if auth_header_raw is not None:
+        auth_header_str = auth_header_raw.strip()
+        if not auth_header_str:
+            logger.warning("Admin auth rejected: empty Authorization header.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Malformed or empty Authorization header.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        parts = auth_header_str.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            logger.warning("Admin auth rejected: malformed Authorization header or empty Bearer token.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Malformed Authorization header; expected 'Bearer <token>'.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        auth_bearer_token = parts[1].strip()
+
+    # Step 2: Inspect X-Admin-Token header if present
+    x_admin_token: Optional[str] = None
+    if x_admin_token_raw is not None:
+        val = x_admin_token_raw.strip()
+        if not val:
+            logger.warning("Admin auth rejected: empty X-Admin-Token header.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Empty X-Admin-Token header.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        x_admin_token = val
+
+    # Step 3: Inspect X-Api-Key header if present (fail-closed if client sends an invalid trading key alongside admin)
+    if x_api_key_raw is not None:
+        val = x_api_key_raw.strip()
+        if not val:
+            logger.warning("Admin auth rejected: empty X-Api-Key header.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Empty X-Api-Key header.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        server_trading = os.getenv("RADAR_API_KEY")
+        if not server_trading or not hmac.compare_digest(val.encode("utf-8"), server_trading.strip().encode("utf-8")):
+            logger.warning("Admin auth rejected: conflicting invalid X-Api-Key on admin endpoint.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Conflicting invalid trading credentials provided.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    # Step 4: Neither admin credential supplied -> HTTP 401
+    if x_admin_token is None and auth_bearer_token is None:
+        logger.warning("Admin endpoint rejected: missing administrative credentials.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: Admin authentication required in X-Admin-Token or Authorization header.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Step 5: Server token configuration check
+    if not server_token or not server_token.strip():
+        logger.warning("Admin endpoint rejected: server administrative credentials not configured.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin service unavailable: server administrative credentials not configured."
+        )
+    server_token_bytes = server_token.strip().encode("utf-8")
+
+    # Step 6: Validate every supplied admin credential (all must match)
+    if x_admin_token is not None:
+        if not hmac.compare_digest(x_admin_token.encode("utf-8"), server_token_bytes):
+            logger.warning("Admin endpoint rejected: invalid X-Admin-Token.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Invalid admin credentials in X-Admin-Token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    if auth_bearer_token is not None:
+        if not hmac.compare_digest(auth_bearer_token.encode("utf-8"), server_token_bytes):
+            logger.warning("Admin endpoint rejected: invalid Authorization Bearer token.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Invalid admin credentials in Authorization Bearer token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    return True
+
+
+def _validate_emergency_action_token(request: Request) -> bool:
+    """
+    Validates credentials for emergency halt actions (Kill-Switch Activate, Auto-Trading Disable).
+    Allows either valid Admin Token or valid Trading API Key.
+    
+    Fail-Closed Precedence Rules:
+    1. Inspect all 3 credential headers: X-Admin-Token, X-Api-Key, Authorization.
+    2. Any duplicate credential header immediately triggers HTTP 401.
+    3. Any malformed or empty credential header immediately triggers HTTP 401.
+    4. If X-Admin-Token is present:
+       - If invalid -> HTTP 401 immediately (NO fallback to trading key).
+    5. If X-Api-Key is present:
+       - If invalid -> HTTP 401 immediately (fail-closed on conflict).
+    6. If Authorization is present:
+       - Must match either valid admin token OR valid trading key.
+       - If invalid -> HTTP 401.
+    7. If ANY supplied credential was invalid -> Rejected with HTTP 401.
+    8. If NO credentials were supplied:
+       - Staged mode: return True with warning.
+       - Enforced mode: raise HTTP 401.
+    """
+    # Duplicate header pollution check
+    if len(request.headers.getlist("x-admin-token")) > 1 or len(request.headers.getlist("authorization")) > 1 or len(request.headers.getlist("x-api-key")) > 1:
+        logger.warning("Emergency auth rejected: ambiguous duplicate credential headers supplied.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: Ambiguous duplicate credential headers supplied.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    server_admin_token = os.getenv("RADAR_ADMIN_TOKEN") or os.getenv("ADMIN_API_KEY")
+    server_trading_key = os.getenv("RADAR_API_KEY")
+
+    x_admin_token_raw = request.headers.get("x-admin-token")
+    x_api_key_raw = request.headers.get("x-api-key")
+    auth_header_raw = request.headers.get("authorization")
+
+    # Step 1: Validate Authorization header syntax if supplied
+    auth_bearer_token: Optional[str] = None
+    if auth_header_raw is not None:
+        auth_header_str = auth_header_raw.strip()
+        if not auth_header_str:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Malformed or empty Authorization header.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        parts = auth_header_str.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Malformed Authorization header; expected 'Bearer <token>'.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        auth_bearer_token = parts[1].strip()
+
+    # Step 2: Validate X-Admin-Token syntax if supplied
+    x_admin_token: Optional[str] = None
+    if x_admin_token_raw is not None:
+        val = x_admin_token_raw.strip()
+        if not val:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Empty X-Admin-Token header.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        x_admin_token = val
+
+    # Step 3: Validate X-Api-Key syntax if supplied
+    x_api_key: Optional[str] = None
+    if x_api_key_raw is not None:
+        val = x_api_key_raw.strip()
+        if not val:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Empty X-Api-Key header.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        x_api_key = val
+
+    # Step 4: Handle zero credentials supplied
+    if x_admin_token is None and x_api_key is None and auth_bearer_token is None:
+        if not _is_api_auth_enforced():
+            logger.warning("Emergency action accessed without credentials in staged mode. Permitted for emergency continuity.")
+            return True
+        logger.warning("Emergency action rejected: missing credentials in enforced mode.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: Admin Token or Trading API Key required for emergency action.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Step 5: Validate X-Admin-Token if supplied
+    if x_admin_token is not None:
+        if not server_admin_token or not server_admin_token.strip():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Admin service unavailable: server administrative credentials not configured."
+            )
+        if not hmac.compare_digest(x_admin_token.encode("utf-8"), server_admin_token.strip().encode("utf-8")):
+            # PREVENT FALLBACK: Invalid privileged credential rejects immediately
+            logger.warning("Emergency action rejected: invalid X-Admin-Token.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Invalid admin credentials.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    # Step 6: Validate X-Api-Key if supplied
+    if x_api_key is not None:
+        if not server_trading_key or not server_trading_key.strip():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Trading service unavailable: server trading API key not configured."
+            )
+        if not hmac.compare_digest(x_api_key.encode("utf-8"), server_trading_key.strip().encode("utf-8")):
+            # FAIL-CLOSED ON CONFLICT: Invalid trading key rejects immediately
+            logger.warning("Emergency action rejected: invalid X-Api-Key.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Invalid trading API key.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    # Step 7: Validate Authorization Bearer token if supplied
+    if auth_bearer_token is not None:
+        bearer_bytes = auth_bearer_token.encode("utf-8")
+        matches_admin = (
+            server_admin_token
+            and bool(server_admin_token.strip())
+            and hmac.compare_digest(bearer_bytes, server_admin_token.strip().encode("utf-8"))
+        )
+        matches_trading = (
+            server_trading_key
+            and bool(server_trading_key.strip())
+            and hmac.compare_digest(bearer_bytes, server_trading_key.strip().encode("utf-8"))
+        )
+
+        if not matches_admin and not matches_trading:
+            logger.warning("Emergency action rejected: invalid Authorization Bearer token.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Invalid Bearer token credentials for emergency action.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    return True
+
+
 @v1_router.post("/risk/kill-switch/activate", tags=["Risk"])
-async def activate_kill_switch():
+async def activate_kill_switch(request: Request = None):
     """Task 5: Emergency — STOP ALL TRADING immediately."""
+    if request is not None:
+        _validate_emergency_action_token(request)
     try:
         from core.live_risk_engine import LiveRiskEngine
         engine = LiveRiskEngine.get_instance()
@@ -3939,8 +4440,10 @@ async def activate_kill_switch():
 
 
 @v1_router.post("/risk/kill-switch/deactivate", tags=["Risk"])
-async def deactivate_kill_switch():
+async def deactivate_kill_switch(request: Request = None):
     """Task 5: Deactivate kill switch and re-enable trading."""
+    if request is not None:
+        _validate_admin_token(request)
     try:
         from core.live_risk_engine import LiveRiskEngine
         LiveRiskEngine.get_instance().deactivate_kill_switch()
@@ -3955,8 +4458,10 @@ async def deactivate_kill_switch():
 
 
 @v1_router.post("/risk/auto-trading/disable", tags=["Risk"])
-async def disable_auto_trading():
+async def disable_auto_trading(request: Request = None):
     """Task 5: Disable automated order placement."""
+    if request is not None:
+        _validate_emergency_action_token(request)
     try:
         from core.live_risk_engine import LiveRiskEngine
         LiveRiskEngine.get_instance().disable_auto_trading()
@@ -3966,8 +4471,10 @@ async def disable_auto_trading():
 
 
 @v1_router.post("/risk/auto-trading/enable", tags=["Risk"])
-async def enable_auto_trading():
+async def enable_auto_trading(request: Request = None):
     """Task 5: Re-enable automated order placement."""
+    if request is not None:
+        _validate_admin_token(request)
     try:
         from core.live_risk_engine import LiveRiskEngine
         LiveRiskEngine.get_instance().enable_auto_trading()
@@ -3977,7 +4484,9 @@ async def enable_auto_trading():
 
 
 @v1_router.get("/risk/state", tags=["Risk"])
-async def get_risk_state():
+async def get_risk_state(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     """Daily tracker snapshot — open positions, orders today, consecutive losses, exposure."""
     try:
         from core.live_risk_engine import LiveRiskEngine
@@ -4006,7 +4515,9 @@ class PaperCloseReq(BaseModel):
     close_qty: Optional[int] = Field(None, gt=0)
 
 @v1_router.get("/paper-trading/account", tags=["Paper Trading"])
-async def get_paper_account():
+async def get_paper_account(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Paper account endpoint called")
     try:
         from application.paper_trading_service import PaperTradingEngine
@@ -4059,7 +4570,9 @@ async def get_paper_account():
 
 
 @v1_router.post("/paper-trading/orders/preview", tags=["Paper Trading"])
-async def preview_paper_order(req: PaperOrderReq):
+async def preview_paper_order(req: PaperOrderReq, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info(f"Paper order preview for {req.symbol} {req.direction} {req.quantity}")
     try:
         entry = req.price if req.price > 0 else 1000.0
@@ -4106,7 +4619,9 @@ async def preview_paper_order(req: PaperOrderReq):
         raise HTTPException(status_code=400, detail=str(e))
 
 @v1_router.post("/paper-trading/orders/execute", tags=["Paper Trading"])
-async def execute_paper_order(req: PaperOrderReq):
+async def execute_paper_order(req: PaperOrderReq, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info(f"Executing paper trade for {req.symbol} {req.direction} {req.quantity}")
     try:
         from application.paper_trading_service import PaperTradingEngine
@@ -4149,7 +4664,9 @@ async def execute_paper_order(req: PaperOrderReq):
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/paper-trading/positions", tags=["Paper Trading"])
-async def get_paper_positions():
+async def get_paper_positions(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Paper positions endpoint called")
     try:
         from application.paper_trading_service import PaperTradingEngine
@@ -4219,7 +4736,9 @@ async def get_paper_positions():
 
 
 @v1_router.post("/paper-trading/positions/{pos_id}/close", tags=["Paper Trading"])
-async def close_paper_position(pos_id: str, req: PaperCloseReq):
+async def close_paper_position(pos_id: str, req: PaperCloseReq, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info(f"Closing paper position {pos_id} @ {req.exit_price}")
     try:
         from application.paper_trading_service import PaperTradingEngine
@@ -4245,7 +4764,9 @@ async def close_paper_position(pos_id: str, req: PaperCloseReq):
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/paper-trading/journal", tags=["Paper Trading"])
-async def get_paper_journal():
+async def get_paper_journal(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Paper journal endpoint called")
     try:
         from application.paper_trading_service import PaperTradingEngine
@@ -4302,7 +4823,9 @@ async def get_paper_journal():
 
 
 @v1_router.get("/paper-trading/performance", tags=["Paper Trading"])
-async def get_paper_performance():
+async def get_paper_performance(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Paper performance endpoint called")
     try:
         from application.paper_trading_service import PaperTradingEngine
@@ -4335,7 +4858,9 @@ async def get_paper_performance():
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/paper-trading/analytics", tags=["Paper Trading"])
-async def get_paper_analytics():
+async def get_paper_analytics(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Paper analytics endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -4358,23 +4883,32 @@ async def get_paper_analytics():
 
 # Paper Trading Suite Alias Endpoints (SPRINT-256)
 @v1_router.get("/paper/portfolio", tags=["Paper Trading Suite"])
-async def get_paper_portfolio_alias():
-    return await get_paper_account()
+async def get_paper_portfolio_alias(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
+    return await get_paper_account(request)
 
 @v1_router.get("/paper/orders", tags=["Paper Trading Suite"])
-async def get_paper_orders_alias():
-    return await get_paper_journal()
+async def get_paper_orders_alias(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
+    return await get_paper_journal(request)
 
 @v1_router.get("/paper/history", tags=["Paper Trading Suite"])
-async def get_paper_history_alias():
-    return await get_paper_journal()
+async def get_paper_history_alias(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
+    return await get_paper_journal(request)
 
 @v1_router.get("/paper/replays", tags=["Paper Trading Suite"])
-async def get_paper_replays_alias():
-    return await get_paper_analytics()
+async def get_paper_replays_alias(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
+    return await get_paper_analytics(request)
 
 @v1_router.delete("/paper/reset", tags=["Paper Trading Suite"])
-async def reset_paper_account_alias():
+async def reset_paper_account_alias(request: Request):
+    _validate_admin_token(request)
     try:
         from application.paper_trading_service import PaperTradingEngine
         pte = PaperTradingEngine.get_instance()
@@ -4391,6 +4925,8 @@ async def reset_paper_account_alias():
             "message": "Paper trading account successfully reset to ₹100,000 virtual balance.",
             **meta
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error resetting paper account: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -4399,7 +4935,9 @@ async def reset_paper_account_alias():
 
 # Multi-Broker Management Endpoints (SPRINT-276)
 @v1_router.get("/brokers", tags=["Brokers"])
-async def get_brokers():
+async def get_brokers(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get brokers endpoint called")
     try:
         from broker.broker_manager import BrokerManager
@@ -4504,6 +5042,7 @@ async def get_brokers():
 @v1_router.post("/brokers/switch", tags=["Brokers"])
 async def switch_broker(request: Request):
     logger.info("Switch broker endpoint called")
+    _validate_admin_token(request)
     try:
         body = await request.json()
         target_broker = body.get("broker", "paytm").lower()
@@ -4545,7 +5084,9 @@ async def get_stream_status():
 
 # Interactive Watchlists & Multi-Timeframe Endpoints (SPRINT-278)
 @v1_router.get("/watchlists", tags=["Watchlists"])
-async def get_watchlists():
+async def get_watchlists(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get watchlists endpoint called")
     try:
         from market.watchlist_manager import WatchlistManager
@@ -4564,6 +5105,8 @@ async def get_watchlists():
 
 @v1_router.post("/watchlists", tags=["Watchlists"])
 async def create_watchlist(request: Request):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Create watchlist endpoint called")
     try:
         body = await request.json()
@@ -4584,6 +5127,8 @@ async def create_watchlist(request: Request):
 
 @v1_router.put("/watchlists/{watchlist_id}", tags=["Watchlists"])
 async def update_watchlist(watchlist_id: str, request: Request):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info(f"Update watchlist endpoint called for ID: {watchlist_id}")
     try:
         body = await request.json()
@@ -4607,7 +5152,9 @@ async def update_watchlist(watchlist_id: str, request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.delete("/watchlists/{watchlist_id}", tags=["Watchlists"])
-async def delete_watchlist(watchlist_id: str):
+async def delete_watchlist(watchlist_id: str, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info(f"Delete watchlist endpoint called for ID: {watchlist_id}")
     try:
         from market.watchlist_manager import WatchlistManager
@@ -4628,7 +5175,9 @@ async def delete_watchlist(watchlist_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/watchlists/{watchlist_id}/analysis", tags=["Watchlists"])
-async def analyze_watchlist(watchlist_id: str, timeframe: str = "Daily"):
+async def analyze_watchlist(watchlist_id: str, timeframe: str = "Daily", request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info(f"Analyze watchlist endpoint called for ID: {watchlist_id}, Timeframe: {timeframe}")
     try:
         from market.watchlist_manager import WatchlistManager
@@ -4650,7 +5199,9 @@ async def analyze_watchlist(watchlist_id: str, timeframe: str = "Daily"):
 
 # Real-Time Alert Engine Endpoints (SPRINT-279)
 @v1_router.get("/alerts", tags=["Alerts"])
-async def get_alerts(limit: int = 50):
+async def get_alerts(limit: int = 50, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get alerts endpoint called")
     try:
         from alerts.alert_manager import AlertManager
@@ -4668,7 +5219,9 @@ async def get_alerts(limit: int = 50):
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/alerts/unread", tags=["Alerts"])
-async def get_unread_alerts():
+async def get_unread_alerts(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get unread alerts endpoint called")
     try:
         from alerts.alert_manager import AlertManager
@@ -4686,8 +5239,10 @@ async def get_unread_alerts():
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.post("/alerts/test", tags=["Alerts"])
-async def send_test_alert(request: Request):
+async def send_test_alert(request: Request = None):
     logger.info("Send test alert endpoint called")
+    if request is not None:
+        _validate_admin_token(request)
     try:
         body = await request.json()
         symbol = body.get("symbol", "NIFTY")
@@ -4700,7 +5255,11 @@ async def send_test_alert(request: Request):
         alert = am.create_alert(symbol, category, message, priority="MEDIUM", severity="INFO", channel=channel)
         meta = _get_provider_metadata()
         
-        tg_status = "SENT" if (os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID")) else "Not Verified (Missing Telegram Bot Tokens)"
+        channel_str = str(channel or "IN_APP").strip().upper()
+        if channel_str == "TELEGRAM":
+            tg_status = alert.get("delivery_status", "PENDING")
+        else:
+            tg_status = f"Not Requested (Channel is {channel})"
         wa_status = "Not Verified (Missing WhatsApp Provider Key)"
         
         return {
@@ -4715,7 +5274,9 @@ async def send_test_alert(request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.post("/alerts/{alert_id}/ack", tags=["Alerts"])
-async def acknowledge_alert(alert_id: str):
+async def acknowledge_alert(alert_id: str, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info(f"Acknowledge alert endpoint called for ID: {alert_id}")
     try:
         from alerts.alert_manager import AlertManager
@@ -4736,8 +5297,9 @@ async def acknowledge_alert(alert_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.delete("/alerts/history", tags=["Alerts"])
-async def clear_alert_history():
+async def clear_alert_history(request: Request):
     logger.info("Clear alert history endpoint called")
+    _validate_admin_token(request)
     try:
         from alerts.alert_manager import AlertManager
         am = AlertManager()
@@ -4749,13 +5311,106 @@ async def clear_alert_history():
             "message": f"Cleared {cleared_count} acknowledged alerts from history.",
             **meta
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error clearing alert history: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
+
+@v1_router.post("/alerts/dispatch", tags=["Alerts"])
+async def dispatch_alerts(request: Request):
+    """
+    Secure admin-only endpoint to trigger Telegram alert dispatch:
+    - In single mode (when alert_id provided), calls AlertManager.dispatch_alert(alert_id).
+    - In batch mode, calls AlertManager.dispatch_queued_alerts(limit=clamped_limit) with limit strictly in 1-50.
+    - Protected by _validate_admin_token.
+    - Never exposes Telegram credentials or message bodies.
+    """
+    logger.info("Admin dispatch alerts endpoint called")
+    _validate_admin_token(request)
+
+    limit_val = 10
+    alert_id: Optional[str] = None
+
+    # Parse JSON body if present
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                if "limit" in body:
+                    limit_val = body.get("limit")
+                if "alert_id" in body and body.get("alert_id") is not None:
+                    aid = str(body.get("alert_id")).strip()
+                    if aid:
+                        alert_id = aid
+        except Exception:
+            pass
+
+    # Query parameters fallback
+    if "limit" in request.query_params and limit_val == 10:
+        limit_val = request.query_params.get("limit")
+    if not alert_id and "alert_id" in request.query_params:
+        aid = str(request.query_params.get("alert_id", "")).strip()
+        if aid:
+            alert_id = aid
+
+    # Strictly clamp limit to 1–50
+    try:
+        limit_int = int(limit_val)
+    except (ValueError, TypeError):
+        limit_int = 10
+    clamped_limit = max(1, min(limit_int, 50))
+
+    try:
+        from alerts.alert_manager import AlertManager
+        am = AlertManager()
+        meta = _get_provider_metadata()
+
+        if alert_id:
+            # Single alert dispatch mode
+            success = am.dispatch_alert(alert_id)
+            summary = {
+                "claimed": 1 if success else 0,
+                "sent": 1 if success else 0,
+                "failed": 0,
+                "skipped": 0 if success else 1,
+            }
+            return {
+                "status": "ok",
+                "mode": "single",
+                "alert_id": alert_id,
+                "success": success,
+                "summary": summary,
+                **meta
+            }
+        else:
+            # Batch queue dispatch mode
+            summary = am.dispatch_queued_alerts(limit=clamped_limit)
+            return {
+                "status": "ok",
+                "mode": "batch",
+                "limit": clamped_limit,
+                "summary": summary,
+                **meta
+            }
+    except HTTPException:
+        raise
+    except Exception as e:
+        err_type = type(e).__name__
+        err_msg = _sanitize_log_text(str(e))
+        logger.error(f"Error during alert dispatch [{err_type}]: {err_msg}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal error during alert dispatch."
+        )
+
 # Trade Journal Pro Max & AI Performance Analytics Endpoints (SPRINT-284)
 @v1_router.get("/journal/pro", tags=["Journal Pro"])
-async def get_journal_pro():
+async def get_journal_pro(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get journal pro endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -4787,7 +5442,9 @@ async def get_journal_pro():
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/journal/analytics", tags=["Journal Pro"])
-async def get_journal_analytics():
+async def get_journal_analytics(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get journal analytics endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -4811,7 +5468,9 @@ async def get_journal_analytics():
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/journal/review", tags=["Journal Pro"])
-async def get_journal_review():
+async def get_journal_review(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get journal review endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -4834,7 +5493,9 @@ async def get_journal_review():
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/journal/replay", tags=["Journal Pro"])
-async def get_journal_replay(trade_id: str = "trd_001"):
+async def get_journal_replay(trade_id: str = "trd_001", request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info(f"Get journal replay endpoint called for ID: {trade_id}")
     try:
         meta = _get_provider_metadata()
@@ -4855,6 +5516,8 @@ async def get_journal_replay(trade_id: str = "trd_001"):
 
 @v1_router.post("/journal/tag", tags=["Journal Pro"])
 async def tag_journal_trade(request: Request):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Tag journal trade endpoint called")
     try:
         body = await request.json()
@@ -4874,6 +5537,8 @@ async def tag_journal_trade(request: Request):
 
 @v1_router.post("/journal/note", tags=["Journal Pro"])
 async def note_journal_trade(request: Request):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Note journal trade endpoint called")
     try:
         body = await request.json()
@@ -4893,6 +5558,8 @@ async def note_journal_trade(request: Request):
 
 @v1_router.post("/journal/review", tags=["Journal Pro"])
 async def review_journal_trade(request: Request):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Review journal trade endpoint called")
     try:
         body = await request.json()
@@ -4912,7 +5579,9 @@ async def review_journal_trade(request: Request):
 
 # Enterprise AI Copilot 2.0 Endpoints (SPRINT-285)
 @v1_router.get("/copilot/context", tags=["AI Copilot 2.0"])
-async def get_copilot_context():
+async def get_copilot_context(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get copilot context endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -4931,6 +5600,8 @@ async def get_copilot_context():
 
 @v1_router.post("/copilot/chat", tags=["AI Copilot 2.0"])
 async def process_copilot_chat(request: Request):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Process copilot chat endpoint called")
     try:
         body = await request.json()
@@ -4962,7 +5633,9 @@ async def process_copilot_chat(request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/copilot/history", tags=["AI Copilot 2.0"])
-async def get_copilot_history():
+async def get_copilot_history(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get copilot history endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -4983,7 +5656,9 @@ async def get_copilot_history():
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.delete("/copilot/history", tags=["AI Copilot 2.0"])
-async def clear_copilot_history():
+async def clear_copilot_history(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Clear copilot history endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -4998,7 +5673,9 @@ async def clear_copilot_history():
 
 # Institutional Portfolio Analytics & Risk Lab Endpoints (SPRINT-286)
 @v1_router.get("/portfolio/analytics", tags=["Portfolio Analytics"])
-async def get_portfolio_analytics_data():
+async def get_portfolio_analytics_data(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get portfolio analytics endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -5022,7 +5699,9 @@ async def get_portfolio_analytics_data():
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/portfolio/risk", tags=["Portfolio Analytics"])
-async def get_portfolio_risk_lab():
+async def get_portfolio_risk_lab(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get portfolio risk lab endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -5041,7 +5720,9 @@ async def get_portfolio_risk_lab():
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/portfolio/stress", tags=["Portfolio Analytics"])
-async def get_portfolio_stress_test():
+async def get_portfolio_stress_test(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get portfolio stress test endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -5060,7 +5741,9 @@ async def get_portfolio_stress_test():
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/portfolio/benchmark", tags=["Portfolio Analytics"])
-async def get_portfolio_benchmark():
+async def get_portfolio_benchmark(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Get portfolio benchmark endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -5079,7 +5762,9 @@ async def get_portfolio_benchmark():
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.post("/portfolio/rebalance", tags=["Portfolio Analytics"])
-async def rebalance_portfolio():
+async def rebalance_portfolio(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Rebalance portfolio endpoint called")
     try:
         meta = _get_provider_metadata()
@@ -5143,6 +5828,8 @@ async def get_replay_data(symbol: str = "RELIANCE", date: str = "2026-08-01", ti
 
 @v1_router.post("/replay/start", tags=["Market Replay"])
 async def start_replay_session(request: Request):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Start replay session endpoint called")
     try:
         body = await request.json()
@@ -5163,6 +5850,8 @@ async def start_replay_session(request: Request):
 
 @v1_router.post("/replay/stop", tags=["Market Replay"])
 async def stop_replay_session(request: Request):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Stop replay session endpoint called")
     try:
         body = await request.json()
@@ -5181,6 +5870,8 @@ async def stop_replay_session(request: Request):
 
 @v1_router.post("/replay/bookmark", tags=["Market Replay"])
 async def bookmark_replay_session(request: Request):
+    if request is not None:
+        _validate_trading_token(request)
     logger.info("Bookmark replay session endpoint called")
     try:
         body = await request.json()
