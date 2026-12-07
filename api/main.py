@@ -1,5 +1,5 @@
 from fastapi import FastAPI, APIRouter, Request, status, HTTPException
-from fastapi.responses import JSONResponse, FileResponse, Response
+from fastapi.responses import JSONResponse, FileResponse, Response, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from utils.logger import get_logger
 import time
@@ -11,6 +11,7 @@ import sys
 import json
 import math
 import hmac
+import secrets
 from datetime import datetime, timezone, timedelta
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 from market.universe import get_fno_symbols, get_nifty200_symbols
@@ -5039,6 +5040,104 @@ async def get_brokers(request: Request = None):
         }
 
 
+@v1_router.get("/brokers/holdings", tags=["Brokers"])
+async def get_broker_holdings(request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
+    from broker.broker_manager import BrokerManager
+    from broker.utils.exceptions import BrokerAuthError, TokenExpiredError
+
+    bm = BrokerManager()
+    broker = bm.get_broker()
+    meta = _get_provider_metadata()
+
+    if broker is None:
+        return {
+            "holdings": [],
+            "broker_connected": False,
+            "active_broker": None,
+            "status": "BROKER_UNCONFIGURED",
+            "message": "No active broker configured.",
+            **meta,
+            "provider_health": "DEGRADED",
+        }
+
+    active_name = type(broker).__name__.lower().replace("broker", "")
+
+    if getattr(broker, "supports_live_holdings", False) is not True:
+        return {
+            "holdings": [],
+            "broker_connected": False,
+            "active_broker": active_name,
+            "status": "BROKER_UNSUPPORTED",
+            "message": f"Active broker '{active_name}' does not support live holdings.",
+            **meta,
+            "provider_health": "DEGRADED",
+        }
+
+    if not getattr(broker, "is_connected", False):
+        return {
+            "holdings": [],
+            "broker_connected": False,
+            "active_broker": active_name,
+            "status": "BROKER_AUTH_ERROR",
+            "message": "Active broker is not connected or authenticated.",
+            **meta,
+            "provider_health": "DEGRADED",
+        }
+
+    try:
+        holdings = broker.get_holdings()
+        serialized = []
+        for h in holdings:
+            entry = {
+                "symbol": h.symbol,
+                "qty": h.qty,
+                "avg_price": h.avg_price,
+                "ltp": h.ltp,
+                "realized_pnl": h.realized_pnl,
+                "unrealized_pnl": h.unrealized_pnl,
+                "total_pnl": h.total_pnl,
+            }
+            exch = getattr(h, "exchange", None)
+            if exch is not None and str(exch).strip():
+                entry["exchange"] = str(exch).strip().upper()
+            serialized.append(entry)
+
+        return {
+            "holdings": serialized,
+            "broker_connected": True,
+            "active_broker": active_name,
+            "status": "OK",
+            "source": "LIVE_BROKER",
+            "timestamp": time.time(),
+            **meta,
+            "provider_health": "HEALTHY",
+        }
+    except (BrokerAuthError, TokenExpiredError) as e:
+        logger.warning(f"Live holdings auth error for broker '{active_name}': {e}")
+        return {
+            "holdings": [],
+            "broker_connected": False,
+            "active_broker": active_name,
+            "status": "BROKER_AUTH_ERROR",
+            "message": str(e),
+            **meta,
+            "provider_health": "DEGRADED",
+        }
+    except Exception as e:
+        logger.warning(f"Live holdings fetch error for broker '{active_name}': {e}")
+        return {
+            "holdings": [],
+            "broker_connected": False,
+            "active_broker": active_name,
+            "status": "BROKER_ERROR",
+            "message": str(e),
+            **meta,
+            "provider_health": "DEGRADED",
+        }
+
+
 @v1_router.post("/brokers/switch", tags=["Brokers"])
 async def switch_broker(request: Request):
     logger.info("Switch broker endpoint called")
@@ -5064,6 +5163,357 @@ async def switch_broker(request: Request):
     except Exception as e:
         logger.error(f"Error switching broker: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+# Paytm Money OAuth Endpoints (Mobile / Web Callback Flow)
+# Note: Single-worker deployment assumed (ops/gunicorn_conf.py workers=1).
+# ---------------------------------------------------------------------------
+import threading as _paytm_oauth_threading
+import time as _paytm_oauth_time
+import urllib.parse as _paytm_oauth_urllib_parse
+from datetime import datetime as _paytm_oauth_datetime, timezone as _paytm_oauth_timezone
+from typing import Optional as _PaytmOAuthOptional
+
+_PAYTM_OAUTH_TTL_SECONDS = 600
+_PAYTM_OAUTH_MAX_TRANSACTIONS = 256
+_PAYTM_OAUTH_LOCK = _paytm_oauth_threading.Lock()
+_PAYTM_OAUTH_TRANSACTIONS: dict[str, dict] = {}
+_PAYTM_OAUTH_STATE_INDEX: dict[str, str] = {}
+
+
+def _prune_paytm_oauth_locked(now: float) -> None:
+    """Prune expired/stale OAuth transactions and enforce bounded memory."""
+    expired_pending = [
+        tx_id for tx_id, tx in _PAYTM_OAUTH_TRANSACTIONS.items()
+        if tx["status"] == "PENDING" and now > tx["expires_at_epoch"]
+    ]
+    for tx_id in expired_pending:
+        tx = _PAYTM_OAUTH_TRANSACTIONS[tx_id]
+        tx["status"] = "FAILED"
+        tx["message"] = "OAuth session expired."
+        _PAYTM_OAUTH_STATE_INDEX.pop(tx["state"], None)
+
+    stale_ids = [
+        tx_id for tx_id, tx in _PAYTM_OAUTH_TRANSACTIONS.items()
+        if now > tx["expires_at_epoch"] + (_PAYTM_OAUTH_TTL_SECONDS * 5)
+    ]
+    for tx_id in stale_ids:
+        tx = _PAYTM_OAUTH_TRANSACTIONS.pop(tx_id, None)
+        if tx:
+            _PAYTM_OAUTH_STATE_INDEX.pop(tx["state"], None)
+
+    while len(_PAYTM_OAUTH_TRANSACTIONS) >= _PAYTM_OAUTH_MAX_TRANSACTIONS:
+        oldest_id = min(
+            _PAYTM_OAUTH_TRANSACTIONS,
+            key=lambda k: _PAYTM_OAUTH_TRANSACTIONS[k]["created_at_epoch"],
+        )
+        tx = _PAYTM_OAUTH_TRANSACTIONS.pop(oldest_id, None)
+        if tx:
+            _PAYTM_OAUTH_STATE_INDEX.pop(tx["state"], None)
+
+
+def _extract_paytm_client_id(profile: object, broker_cls: object) -> _PaytmOAuthOptional[str]:
+    """Extract an explicit, valid Paytm client ID from profile payload without falling back to user_id/api_key."""
+    if not isinstance(profile, dict):
+        return None
+    candidates = []
+    data = profile.get("data")
+    if isinstance(data, dict):
+        candidates.append(data)
+    candidates.append(profile)
+
+    sanitizer = getattr(broker_cls, "_sanitize_expected_client_id", None)
+    for container in candidates:
+        for key in ("client_id", "clientId", "ucc"):
+            raw = container.get(key)
+            if raw is None:
+                continue
+            val = str(raw).strip()
+            if not val:
+                continue
+            if callable(sanitizer):
+                sanitized = sanitizer(val)
+                if sanitized:
+                    return sanitized
+            else:
+                return val
+    return None
+
+
+def _persist_paytm_client_id(client_id: str) -> None:
+    """Persist validated paytm.client_id into config.json if present/writable."""
+    import json
+    config_path = os.path.join(os.getcwd(), "config.json")
+    config: dict = {}
+    if os.path.exists(config_path):
+        try:
+            with open(config_path, "r") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    config = loaded
+        except Exception:
+            return
+    paytm_section = config.get("paytm")
+    if not isinstance(paytm_section, dict):
+        paytm_section = {}
+    paytm_section["client_id"] = client_id
+    config["paytm"] = paytm_section
+    try:
+        with open(config_path, "w") as f:
+            json.dump(config, f, indent=2)
+    except Exception as exc:
+        logger.warning(f"Failed to persist Paytm client_id to config.json: {exc}")
+
+
+def _safe_oauth_html(title: str, heading: str, message: str, status_code: int = 200) -> HTMLResponse:
+    """Return a minimal, cache-disabled HTML page without reflecting tokens or state."""
+    import html as _html
+    safe_title = _html.escape(title)
+    safe_heading = _html.escape(heading)
+    safe_message = _html.escape(message)
+    body = (
+        "<!DOCTYPE html><html lang=\"en\"><head>"
+        "<meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<meta name=\"referrer\" content=\"no-referrer\">"
+        f"<title>{safe_title}</title>"
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:480px;margin:48px auto;padding:0 16px;color:#111;}"
+        "h1{font-size:1.25rem;margin-bottom:8px;}p{color:#444;line-height:1.5;}</style>"
+        "</head><body>"
+        f"<h1>{safe_heading}</h1><p>{safe_message}</p>"
+        "</body></html>"
+    )
+    return HTMLResponse(
+        content=body,
+        status_code=status_code,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@v1_router.post("/brokers/paytm/oauth/start", tags=["Brokers"])
+async def start_paytm_oauth(request: Request):
+    """Initiate a Paytm Money OAuth login transaction with a cryptographic one-time state."""
+    if not _validate_trading_token(request):
+        raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing trading token")
+
+    from market.paytm_auth_manager import PaytmAuthManager
+    auth_mgr = PaytmAuthManager.get_instance()
+    creds = auth_mgr.load_credentials() if hasattr(auth_mgr, "load_credentials") else None
+    raw_api_key = creds.get("api_key") if isinstance(creds, dict) else None
+    if not raw_api_key:
+        raw_api_key = getattr(auth_mgr, "api_key", None)
+    if not raw_api_key:
+        raw_api_key = os.getenv("PAYTM_API_KEY")
+    api_key = raw_api_key.strip() if isinstance(raw_api_key, str) else ""
+    if not api_key:
+        raise HTTPException(status_code=503, detail="Paytm API key is not configured.")
+
+    transaction_id = secrets.token_urlsafe(24)
+    state = secrets.token_urlsafe(32)
+    now = _paytm_oauth_time.time()
+    expires_at_epoch = now + _PAYTM_OAUTH_TTL_SECONDS
+    expires_at_iso = _paytm_oauth_datetime.fromtimestamp(
+        expires_at_epoch, tz=_paytm_oauth_timezone.utc
+    ).isoformat()
+
+    with _PAYTM_OAUTH_LOCK:
+        _prune_paytm_oauth_locked(now)
+        _PAYTM_OAUTH_TRANSACTIONS[transaction_id] = {
+            "transaction_id": transaction_id,
+            "state": state,
+            "state_consumed": False,
+            "status": "PENDING",
+            "is_connected": False,
+            "has_expected_client_id": False,
+            "message": "Waiting for Paytm OAuth authorization.",
+            "created_at_epoch": now,
+            "expires_at_epoch": expires_at_epoch,
+            "expires_at": expires_at_iso,
+        }
+        _PAYTM_OAUTH_STATE_INDEX[state] = transaction_id
+
+    query = _paytm_oauth_urllib_parse.urlencode({"apiKey": api_key, "state": state})
+    login_url = f"https://login.paytmmoney.com/merchant-login?{query}"
+
+    return {
+        "status": "PENDING",
+        "transaction_id": transaction_id,
+        "login_url": login_url,
+        "expires_at": expires_at_iso,
+        "expires_in_seconds": _PAYTM_OAUTH_TTL_SECONDS,
+    }
+
+
+@v1_router.get("/brokers/paytm/oauth/callback", tags=["Brokers"])
+async def paytm_oauth_callback(
+    request: Request,
+    state: _PaytmOAuthOptional[str] = None,
+    requestToken: _PaytmOAuthOptional[str] = None,
+    request_token: _PaytmOAuthOptional[str] = None,
+    error: _PaytmOAuthOptional[str] = None,
+):
+    """Handle Paytm Money OAuth redirect callback using single-use expiring state."""
+    now = _paytm_oauth_time.time()
+    state_clean = (state or "").strip()
+
+    with _PAYTM_OAUTH_LOCK:
+        tx_id = _PAYTM_OAUTH_STATE_INDEX.get(state_clean) if state_clean else None
+        tx = _PAYTM_OAUTH_TRANSACTIONS.get(tx_id) if tx_id else None
+        if tx is None or tx.get("state_consumed"):
+            return _safe_oauth_html(
+                "Paytm Login Failed",
+                "Invalid or Expired Session",
+                "This login link is invalid, expired, or has already been used. Please restart login from RAHUUL_RADAR.",
+                status_code=400,
+            )
+
+        # Consume state atomically before any external network calls.
+        tx["state_consumed"] = True
+        _PAYTM_OAUTH_STATE_INDEX.pop(state_clean, None)
+
+        if now > tx["expires_at_epoch"]:
+            tx["status"] = "FAILED"
+            tx["message"] = "OAuth session expired. Please try again."
+            return _safe_oauth_html(
+                "Paytm Login Expired",
+                "Session Expired",
+                "The Paytm Money login session expired. Please restart login from RAHUUL_RADAR.",
+                status_code=400,
+            )
+
+    if error:
+        with _PAYTM_OAUTH_LOCK:
+            tx["status"] = "FAILED"
+            tx["message"] = "Paytm authorization was declined or failed."
+        return _safe_oauth_html(
+            "Paytm Login Cancelled",
+            "Authorization Not Completed",
+            "Paytm Money authorization was not completed. Please return to RAHUUL_RADAR and try again.",
+            status_code=400,
+        )
+
+    req_token = (requestToken or request_token or "").strip()
+    if not req_token:
+        with _PAYTM_OAUTH_LOCK:
+            tx["status"] = "FAILED"
+            tx["message"] = "Missing request token from Paytm callback."
+        return _safe_oauth_html(
+            "Paytm Login Failed",
+            "Missing Authorization Token",
+            "Paytm Money did not return an authorization token. Please restart login from RAHUUL_RADAR.",
+            status_code=400,
+        )
+
+    try:
+        from broker.paytm.paytm_broker import PaytmBroker
+        from market.paytm_auth_manager import PaytmAuthManager
+
+        current_broker = getattr(app.state, "broker", None)
+        if current_broker is not None and isinstance(current_broker, PaytmBroker):
+            broker = current_broker
+        else:
+            broker = PaytmBroker()
+
+        login_ok = bool(broker.login({"request_token": req_token}))
+        if not login_ok or not getattr(broker, "is_connected", False):
+            with _PAYTM_OAUTH_LOCK:
+                tx["status"] = "FAILED"
+                tx["is_connected"] = False
+                tx["has_expected_client_id"] = False
+                tx["message"] = "Paytm token exchange failed."
+            return _safe_oauth_html(
+                "Paytm Login Failed",
+                "Authentication Failed",
+                "Could not verify Paytm Money session. Please return to RAHUUL_RADAR and try again.",
+                status_code=400,
+            )
+
+        profile = broker.get_profile()
+        if not isinstance(profile, dict) or (profile.get("status") == "error"):
+            with _PAYTM_OAUTH_LOCK:
+                tx["status"] = "FAILED"
+                tx["is_connected"] = False
+                tx["has_expected_client_id"] = False
+                tx["message"] = "Paytm profile verification failed."
+            return _safe_oauth_html(
+                "Paytm Login Failed",
+                "Profile Verification Failed",
+                "Could not verify your Paytm Money profile. Please return to RAHUUL_RADAR and try again.",
+                status_code=400,
+            )
+
+        client_id = _extract_paytm_client_id(profile, PaytmBroker)
+        if client_id:
+            broker.expected_client_id = client_id
+            _persist_paytm_client_id(client_id)
+
+        auth_mgr = PaytmAuthManager.get_instance()
+        auth_mgr.access_token = getattr(broker, "access_token", None)
+        auth_mgr.read_access_token = getattr(broker, "read_access_token", None)
+        auth_mgr.public_access_token = getattr(broker, "public_access_token", None)
+        auth_mgr.token_expiry = _paytm_oauth_time.time() + (24 * 3600)
+        auth_mgr.save_tokens_to_config()
+
+        if getattr(app.state, "broker", None) is None or isinstance(getattr(app.state, "broker", None), PaytmBroker):
+            app.state.broker = broker
+
+        has_client_id = bool(getattr(broker, "expected_client_id", None))
+        with _PAYTM_OAUTH_LOCK:
+            tx["status"] = "COMPLETED"
+            tx["is_connected"] = True
+            tx["has_expected_client_id"] = has_client_id
+            tx["message"] = "Paytm Money authentication completed."
+
+        return _safe_oauth_html(
+            "Paytm Login Complete",
+            "Paytm Money Connected",
+            "Authentication succeeded. You can close this window and return to RAHUUL_RADAR.",
+            status_code=200,
+        )
+    except Exception:
+        logger.error("Paytm OAuth callback processing failed", exc_info=False)
+        with _PAYTM_OAUTH_LOCK:
+            tx["status"] = "FAILED"
+            tx["is_connected"] = False
+            tx["has_expected_client_id"] = False
+            tx["message"] = "Paytm OAuth processing failed."
+        return _safe_oauth_html(
+            "Paytm Login Failed",
+            "Authentication Error",
+            "An error occurred while completing Paytm Money login. Please return to RAHUUL_RADAR and try again.",
+            status_code=500,
+        )
+
+
+@v1_router.get("/brokers/paytm/oauth/status", tags=["Brokers"])
+async def get_paytm_oauth_status(request: Request, transaction_id: str):
+    """Poll the status of a Paytm Money OAuth login transaction."""
+    if not _validate_trading_token(request):
+        raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing trading token")
+
+    now = _paytm_oauth_time.time()
+    with _PAYTM_OAUTH_LOCK:
+        _prune_paytm_oauth_locked(now)
+        tx = _PAYTM_OAUTH_TRANSACTIONS.get(transaction_id)
+        if tx is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired OAuth transaction.")
+        if tx["status"] == "PENDING" and now > tx["expires_at_epoch"]:
+            tx["status"] = "FAILED"
+            tx["message"] = "OAuth session expired."
+            _PAYTM_OAUTH_STATE_INDEX.pop(tx["state"], None)
+        return {
+            "transaction_id": transaction_id,
+            "status": tx["status"],
+            "is_connected": bool(tx["is_connected"]),
+            "has_expected_client_id": bool(tx["has_expected_client_id"]),
+            "message": tx["message"],
+            "expires_at": tx["expires_at"],
+        }
+
 
 # Real-Time WebSocket Streaming Status Endpoint (SPRINT-277)
 @v1_router.get("/stream/status", tags=["Streaming"])

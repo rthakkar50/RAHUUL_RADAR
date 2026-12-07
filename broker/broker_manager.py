@@ -35,8 +35,9 @@ class BrokerManager:
             "angel": AngelBroker,
             "fyers": FyersBroker
         }
-        # Auto-initialize Paytm Money as default primary adapter
-        self.initialize_broker("paytm")
+        # Auto-initialize Paytm Money as default primary adapter if credentials exist
+        if not self.initialize_broker("paytm"):
+            logger.info("Default Paytm broker initialization deferred (credentials not configured).")
         
     def initialize_broker(self, broker_name: str) -> bool:
         """Initializes a broker instance without logging in yet."""
@@ -45,8 +46,17 @@ class BrokerManager:
             logger.error(f"Broker {broker_name} not supported.")
             return False
             
-        self.active_broker = broker_class()
-        return True
+        try:
+            self.active_broker = broker_class()
+            return True
+        except ValueError as e:
+            if broker_name.lower() in ("paytm", "primary", "default") and "Missing required credentials" in str(e):
+                logger.warning(
+                    f"Deferred initialization of '{broker_name}': required credentials not found ({e})."
+                )
+                self.active_broker = None
+                return False
+            raise
         
     def login_active_broker(self, credentials: dict) -> bool:
         """Logs into the currently initialized broker."""

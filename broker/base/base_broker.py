@@ -4,6 +4,8 @@ from ..models.order import Order, Position, Funds, OrderType
 
 class BaseBroker(ABC):
     """Abstract interface defining the contract for all broker integrations."""
+
+    supports_live_holdings: bool = False
     
     @abstractmethod
     def connect(self) -> bool:

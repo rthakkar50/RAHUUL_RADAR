@@ -2,9 +2,11 @@ import os
 import json
 import logging
 import time
+import math
 import requests
 from typing import List, Optional, Dict, Any
-from datetime import datetime
+from datetime import datetime, timezone
+from dataclasses import dataclass
 from ..base.base_broker import BaseBroker
 from ..models.order import Order, Position, Funds, OrderType, OrderStatus
 from market.paytm_provider import PaytmMoneyProvider
@@ -23,6 +25,21 @@ from ..utils.exceptions import (
 
 logger = logging.getLogger("PaytmBroker")
 
+
+@dataclass(frozen=True)
+class BrokerQuote:
+    """
+    Immutable broker-level quote contract representing market data provenance,
+    observation timestamps, staleness calculations, and verification gate status.
+    """
+    price: float
+    source: str
+    timestamp: Optional[datetime]
+    is_stale: bool
+    staleness_seconds: Optional[float]
+    is_live_verified: bool
+    reason: Optional[str] = None
+
 class PaytmBroker(BaseBroker):
     """
     Official Primary Broker Implementation for RAHUUL RADAR targeting Paytm Money Open APIs.
@@ -34,8 +51,9 @@ class PaytmBroker(BaseBroker):
     BASE_URL_HOLDINGS = "https://developer.paytmmoney.com/holdings/v1"
     BASE_URL_POSITIONS = "https://developer.paytmmoney.com/positions/v1"
     BASE_URL_DATA = "https://developer.paytmmoney.com/data/v1"
+    supports_live_holdings: bool = True
 
-    def __init__(self):
+    def __init__(self, config: Optional[Any] = None):
         self.logger = logging.getLogger(self.__class__.__name__)
         self.is_connected = False
         
@@ -57,6 +75,10 @@ class PaytmBroker(BaseBroker):
         self._data_provider = PaytmMoneyProvider()
         self._ws_broadcast = PaytmLiveBroadcast.get_instance()
         self._headers: Dict[str, str] = {}
+        self._freshness_policy: Optional[Dict[str, Any]] = self._resolve_freshness_policy(config)
+
+        # Expected Paytm Trading Client ID resolved strictly from AppConfig contract
+        self.expected_client_id: Optional[str] = self._resolve_expected_client_id(config)
 
     def _load_credentials_from_config(self):
         try:
@@ -91,6 +113,135 @@ class PaytmBroker(BaseBroker):
         except Exception as e:
             self.logger.warning(f"Failed to load Paytm credentials from config.json: {e}")
 
+    @classmethod
+    def _sanitize_expected_client_id(cls, raw_val: Any) -> Optional[str]:
+        """
+        Sanitizes and validates an expected Paytm trading client ID.
+        Rejects None, booleans, empty/whitespace strings, internal default labels
+        ('PRIMARY', 'DEFAULT', etc.), and placeholders ('YOUR_*', 'MOCK*', etc.).
+        Never substitutes 'PRIMARY' for client ID.
+        """
+        if raw_val is None or isinstance(raw_val, bool):
+            return None
+        val_str = str(raw_val).strip()
+        if not val_str:
+            return None
+        upper = val_str.upper()
+        if upper in (
+            "PRIMARY",
+            "DEFAULT",
+            "NONE",
+            "NULL",
+            "UNCONFIGURED",
+            "N/A",
+            "UNDEFINED",
+        ):
+            return None
+        if (
+            upper.startswith("YOUR_")
+            or upper.startswith("MOCK")
+            or upper in (
+                "YOUR_PAYTM_CLIENT_ID",
+                "YOUR_CLIENT_ID",
+                "CHANGE_ME",
+                "PLACEHOLDER",
+            )
+        ):
+            return None
+        return val_str
+
+    def _resolve_expected_client_id(self, config: Optional[Any] = None) -> Optional[str]:
+        """
+        Resolves expected Paytm trading client ID strictly through the AppConfig contract.
+        Never infers identity from JWT, API keys, user_id, or get_profile().
+        Never substitutes PRIMARY for client ID.
+        """
+        if config is not None:
+            if hasattr(config, "get_paytm_client_id") and callable(config.get_paytm_client_id):
+                return self._sanitize_expected_client_id(config.get_paytm_client_id())
+            if hasattr(config, "paytm_client_id"):
+                return self._sanitize_expected_client_id(config.paytm_client_id)
+            if isinstance(config, dict):
+                val = (
+                    config.get("client_id")
+                    or config.get("paytm_client_id")
+                    or (config.get("paytm") or {}).get("client_id")
+                )
+                return self._sanitize_expected_client_id(val)
+
+        try:
+            from config.config import AppConfig
+            app_cfg = AppConfig()
+            app_cfg.load()
+            return self._sanitize_expected_client_id(app_cfg.get_paytm_client_id())
+        except Exception as e:
+            self.logger.warning(f"Unable to resolve expected Paytm client ID from AppConfig: {e}")
+            return None
+
+    def _resolve_freshness_policy(self, config: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+        """
+        Resolves Paytm market data freshness policy strictly through the AppConfig contract.
+        If config is passed directly, checks for get_paytm_freshness_policy(), paytm_freshness_policy attribute,
+        or validates candidate policy dict via AppConfig._validate_paytm_freshness_policy.
+        Otherwise loads AppConfig and returns get_paytm_freshness_policy().
+        Fails closed (returns None) on any error, missing config, collision, or invalid schema.
+        Respects PAYTM_FRESHNESS_ENABLED kill-switch across all resolution paths.
+        """
+        env_val = os.environ.get("PAYTM_FRESHNESS_ENABLED")
+
+        if config is not None:
+            if hasattr(config, "get_paytm_freshness_policy") and callable(config.get_paytm_freshness_policy):
+                try:
+                    raw_pol = config.get_paytm_freshness_policy()
+                    if raw_pol is None:
+                        return None
+                    from config.config import AppConfig
+                    return AppConfig._validate_paytm_freshness_policy(raw_pol, env_override=env_val)
+                except Exception as e:
+                    self.logger.warning(f"Error calling get_paytm_freshness_policy on injected config: {e}")
+                    return None
+            if hasattr(config, "paytm_freshness_policy"):
+                val = getattr(config, "paytm_freshness_policy")
+                if isinstance(val, dict):
+                    try:
+                        from config.config import AppConfig
+                        return AppConfig._validate_paytm_freshness_policy(val, env_override=env_val)
+                    except Exception as e:
+                        self.logger.warning(f"Error validating paytm_freshness_policy attribute: {e}")
+                        return None
+                return None
+            if isinstance(config, dict):
+                top_freshness = config.get("freshness_policy")
+                nested_freshness = (
+                    config["paytm"].get("freshness_policy")
+                    if isinstance(config.get("paytm"), dict)
+                    else None
+                )
+                if top_freshness is not None and nested_freshness is not None:
+                    self.logger.warning(
+                        "Duplicate Paytm freshness policy detected in injected dictionary: both top-level 'freshness_policy' "
+                        "and nested 'paytm.freshness_policy' are defined. Disabling policy (fail-closed)."
+                    )
+                    return None
+                target_policy = top_freshness if top_freshness is not None else nested_freshness
+                if target_policy is not None:
+                    try:
+                        from config.config import AppConfig
+                        return AppConfig._validate_paytm_freshness_policy(target_policy, env_override=env_val)
+                    except Exception as e:
+                        self.logger.warning(f"Error validating injected freshness policy dict: {e}")
+                        return None
+                return None
+
+        try:
+            from config.config import AppConfig
+            app_cfg = AppConfig()
+            app_cfg.load()
+            return app_cfg.get_paytm_freshness_policy()
+        except Exception as e:
+            self.logger.warning(f"Unable to resolve Paytm freshness policy from AppConfig: {e}")
+            return None
+
     def _update_headers(self):
         token = self.access_token or self.read_access_token
         if not token:
@@ -101,19 +252,257 @@ class PaytmBroker(BaseBroker):
             "Content-Type": "application/json"
         }
 
-    def _parse_order_status(self, raw_status: str) -> OrderStatus:
-        st = str(raw_status).upper()
-        if "PEND" in st or "SUBMIT" in st:
-            return OrderStatus.PENDING
-        elif "OPEN" in st or "TRIG" in st:
-            return OrderStatus.OPEN
-        elif "COMPLETE" in st or "EXEC" in st or "SUCCESS" in st:
+    # Explicit, verified normalized status token allowlists
+    # Every token is substantiated by authoritative Paytm Money Open API documentation
+    # or existing repository fixtures. Unsubstantiated aliases are excluded and map to UNKNOWN.
+    _STATUS_TRIGGER_PENDING = frozenset({
+        "TRIGGER_PENDING",
+        "TRIGGERED_PENDING",
+        "TRIG_PENDING",
+    })
+
+    _STATUS_PARTIALLY_FILLED = frozenset({
+        "PARTIALLY_FILLED",
+        "PARTIAL_FILLED",
+        "PART_FILLED",
+        "PARTIALLY_EXECUTED",
+        "PARTIAL_EXECUTED",
+        "PART_EXECUTED",
+    })
+
+    _STATUS_COMPLETE = frozenset({
+        "COMPLETE",
+        "COMPLETED",
+        "EXECUTED",
+    })
+
+    _STATUS_CANCELLED = frozenset({
+        "CANCELLED",
+        "CANCELED",
+        "ORDER_CANCELLED",
+        "USER_CANCELLED",
+        "SYSTEM_CANCELLED",
+    })
+
+    _STATUS_REJECTED = frozenset({
+        "REJECTED",
+        "REJECT",
+        "FAILED",
+        "RMS_REJECTED",
+        "ORDER_REJECTED",
+    })
+
+    _STATUS_OPEN = frozenset({
+        "OPEN",
+        "ORDER_OPEN",
+    })
+
+    _STATUS_PENDING = frozenset({
+        "PENDING",
+        "SUBMITTED",
+        "ORDER_PENDING",
+    })
+
+    # Verified Paytm Money Open API response fields for production extraction
+    _FIELD_FILLED_QTY = ("traded_qty",)
+    _FIELD_PENDING_QTY = ("remaining_quantity",)
+    _FIELD_AVG_PRICE = ("avg_traded_price",)
+
+    @staticmethod
+    def _safe_parse_int(val: Any) -> Optional[int]:
+        """
+        Strict integer extraction:
+        - Rejects booleans, None, NaN, and infinity.
+        - Rejects fractional values rather than truncating (e.g. 25.9 -> None).
+        - Rejects negative values (e.g. -5 -> None).
+        - Preserves valid integer values (e.g. 25, "25", 25.0, "25.0" -> 25).
+        - Preserves numeric zero (0, "0", 0.0, "0.0" -> 0).
+        """
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            if isinstance(val, int):
+                if val < 0:
+                    return None
+                return val
+            if isinstance(val, float):
+                if math.isnan(val) or math.isinf(val):
+                    return None
+                if not val.is_integer():
+                    return None
+                int_val = int(val)
+                if int_val < 0:
+                    return None
+                return int_val
+            val_str = str(val).strip()
+            if not val_str:
+                return None
+            parsed_float = float(val_str)
+            if math.isnan(parsed_float) or math.isinf(parsed_float):
+                return None
+            if not parsed_float.is_integer():
+                return None
+            int_val = int(parsed_float)
+            if int_val < 0:
+                return None
+            return int_val
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    @staticmethod
+    def _safe_parse_float(val: Any) -> Optional[float]:
+        """
+        Strict positive/zero float extraction:
+        - Rejects booleans, None, NaN, and infinity.
+        - Rejects negative prices.
+        - Preserves valid numeric floats and zero (0.0).
+        """
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            if isinstance(val, (int, float)):
+                if math.isnan(val) or math.isinf(val):
+                    return None
+                f_val = float(val)
+                if f_val < 0:
+                    return None
+                return f_val
+            val_str = str(val).strip()
+            if not val_str:
+                return None
+            parsed_float = float(val_str)
+            if math.isnan(parsed_float) or math.isinf(parsed_float):
+                return None
+            if parsed_float < 0:
+                return None
+            return parsed_float
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    @classmethod
+    def _extract_optional_int(cls, item: Dict[str, Any], keys: tuple) -> Optional[int]:
+        """
+        Extract optional int from item following explicit alias precedence.
+        If an earlier alias is missing, None, or unparseable, falls through to the next alias.
+        The first valid alias in precedence order is returned.
+        """
+        if not isinstance(item, dict):
+            return None
+        for k in keys:
+            if k in item and item[k] is not None:
+                parsed = cls._safe_parse_int(item[k])
+                if parsed is not None:
+                    return parsed
+        return None
+
+    @classmethod
+    def _extract_optional_float(cls, item: Dict[str, Any], keys: tuple) -> Optional[float]:
+        """
+        Extract optional float from item following explicit alias precedence.
+        If an earlier alias is missing, None, or unparseable, falls through to the next alias.
+        The first valid alias in precedence order is returned.
+        """
+        if not isinstance(item, dict):
+            return None
+        for k in keys:
+            if k in item and item[k] is not None:
+                parsed = cls._safe_parse_float(item[k])
+                if parsed is not None:
+                    return parsed
+        return None
+
+    @classmethod
+    def _parse_order_type(cls, raw_ot: Any) -> Optional[OrderType]:
+        """
+        Parses explicit order type from verified Paytm order response field.
+        Rejects booleans, None, empty strings, and unrecognized order types.
+        Never fabricates OrderType.MARKET for missing or invalid order types.
+        """
+        if raw_ot is None or isinstance(raw_ot, bool):
+            return None
+        if isinstance(raw_ot, OrderType):
+            return raw_ot
+        st = str(raw_ot).strip().upper().replace(" ", "_").replace("-", "_")
+        ot_map = {
+            "MARKET": OrderType.MARKET,
+            "LIMIT": OrderType.LIMIT,
+            "LMT": OrderType.LIMIT,
+            "SL": OrderType.STOP_LOSS,
+            "STOP_LOSS": OrderType.STOP_LOSS,
+            "SLM": OrderType.STOP_LOSS_MARKET,
+            "SL_M": OrderType.STOP_LOSS_MARKET,
+            "STOP_LOSS_MARKET": OrderType.STOP_LOSS_MARKET,
+        }
+        return ot_map.get(st)
+
+    @staticmethod
+    def _parse_txn_type(raw_val: Any) -> Optional[str]:
+        """
+        Parses and strictly normalizes transaction side from broker response.
+        - Accepts: 'BUY'/'Buy' -> 'BUY', 'SELL'/'Sell' -> 'SELL' (case-insensitive after trim).
+        - Rejects: None, empty/whitespace strings, booleans, non-strings, shorthand ('B', 'S'),
+          and unrecognized values -> returns None.
+        - Never defaults to 'BUY' or 'SELL'.
+        """
+        if raw_val is None or isinstance(raw_val, bool):
+            return None
+        if not isinstance(raw_val, str):
+            return None
+        trimmed = raw_val.strip().upper()
+        if trimmed == "BUY":
+            return "BUY"
+        if trimmed == "SELL":
+            return "SELL"
+        return None
+
+    def _parse_order_status(self, raw_status: Any) -> OrderStatus:
+        if raw_status is None:
+            return OrderStatus.UNKNOWN
+        if isinstance(raw_status, OrderStatus):
+            return raw_status
+        if not isinstance(raw_status, str):
+            raw_status = str(raw_status)
+        st_raw = raw_status.strip()
+        if not st_raw:
+            return OrderStatus.UNKNOWN
+
+        # Normalize casing and separators safely (spaces, hyphens, slashes -> underscores)
+        st_norm = st_raw.upper().replace(" ", "_").replace("-", "_").replace("/", "_")
+        while "__" in st_norm:
+            st_norm = st_norm.replace("__", "_")
+
+        # Explicit allowlist token matching in strict precedence order
+        # 1. Explicit PARTIALLY_FILLED tokens
+        if st_norm in self._STATUS_PARTIALLY_FILLED:
+            return OrderStatus.PARTIALLY_FILLED
+
+        # 2. Explicit TRIGGER_PENDING tokens
+        if st_norm in self._STATUS_TRIGGER_PENDING:
+            return OrderStatus.TRIGGER_PENDING
+
+        # 3. Explicit COMPLETE / EXECUTED tokens (Strict equality only, no broad prefix matching)
+        if st_norm in self._STATUS_COMPLETE:
             return OrderStatus.COMPLETE
-        elif "REJECT" in st or "FAIL" in st:
-            return OrderStatus.REJECTED
-        elif "CANCEL" in st:
+
+        # 4. Explicit CANCELLED tokens (A cancellation request or in-progress is NEVER CANCELLED)
+        if st_norm in self._STATUS_CANCELLED:
             return OrderStatus.CANCELLED
-        return OrderStatus.PENDING
+
+        # 5. Explicit REJECTED / FAILED tokens
+        if st_norm in self._STATUS_REJECTED:
+            return OrderStatus.REJECTED
+
+        # 6. Explicit OPEN tokens
+        if st_norm in self._STATUS_OPEN:
+            return OrderStatus.OPEN
+
+        # 7. Explicit generic PENDING / SUBMITTED tokens
+        if st_norm in self._STATUS_PENDING:
+            return OrderStatus.PENDING
+
+        # 8. All other tokens (including transition states like EXECUTING, CANCEL_REQUESTED,
+        #    MODIFY_PENDING, CANCEL_PENDING, etc.) safely map to UNKNOWN
+        return OrderStatus.UNKNOWN
 
     def _raise_parsed_order_error(self, err_msg: str, status_code: int = 400):
         err_lower = err_msg.lower()
@@ -170,9 +559,13 @@ class PaytmBroker(BaseBroker):
         if not request_token:
             raise BrokerAuthError("Paytm Money login requires a valid OAuth request_token.")
         
-        url = f"{self.BASE_URL_ACCOUNTS}/gettoken"
-        payload = {"api_key": self.api_key, "api_secret": self.api_secret, "request_token": request_token}
-        
+        url = "https://developer.paytmmoney.com/accounts/v2/gettoken"
+        payload = {
+            "api_key": self.api_key,
+            "api_secret_key": self.api_secret,
+            "request_token": request_token,
+        }
+
         try:
             res = requests.post(url, json=payload, timeout=5)
             if res.status_code == 200:
@@ -183,16 +576,18 @@ class PaytmBroker(BaseBroker):
                 self.read_access_token = token_data.get("read_access_token")
                 if not self.access_token:
                     self.is_connected = False
-                    raise BrokerAuthError(f"Paytm Money token exchange returned empty access token: {data}")
+                    raise BrokerAuthError("Paytm Money token exchange returned empty access token.")
             else:
                 self.is_connected = False
-                raise BrokerAuthError(f"Paytm Money token exchange failed with HTTP {res.status_code}: {res.text}")
+                raise BrokerAuthError(f"Paytm Money token exchange failed with HTTP {res.status_code}.")
         except requests.exceptions.Timeout:
             self.is_connected = False
             raise NetworkTimeoutError("Paytm Money token exchange request timed out.")
+        except (BrokerAuthError, NetworkTimeoutError):
+            raise
         except Exception as e:
             self.is_connected = False
-            raise BrokerAuthError(f"Paytm Money token exchange failed: {e}")
+            raise BrokerAuthError(f"Paytm Money token exchange failed ({type(e).__name__}).")
 
         return self.connect()
 
@@ -308,35 +703,82 @@ class PaytmBroker(BaseBroker):
     def get_holdings(self) -> List[Position]:
         if not self.is_connected:
             raise BrokerAuthError("Cannot fetch holdings: Not connected to Paytm Money.")
-        
+
         url = f"{self.BASE_URL_HOLDINGS}/user/holdings"
+        headers_snapshot = dict(self._headers)
         try:
-            res = requests.get(url, headers=self._headers, timeout=5)
+            res = requests.get(url, headers=headers_snapshot, timeout=5)
             if res.status_code == 401:
                 self.is_connected = False
                 raise TokenExpiredError("Paytm session token expired (HTTP 401).")
-            elif res.status_code == 200:
-                body = res.json() if res.content else {}
-                data = (body or {}).get("data", [])
-                positions = []
-                for item in data:
-                    qty = int(item.get("quantity", 0))
-                    avg_p = float(item.get("avg_price", 0.0))
-                    curr_p = float(item.get("current_price", avg_p))
-                    unreal = (curr_p - avg_p) * qty
-                    positions.append(Position(
-                        symbol=item.get("symbol", ""),
-                        qty=qty,
-                        avg_price=avg_p,
-                        ltp=curr_p,
-                        realized_pnl=0.0,
-                        unrealized_pnl=unreal
-                    ))
-                return positions
-            else:
+            if res.status_code != 200:
                 raise BrokerException(f"Failed to fetch Paytm holdings: HTTP {res.status_code} - {res.text}")
+
+            try:
+                body = res.json() if res.content else None
+            except Exception as e:
+                raise BrokerException(f"Invalid JSON from Paytm holdings: {e}") from e
+
+            if not isinstance(body, dict) or "data" not in body or body["data"] is None:
+                raise BrokerException("Paytm holdings response missing required 'data' field.")
+
+            data = body["data"]
+            if not isinstance(data, list):
+                raise BrokerException("Paytm holdings 'data' must be a list.")
+
+            positions: List[Position] = []
+            for item in data:
+                if not isinstance(item, dict):
+                    raise BrokerException(f"Malformed Paytm holding entry: expected dict, got {type(item).__name__}.")
+                symbol = str(item.get("symbol") or "").strip()
+                if not symbol:
+                    raise BrokerException("Malformed Paytm holding entry: missing symbol.")
+
+                raw_qty = item.get("quantity")
+                if raw_qty is None or isinstance(raw_qty, bool):
+                    raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid quantity.")
+                try:
+                    qty = int(raw_qty)
+                except (TypeError, ValueError) as e:
+                    raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid quantity.") from e
+
+                raw_avg = item.get("avg_price", 0.0)
+                if raw_avg is None or isinstance(raw_avg, bool):
+                    raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid avg_price.")
+                try:
+                    avg_p = float(raw_avg)
+                except (TypeError, ValueError) as e:
+                    raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid avg_price.") from e
+
+                raw_curr = item.get("current_price")
+                if raw_curr is None:
+                    curr_p = avg_p
+                elif isinstance(raw_curr, bool):
+                    raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid current_price.")
+                else:
+                    try:
+                        curr_p = float(raw_curr)
+                    except (TypeError, ValueError) as e:
+                        raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid current_price.") from e
+
+                unreal = (curr_p - avg_p) * qty
+                pos_obj = Position(
+                    symbol=symbol,
+                    qty=qty,
+                    avg_price=avg_p,
+                    ltp=curr_p,
+                    realized_pnl=0.0,
+                    unrealized_pnl=unreal,
+                )
+                raw_exch = item.get("exchange")
+                if raw_exch is not None and str(raw_exch).strip():
+                    setattr(pos_obj, "exchange", str(raw_exch).strip().upper())
+                positions.append(pos_obj)
+            return positions
         except requests.exceptions.Timeout:
             raise NetworkTimeoutError("Paytm holdings request timed out.")
+        except requests.exceptions.RequestException as e:
+            raise BrokerException(f"Paytm holdings network error: {e}") from e
 
     def get_positions(self) -> List[Position]:
         if not self.is_connected:
@@ -358,14 +800,21 @@ class PaytmBroker(BaseBroker):
                     ltp = float(item.get("ltp", buy_p))
                     unreal = float(item.get("unrealized_pnl", (ltp - buy_p) * qty))
                     real = float(item.get("realized_pnl", 0.0))
-                    positions.append(Position(
+                    pos_obj = Position(
                         symbol=item.get("symbol", ""),
                         qty=qty,
                         avg_price=buy_p,
                         ltp=ltp,
                         realized_pnl=real,
                         unrealized_pnl=unreal
-                    ))
+                    )
+                    raw_prod = item.get("product")
+                    if raw_prod is not None and str(raw_prod).strip():
+                        setattr(pos_obj, "product", str(raw_prod).strip().upper())
+                    raw_exch = item.get("exchange")
+                    if raw_exch is not None and str(raw_exch).strip():
+                        setattr(pos_obj, "exchange", str(raw_exch).strip().upper())
+                    positions.append(pos_obj)
                 return positions
             else:
                 raise BrokerException(f"Failed to fetch Paytm positions: HTTP {res.status_code} - {res.text}")
@@ -387,16 +836,104 @@ class PaytmBroker(BaseBroker):
                 data = (body or {}).get("data", [])
                 orders = []
                 for item in data:
-                    st = self._parse_order_status(item.get("status", "PENDING"))
+                    if not isinstance(item, dict):
+                        self.logger.warning(
+                            f"Skipping malformed order record: entry is not a dict ({type(item).__name__})."
+                        )
+                        continue
+
+                    order_no = str(item.get("order_no", "")).strip()
+                    symbol = str(item.get("symbol", "")).strip()
+                    raw_qty = item.get("quantity")
+
+                    # Mandatory total order quantity validation:
+                    # Do not fabricate a zero-valued order when total quantity is missing or malformed.
+                    # Preserve legitimate numeric zero if explicitly supplied.
+                    total_qty = self._safe_parse_int(raw_qty)
+                    if total_qty is None:
+                        self.logger.warning(
+                            f"Skipping malformed order record (order_no='{order_no}', symbol='{symbol}'): "
+                            f"mandatory total quantity is missing or invalid (received {raw_qty!r})."
+                        )
+                        continue
+
+                    # Defensive status extraction in strict accordance with Order Book contract:
+                    # 1. Primary lifecycle status: item.display_status
+                    # 2. Secondary fallback: item.order_status (ONLY for explicit recognized lifecycle tokens)
+                    # 3. Never blindly parse item.status as a lifecycle status.
+                    # 4. If no trustworthy lifecycle status is recognized, preserve available raw_st and set status to UNKNOWN.
+                    raw_display = item.get("display_status")
+                    raw_order_status = item.get("order_status")
+                    raw_status_fallback = item.get("status")
+
+                    st = OrderStatus.UNKNOWN
+                    raw_st = None
+
+                    if raw_display is not None and str(raw_display).strip():
+                        parsed_st = self._parse_order_status(raw_display)
+                        if parsed_st != OrderStatus.UNKNOWN:
+                            st = parsed_st
+                            raw_st = str(raw_display).strip()
+                        else:
+                            if raw_order_status is not None and str(raw_order_status).strip():
+                                parsed_os = self._parse_order_status(raw_order_status)
+                                if parsed_os != OrderStatus.UNKNOWN:
+                                    st = parsed_os
+                                    raw_st = str(raw_order_status).strip()
+                                else:
+                                    raw_st = str(raw_display).strip()
+                            else:
+                                raw_st = str(raw_display).strip()
+                    elif raw_order_status is not None and str(raw_order_status).strip():
+                        parsed_os = self._parse_order_status(raw_order_status)
+                        if parsed_os != OrderStatus.UNKNOWN:
+                            st = parsed_os
+                            raw_st = str(raw_order_status).strip()
+                        else:
+                            raw_st = str(raw_order_status).strip()
+                    elif raw_status_fallback is not None and str(raw_status_fallback).strip():
+                        raw_st = str(raw_status_fallback).strip()
+                        st = OrderStatus.UNKNOWN
+
+                    # Mandatory order type validation:
+                    # Do not fabricate OrderType.MARKET when order_type is missing, ambiguous, or invalid.
+                    raw_ot = item.get("order_type")
+                    order_type_enum = self._parse_order_type(raw_ot)
+                    if order_type_enum is None:
+                        self.logger.warning(
+                            f"Skipping malformed order record (order_no='{order_no}', symbol='{symbol}'): "
+                            f"mandatory order_type is missing, ambiguous, or invalid (received {raw_ot!r})."
+                        )
+                        continue
+
+                    # Production extraction using ONLY verified Paytm Money Open API response fields
+                    filled_qty = self._extract_optional_int(item, self._FIELD_FILLED_QTY)
+                    pending_qty = self._extract_optional_int(item, self._FIELD_PENDING_QTY)
+                    avg_price = self._extract_optional_float(item, self._FIELD_AVG_PRICE)
+                    action_val = self._parse_txn_type(item.get("txn_type"))
+
+                    order_price = self._safe_parse_float(item.get("price"))
+                    if order_price is None:
+                        order_price = 0.0
+
+                    trig_price = self._safe_parse_float(item.get("trigger_price"))
+                    if trig_price is None:
+                        trig_price = 0.0
+
                     orders.append(Order(
-                        order_id=str(item.get("order_no", "")),
-                        symbol=item.get("symbol", ""),
-                        qty=int(item.get("quantity", 0)),
-                        order_type=OrderType.LIMIT if float(item.get("price", 0.0)) > 0 else OrderType.MARKET,
-                        price=float(item.get("price", 0.0)),
-                        trigger_price=float(item.get("trigger_price", 0.0)),
+                        order_id=order_no,
+                        symbol=symbol,
+                        qty=total_qty,
+                        order_type=order_type_enum,
+                        price=order_price,
+                        trigger_price=trig_price,
                         status=st,
-                        timestamp=datetime.now()
+                        timestamp=datetime.now(),
+                        filled_qty=filled_qty,
+                        pending_qty=pending_qty,
+                        average_price=avg_price,
+                        raw_status=raw_st,
+                        action=action_val
                     ))
                 return orders
             else:
@@ -423,12 +960,216 @@ class PaytmBroker(BaseBroker):
             self.logger.warning(f"Error fetching Paytm trade book: {e}")
             return []
 
+    def get_api_order_book(self) -> List[Dict[str, Any]]:
+        """
+        Retrieves order book filtered by API key from official Paytm Money endpoint:
+        GET https://developer.paytmmoney.com/orders/v1/order-book
+
+        Preserves raw broker fields including client_id and PML order_no.
+        Fails closed before making an HTTP request if expected_client_id is missing or invalid.
+        Does not filter out mismatched client IDs so downstream reconciliation can detect discrepancies.
+        """
+        # Strict fail-closed verification of expected client identity before issuing HTTP request
+        if not self.expected_client_id:
+            raise BrokerAuthError(
+                "Paytm API order book retrieval blocked: Missing expected client_id configuration. "
+                "Explicit client_id mapping required for execution reconciliation."
+            )
+
+        sanitized_id = self._sanitize_expected_client_id(self.expected_client_id)
+        if not sanitized_id:
+            raise BrokerAuthError(
+                f"Paytm API order book retrieval blocked: Configured expected client_id "
+                f"'{self.expected_client_id}' is a placeholder or default token."
+            )
+
+        if not self.is_connected:
+            raise BrokerAuthError("Cannot fetch API order book: Not connected to Paytm Money.")
+
+        self._update_headers()
+        # Local snapshot of request headers to prevent mid-request concurrency mutation
+        headers_snapshot = dict(self._headers)
+        if not headers_snapshot.get("x-jwt-token"):
+            raise TokenExpiredError("Paytm session token missing. Re-authentication required.")
+
+        url = f"{self.BASE_URL_ORDERS}/order-book"
+        try:
+            res = requests.get(url, headers=headers_snapshot, timeout=5)
+            if res.status_code == 401:
+                self.is_connected = False
+                raise TokenExpiredError("Paytm session token expired (HTTP 401).")
+            elif res.status_code == 200:
+                try:
+                    body = res.json() if res.content else {}
+                except Exception as e:
+                    raise BrokerException(f"Failed to parse Paytm API order-book JSON response: {e}")
+
+                if not isinstance(body, dict):
+                    raise BrokerException(
+                        f"Malformed Paytm API order-book response: expected dict envelope, got {type(body).__name__}."
+                    )
+
+                if body.get("status") in ("error", "failure", "failed"):
+                    err_msg = body.get("message") or body.get("error") or str(body)
+                    raise BrokerException(f"Paytm API order book returned error status: {err_msg}")
+
+                if "data" not in body:
+                    raise BrokerException(
+                        f"Malformed Paytm API order-book response: missing 'data' field in envelope: {body}."
+                    )
+
+                raw_data = body.get("data")
+                if raw_data is None:
+                    return []
+
+                if not isinstance(raw_data, list):
+                    raise BrokerException(
+                        f"Malformed Paytm API order-book response: 'data' is not a list ({type(raw_data).__name__})."
+                    )
+
+                orders: List[Dict[str, Any]] = []
+                for item in raw_data:
+                    if not isinstance(item, dict):
+                        self.logger.warning(
+                            f"Skipping malformed order record in API order book: entry is not a dict ({type(item).__name__})."
+                        )
+                        continue
+
+                    raw_order_no = item.get("order_no")
+                    if raw_order_no is None or not str(raw_order_no).strip():
+                        self.logger.warning(
+                            f"Skipping malformed order record in API order book: missing or empty order_no ({item})."
+                        )
+                        continue
+
+                    # Preserve all raw fields deterministically without silent filtering
+                    orders.append(dict(item))
+
+                return orders
+            else:
+                raise BrokerException(f"Failed to fetch Paytm API order book: HTTP {res.status_code} - {res.text}")
+        except requests.exceptions.Timeout:
+            raise NetworkTimeoutError("Paytm API order book request timed out.")
+        except (TokenExpiredError, BrokerException):
+            raise
+        except requests.exceptions.RequestException as e:
+            raise BrokerException(f"Paytm API order book network error: {e}")
+        except Exception as e:
+            raise BrokerException(f"Unexpected error fetching Paytm API order book: {e}")
+
+    def get_api_trade_details(
+        self,
+        order_no: str,
+        segment: str,
+        leg_no: str,
+    ) -> List[Dict[str, Any]]:
+        """
+        Retrieves raw trade execution details for a single order from Paytm Money:
+        GET https://developer.paytmmoney.com/orders/v1/trade-details
+
+        Mandatory parameters (all explicit, no defaults or aliases):
+          - order_no: PML order number
+          - segment: 'E' (Equity Cash) or 'D' (Equity Derivative)
+          - leg_no: explicit leg identifier string
+
+        Fail-closed read-only adapter: never initiates login, never mutates orders,
+        and never fabricates or modifies raw provider fields.
+        """
+        if not isinstance(order_no, str) or not order_no.strip():
+            raise ValueError("Paytm trade details blocked: 'order_no' must be a non-empty string.")
+        order_no_clean = order_no.strip()
+
+        if not isinstance(segment, str) or not segment.strip():
+            raise ValueError("Paytm trade details blocked: 'segment' must be a non-empty string ('E' or 'D').")
+        segment_clean = segment.strip().upper()
+        if segment_clean not in ("E", "D"):
+            raise ValueError(
+                f"Paytm trade details blocked: unsupported segment {segment!r}. Must be 'E' or 'D'."
+            )
+
+        if not isinstance(leg_no, str) or not leg_no.strip():
+            raise ValueError("Paytm trade details blocked: 'leg_no' must be an explicit non-empty string.")
+        leg_no_clean = leg_no.strip()
+
+        if not self.is_connected:
+            raise BrokerAuthError("Cannot fetch trade details: Not connected to Paytm Money.")
+
+        self._update_headers()
+        headers_snapshot = dict(self._headers)
+        if not headers_snapshot.get("x-jwt-token"):
+            raise TokenExpiredError("Paytm session token missing. Re-authentication required.")
+
+        url = f"{self.BASE_URL_ORDERS}/trade-details"
+        params = {
+            "order_no": order_no_clean,
+            "segment": segment_clean,
+            "leg_no": leg_no_clean,
+        }
+        try:
+            res = requests.get(url, headers=headers_snapshot, params=params, timeout=5)
+            if res.status_code == 401:
+                self.is_connected = False
+                raise TokenExpiredError("Paytm session token expired (HTTP 401).")
+            if res.status_code != 200:
+                raise BrokerException(
+                    f"Failed to fetch Paytm trade details for order_no='{order_no_clean}': HTTP {res.status_code}."
+                )
+
+            try:
+                body = res.json()
+            except Exception as e:
+                raise BrokerException(f"Failed to parse Paytm trade details JSON response: {e}")
+
+            if not isinstance(body, dict):
+                raise BrokerException(
+                    f"Malformed Paytm trade details response: expected dict envelope, got {type(body).__name__}."
+                )
+
+            if body.get("status") in ("error", "failure", "failed"):
+                err_msg = body.get("message") or body.get("error") or "error status"
+                raise BrokerException(f"Paytm trade details returned error status: {err_msg}")
+
+            if "data" not in body:
+                raise BrokerException("Malformed Paytm trade details response: missing 'data' field in envelope.")
+
+            raw_data = body.get("data")
+            if raw_data is None:
+                return []
+
+            if not isinstance(raw_data, list):
+                raise BrokerException(
+                    f"Malformed Paytm trade details response: 'data' must be a list, got {type(raw_data).__name__}."
+                )
+
+            records: List[Dict[str, Any]] = []
+            for idx, item in enumerate(raw_data):
+                if not isinstance(item, dict):
+                    raise BrokerException(
+                        f"Malformed Paytm trade details record at index {idx}: expected dict, got {type(item).__name__}."
+                    )
+                records.append(dict(item))
+            return records
+        except requests.exceptions.Timeout:
+            raise NetworkTimeoutError("Paytm trade details request timed out.")
+        except (TokenExpiredError, BrokerAuthError, BrokerException):
+            raise
+        except requests.exceptions.RequestException as e:
+            raise BrokerException(f"Paytm trade details network error: {e}")
+        except Exception as e:
+            raise BrokerException(f"Unexpected error fetching Paytm trade details: {e}")
+
     # -------------------------------------------------------------------------
     # 11, 12, 13 & 14. Order Placement, Modification, Cancellation & Square Off
     # -------------------------------------------------------------------------
-    def place_order(self, symbol: str, qty: int, order_type: OrderType, price: float = 0.0, trigger_price: float = 0.0, action: str = "BUY", product: str = "I") -> str:
+    def place_order(self, symbol: str, qty: int, order_type: OrderType, price: float = 0.0, trigger_price: float = 0.0, action: str = "BUY", product: str = "I", exchange: str = "NSE") -> str:
         if not self.is_connected:
             raise BrokerAuthError("Order placement blocked: Paytm Money is not connected or token expired. Live trading stopped.")
+
+        if not isinstance(exchange, str):
+            raise OrderPlacementError(f"Invalid exchange type '{type(exchange).__name__}'. Must be 'NSE' or 'BSE'.")
+        norm_exchange = exchange.strip().upper()
+        if norm_exchange not in ("NSE", "BSE"):
+            raise OrderPlacementError(f"Invalid exchange '{exchange}'. Must be 'NSE' or 'BSE'.")
 
         raw_sym = str(symbol or "").strip()
         if raw_sym.isdigit():
@@ -490,7 +1231,7 @@ class PaytmBroker(BaseBroker):
         url = f"{self.BASE_URL_ORDERS}/place"
         payload = {
             "txn_type": norm_action,
-            "exchange": "NSE",
+            "exchange": norm_exchange,
             "segment": "EQUITY",
             "product": norm_product,
             "security_id": security_id,
@@ -591,8 +1332,339 @@ class PaytmBroker(BaseBroker):
     # -------------------------------------------------------------------------
     # 15. Market LTP & Symbol Search
     # -------------------------------------------------------------------------
+    def get_verified_quote(self, symbol: str) -> BrokerQuote:
+        """
+        Obtains, normalizes, and verifies market quote provenance for a given symbol.
+        Preserves original provider metadata, source classification, timestamps, and
+        staleness metrics without manufacturing timestamps or synthesizing live verification.
+        """
+        clean_sym = str(symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
+        if not clean_sym:
+            raise InvalidSymbolError(f"Cannot fetch quote: symbol is empty or invalid ('{symbol}').")
+
+        if self._data_provider is None:
+            raise BrokerException("Data provider is unavailable or unconfigured for PaytmBroker.")
+
+        raw_quote: Any = None
+        if hasattr(self._data_provider, "get_quote") and callable(self._data_provider.get_quote):
+            try:
+                raw_quote = self._data_provider.get_quote(clean_sym)
+            except (BrokerException, TokenExpiredError, NetworkTimeoutError, InvalidSymbolError):
+                raise
+            except Exception as e:
+                raise BrokerException(f"Failed to fetch quote for {clean_sym} from data provider: {e}") from e
+        elif hasattr(self._data_provider, "get_last_price") and callable(self._data_provider.get_last_price):
+            try:
+                price = self._data_provider.get_last_price(clean_sym)
+                raw_quote = {"symbol": clean_sym, "last_price": price, "provider": "UNKNOWN"}
+            except (BrokerException, TokenExpiredError, NetworkTimeoutError, InvalidSymbolError):
+                raise
+            except Exception as e:
+                raise BrokerException(f"Failed to fetch LTP for {clean_sym} from data provider: {e}") from e
+        else:
+            raise BrokerException("Data provider does not support quote or price retrieval.")
+
+        if raw_quote is None:
+            return BrokerQuote(
+                price=0.0,
+                source="UNAVAILABLE",
+                timestamp=None,
+                is_stale=True,
+                staleness_seconds=None,
+                is_live_verified=False,
+                reason="RAW_QUOTE_NONE",
+            )
+
+        # 1. Price extraction & numerical validation
+        if isinstance(raw_quote, dict):
+            raw_price = raw_quote.get("last_price")
+            if raw_price is None:
+                raw_price = raw_quote.get("price")
+            if raw_price is None:
+                raw_price = raw_quote.get("ltp")
+        else:
+            raw_price = getattr(raw_quote, "last_price", getattr(raw_quote, "price", getattr(raw_quote, "ltp", None)))
+
+        price_val = 0.0
+        is_price_valid = False
+        try:
+            if raw_price is not None:
+                parsed_price = float(raw_price)
+                if parsed_price > 0.0 and math.isfinite(parsed_price):
+                    price_val = parsed_price
+                    is_price_valid = True
+        except (ValueError, TypeError):
+            is_price_valid = False
+
+        # 2. Source extraction & provenance classification
+        if isinstance(raw_quote, dict):
+            explicit_source = raw_quote.get("source")
+            provider_str = str(raw_quote.get("provider") or "").strip()
+            fallback_used = bool(raw_quote.get("fallback_used", False))
+        else:
+            explicit_source = getattr(raw_quote, "source", None)
+            provider_str = str(getattr(raw_quote, "provider", "") or "").strip()
+            fallback_used = bool(getattr(raw_quote, "fallback_used", False))
+
+        proven_sources = {
+            "PAYTM_WEBSOCKET",
+            "PAYTM_REST",
+            "PAYTM_REST_CACHE",
+            "YAHOO_SECONDARY",
+            "PAYTM_SOURCE_UNKNOWN",
+            "UNKNOWN",
+            "UNAVAILABLE",
+        }
+
+        if explicit_source and str(explicit_source).upper() in proven_sources:
+            source = str(explicit_source).upper()
+        elif fallback_used or "Yahoo" in provider_str:
+            source = "YAHOO_SECONDARY"
+        elif "Paytm" in provider_str or (isinstance(self._data_provider, PaytmMoneyProvider) and not fallback_used):
+            # PaytmMoneyProvider.get_quote does not distinguish whether get_last_price
+            # hit ws_cache, _rest_cache, or the live REST endpoint.
+            source = "PAYTM_SOURCE_UNKNOWN"
+        elif provider_str:
+            source = "UNKNOWN"
+        else:
+            source = "UNKNOWN"
+
+        # 3. Timestamp extraction & normalization
+        if isinstance(raw_quote, dict):
+            raw_ts = raw_quote.get("timestamp")
+            if raw_ts is None:
+                raw_ts = raw_quote.get("last_trade_time")
+            if raw_ts is None:
+                raw_ts = raw_quote.get("last_trade_datetime")
+        else:
+            raw_ts = getattr(raw_quote, "timestamp", getattr(raw_quote, "last_trade_time", getattr(raw_quote, "last_trade_datetime", None)))
+
+        quote_dt: Optional[datetime] = None
+        if raw_ts is not None and raw_ts != "":
+            if isinstance(raw_ts, bool):
+                quote_dt = None
+            elif isinstance(raw_ts, datetime):
+                quote_dt = raw_ts
+            elif isinstance(raw_ts, (int, float)):
+                try:
+                    ts_float = float(raw_ts)
+                    if ts_float > 0.0 and math.isfinite(ts_float):
+                        if ts_float >= 1e12:
+                            quote_dt = datetime.fromtimestamp(ts_float / 1000.0, tz=timezone.utc)
+                        else:
+                            quote_dt = datetime.fromtimestamp(ts_float, tz=timezone.utc)
+                except (ValueError, TypeError, OverflowError, OSError):
+                    quote_dt = None
+            elif isinstance(raw_ts, str):
+                try:
+                    quote_dt = datetime.fromisoformat(raw_ts)
+                except (ValueError, TypeError):
+                    try:
+                        ts_float = float(raw_ts)
+                        if ts_float > 0.0 and math.isfinite(ts_float):
+                            if ts_float >= 1e12:
+                                quote_dt = datetime.fromtimestamp(ts_float / 1000.0, tz=timezone.utc)
+                            else:
+                                quote_dt = datetime.fromtimestamp(ts_float, tz=timezone.utc)
+                    except (ValueError, TypeError, OverflowError, OSError):
+                        quote_dt = None
+
+        # 4. Staleness calculation & future timestamp detection
+        staleness_seconds: Optional[float] = None
+        is_future = False
+        is_tz_ambiguous = False
+
+        if quote_dt is not None:
+            if quote_dt.tzinfo is None:
+                is_tz_ambiguous = True
+                staleness_seconds = None
+            else:
+                now_ref = datetime.now(timezone.utc)
+                future_delta_seconds = (quote_dt - now_ref).total_seconds()
+                if future_delta_seconds > 0.0:
+                    is_future = True
+                    staleness_seconds = None
+                else:
+                    staleness_seconds = max(0.0, (now_ref - quote_dt).total_seconds())
+
+        raw_is_stale = None
+        if isinstance(raw_quote, dict):
+            raw_is_stale = raw_quote.get("is_stale")
+        else:
+            raw_is_stale = getattr(raw_quote, "is_stale", None)
+
+        policy = getattr(self, "_freshness_policy", None)
+
+        if quote_dt is None or is_future or is_tz_ambiguous:
+            is_stale = True
+        elif raw_is_stale is True:
+            is_stale = True
+        elif staleness_seconds is not None and staleness_seconds > 900.0 and policy is None:
+            is_stale = True
+        elif raw_is_stale is not None:
+            is_stale = bool(raw_is_stale)
+        else:
+            is_stale = False
+
+        # 5. Live verification policy evaluation
+        is_live_verified = False
+        reason: Optional[str] = None
+
+        if not is_price_valid:
+            is_live_verified = False
+            reason = "INVALID_PRICE"
+        elif is_future:
+            is_live_verified = False
+            reason = "FUTURE_TIMESTAMP"
+        elif source == "YAHOO_SECONDARY":
+            is_live_verified = False
+            reason = "UNVERIFIED_SOURCE_YAHOO"
+        elif source in ("UNKNOWN", "PAYTM_SOURCE_UNKNOWN", "UNAVAILABLE"):
+            is_live_verified = False
+            reason = f"UNVERIFIED_SOURCE_{source}"
+        elif quote_dt is None:
+            is_live_verified = False
+            reason = "MISSING_TIMESTAMP"
+        elif is_tz_ambiguous:
+            is_live_verified = False
+            reason = "TIMEZONE_AMBIGUOUS_TIMESTAMP"
+        elif is_stale:
+            is_live_verified = False
+            reason = "STALE_QUOTE"
+        else:
+            # Timestamp is present, valid, tz-aware, not in future; price is valid; not marked stale.
+            if policy is None or not isinstance(policy, dict):
+                is_live_verified = False
+                reason = "FRESHNESS_POLICY_UNCONFIGURED"
+            elif policy.get("enabled") is not True:
+                is_live_verified = False
+                reason = "FRESHNESS_POLICY_DISABLED"
+            elif policy.get("version") != "1.0":
+                is_live_verified = False
+                reason = "UNSUPPORTED_POLICY_VERSION"
+            elif policy.get("default_deny") is not True:
+                is_live_verified = False
+                reason = "POLICY_DEFAULT_DENY_REQUIRED"
+            else:
+                allowed_sources = policy.get("allowed_sources")
+                if not allowed_sources or source not in allowed_sources:
+                    is_live_verified = False
+                    reason = f"SOURCE_NOT_ALLOWED_BY_POLICY:{source}"
+                elif source == "PAYTM_WEBSOCKET":
+                    ws_conf = policy.get("websocket")
+                    if not isinstance(ws_conf, dict):
+                        is_live_verified = False
+                        reason = "FRESHNESS_POLICY_UNCONFIGURED"
+                    else:
+                        # 5.1 Active WebSocket connection & identity check
+                        broker_ws = getattr(self, "_ws_broadcast", None)
+                        data_prov = getattr(self, "_data_provider", None)
+                        provider_ws = getattr(data_prov, "ws_cache", None) if data_prov is not None else None
+
+                        if broker_ws is None or provider_ws is None or broker_ws is not provider_ws:
+                            is_live_verified = False
+                            is_stale = True
+                            reason = "WEBSOCKET_STATE_UNAVAILABLE"
+                        else:
+                            ws_connected = None
+                            if hasattr(broker_ws, "is_connected") and callable(broker_ws.is_connected):
+                                try:
+                                    res = broker_ws.is_connected()
+                                    if isinstance(res, bool):
+                                        ws_connected = res
+                                except Exception:
+                                    ws_connected = None
+                            elif hasattr(broker_ws, "_connected"):
+                                res = getattr(broker_ws, "_connected")
+                                if isinstance(res, bool):
+                                    ws_connected = res
+
+                            if ws_connected is None:
+                                is_live_verified = False
+                                is_stale = True
+                                reason = "WEBSOCKET_STATE_UNAVAILABLE"
+                            elif not ws_connected:
+                                is_live_verified = False
+                                is_stale = True
+                                reason = "WEBSOCKET_NOT_CONNECTED"
+                            else:
+                                # 5.2 Per-instrument observation freshness check
+                                if isinstance(raw_quote, dict):
+                                    raw_obs = raw_quote.get("received_monotonic")
+                                else:
+                                    raw_obs = getattr(raw_quote, "received_monotonic", None)
+
+                                if raw_obs is None:
+                                    is_live_verified = False
+                                    is_stale = True
+                                    reason = "MISSING_OBSERVATION_TIMESTAMP"
+                                elif isinstance(raw_obs, bool) or not isinstance(raw_obs, (int, float)) or not math.isfinite(raw_obs) or raw_obs < 0.0:
+                                    is_live_verified = False
+                                    is_stale = True
+                                    reason = "INVALID_OBSERVATION_TIMESTAMP"
+                                else:
+                                    obs_age = time.monotonic() - float(raw_obs)
+                                    if obs_age < 0.0:
+                                        is_live_verified = False
+                                        is_stale = True
+                                        reason = "INVALID_OBSERVATION_TIMESTAMP"
+                                    else:
+                                        max_obs_age = ws_conf.get("max_observation_age_seconds", 5.0)
+                                        if obs_age > float(max_obs_age):
+                                            is_live_verified = False
+                                            is_stale = True
+                                            reason = "EXCEEDS_POLICY_MAX_OBSERVATION_AGE"
+                                        else:
+                                            # 5.3 Exchange timestamp freshness check
+                                            max_exchange_age = ws_conf.get("max_exchange_age_seconds", 3.0)
+                                            if staleness_seconds is not None and staleness_seconds > float(max_exchange_age):
+                                                is_live_verified = False
+                                                is_stale = True
+                                                reason = "EXCEEDS_POLICY_MAX_EXCHANGE_AGE"
+                                            else:
+                                                # All policy checks passed!
+                                                is_live_verified = True
+                                                is_stale = False
+                                                reason = None
+                else:
+                    is_live_verified = False
+                    reason = f"SOURCE_NOT_ALLOWED_BY_POLICY:{source}"
+
+        # 6. Audit logging when policy is configured
+        if isinstance(policy, dict):
+            audit_conf = policy.get("audit")
+            if isinstance(audit_conf, dict) and audit_conf.get("log_evaluations", True):
+                self.logger.debug(
+                    "Freshness evaluation: symbol=%s, verified=%s, reason=%s, source=%s, price=%s",
+                    clean_sym, is_live_verified, reason, source, price_val
+                )
+
+        return BrokerQuote(
+            price=price_val,
+            source=source,
+            timestamp=quote_dt,
+            is_stale=is_stale,
+            staleness_seconds=staleness_seconds,
+            is_live_verified=is_live_verified,
+            reason=reason,
+        )
+
     def get_ltp(self, symbol: str) -> float:
-        return self._data_provider.fetch_latest_price(symbol)
+        clean_sym = str(symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
+        if not clean_sym:
+            raise InvalidSymbolError(f"Cannot fetch LTP: symbol is empty or invalid ('{symbol}').")
+
+        quote = self.get_verified_quote(clean_sym)
+        if not quote.is_live_verified:
+            raise BrokerException(
+                f"Live quote verification failed for {clean_sym}: {quote.reason or 'unverified quote'} "
+                f"(source={quote.source}, price={quote.price})"
+            )
+
+        if quote.price <= 0.0 or not math.isfinite(quote.price):
+            raise BrokerException(f"Invalid non-positive LTP ({quote.price}) received for symbol {clean_sym}")
+
+        return float(quote.price)
 
     def search_symbol(self, query: str) -> list:
         return ["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK", "SBIN", "TITAN"]
