@@ -1826,10 +1826,138 @@ def _delayed_startup_scan():
     except Exception as e:
         logger.warning(f"Background startup scan encountered error (isolated): {e}")
 
+_INTRADAY_SCHEDULER_LOCK = threading.Lock()
+_intraday_scheduler_thread: Optional[threading.Thread] = None
+_intraday_scheduler_stop_event: Optional[threading.Event] = None
+
+
+def _is_intraday_scheduler_enabled() -> bool:
+    """Checks whether the background Intraday scanner scheduler is enabled (disabled by default)."""
+    return os.getenv("INTRADAY_SCHEDULER_ENABLED", "false").strip().lower() == "true"
+
+
+def _get_intraday_scheduler_interval_seconds() -> float:
+    """Returns the bounded Intraday scheduler interval aligned with CACHE_TTL_SECONDS (300s)."""
+    return float(CACHE_TTL_SECONDS)
+
+
+def _is_intraday_scheduler_market_open() -> bool:
+    """Fail-closed NSE Capital Market OPEN check via official holiday-master & marketStatus validator."""
+    try:
+        from market.nse_provider import get_nse_market_session_validator
+        session = get_nse_market_session_validator().evaluate_market_session()
+    except Exception as exc:
+        logger.warning(f"Intraday scheduler market-status check failed (fail-closed): {exc}")
+        return False
+    if not isinstance(session, dict):
+        return False
+    return (
+        session.get("is_open") is True
+        and str(session.get("market_status", "")).strip().upper() == "OPEN"
+    )
+
+
+def _run_intraday_scheduler_cycle(now_ts: Optional[float] = None) -> bool:
+    """
+    Executes at most one scheduled default Intraday scan if:
+    - NSE market status is confirmed OPEN (fail-closed)
+    - No orchestration or default Intraday scan is already running
+    - Cache age is >= CACHE_TTL_SECONDS (300s)
+    Returns True if a scan was executed, False if skipped.
+    """
+    if not _is_intraday_scheduler_market_open():
+        return False
+
+    current_ts = time.time() if now_ts is None else float(now_ts)
+    interval_sec = _get_intraday_scheduler_interval_seconds()
+
+    with _INTRADAY_LOCK:
+        entry = _get_intraday_cache_entry(_DEFAULT_INTRADAY_CACHE_KEY)
+        if _ORCHESTRATION_IS_RUNNING or entry.get("is_scanning"):
+            logger.info("Intraday scheduler skipped cycle: an Intraday/orchestration scan is already running.")
+            return False
+        last_updated = float(entry.get("last_updated", 0.0) or 0.0)
+        if last_updated > 0.0 and (current_ts - last_updated) < interval_sec:
+            return False
+        entry["is_scanning"] = True
+
+    try:
+        _run_background_intraday_scan("All", "NSE")
+        return True
+    except Exception as exc:
+        logger.error(f"Scheduled Intraday scan cycle failed: {exc}", exc_info=True)
+        return False
+    finally:
+        with _INTRADAY_LOCK:
+            _get_intraday_cache_entry(_DEFAULT_INTRADAY_CACHE_KEY)["is_scanning"] = False
+
+
+def _intraday_scheduler_loop(stop_event: threading.Event, interval_seconds: Optional[float] = None) -> None:
+    """Managed background loop for opt-in Intraday scans during NSE OPEN sessions."""
+    wait_sec = float(interval_seconds) if interval_seconds is not None else _get_intraday_scheduler_interval_seconds()
+    logger.info(f"Intraday scheduler loop started (interval={wait_sec:.0f}s).")
+    while not stop_event.wait(wait_sec):
+        try:
+            _run_intraday_scheduler_cycle()
+        except Exception as exc:
+            logger.error(f"Unexpected error in Intraday scheduler loop: {exc}", exc_info=True)
+    logger.info("Intraday scheduler loop stopped.")
+
+
+def _maybe_start_intraday_scheduler(interval_seconds: Optional[float] = None) -> bool:
+    """Idempotently starts the opt-in Intraday scheduler thread when INTRADAY_SCHEDULER_ENABLED=true."""
+    global _intraday_scheduler_thread, _intraday_scheduler_stop_event
+    if not _is_intraday_scheduler_enabled():
+        return False
+    with _INTRADAY_SCHEDULER_LOCK:
+        if not _is_intraday_scheduler_enabled():
+            return False
+        if _intraday_scheduler_thread is not None and _intraday_scheduler_thread.is_alive():
+            logger.info("Intraday scheduler is already running; skipping duplicate startup.")
+            return True
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=_intraday_scheduler_loop,
+            args=(stop_event, interval_seconds),
+            name="intraday_scanner_scheduler",
+            daemon=True,
+        )
+        _intraday_scheduler_stop_event = stop_event
+        _intraday_scheduler_thread = thread
+        thread.start()
+        if hasattr(app, "state"):
+            app.state.intraday_scheduler_thread = thread
+        logger.info("Intraday background scheduler started.")
+        return True
+
+
+def _stop_intraday_scheduler(timeout: float = 5.0) -> None:
+    """Idempotently signals and joins the Intraday scheduler background thread on shutdown."""
+    global _intraday_scheduler_thread, _intraday_scheduler_stop_event
+    with _INTRADAY_SCHEDULER_LOCK:
+        stop_event = _intraday_scheduler_stop_event
+        thread = _intraday_scheduler_thread
+        _intraday_scheduler_stop_event = None
+        _intraday_scheduler_thread = None
+    if stop_event is not None:
+        stop_event.set()
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=timeout)
+    if hasattr(app, "state"):
+        app.state.intraday_scheduler_thread = None
+
+
 @app.on_event("startup")
 async def startup_event():
     logger.info("Server booted successfully. Mobile API ready.")
     threading.Thread(target=_delayed_startup_scan, daemon=True).start()
+    # 5. Intraday Scanner Scheduler (Disabled by default via INTRADAY_SCHEDULER_ENABLED)
+    _maybe_start_intraday_scheduler()
+@app.on_event("shutdown")
+async def shutdown_event():
+    # 0.1 Gracefully stop Intraday Scanner Scheduler if running
+    _stop_intraday_scheduler()
+
 
 def _normalize_scanner_response(
     data: Any,
