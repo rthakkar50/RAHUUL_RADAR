@@ -1,4 +1,5 @@
 import os
+import copy
 import csv
 import json
 import logging
@@ -8,12 +9,55 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple
 
 from config.config import AppConfig
+import market.yahoo_provider as _yahoo_provider_mod
 from market.yahoo_provider import YahooFinanceProvider
 from market.dhan_provider import DhanProvider
 from market.paytm_provider import PaytmMoneyProvider
 from strategy.intraday_engine import IntradayEngine
 from core.trade_lock_engine import TradeLockEngine
-from market.universe import get_all_symbols, get_fno_symbols
+import market.universe as _universe_mod
+from market.universe import (
+    get_all_symbols,
+    get_fno_symbols,
+)
+
+get_nifty50_symbols = getattr(_universe_mod, "get_nifty50_symbols", None)
+get_nifty_bank_symbols = getattr(_universe_mod, "get_nifty_bank_symbols", None)
+get_bse_symbols = getattr(_universe_mod, "get_bse_symbols", None)
+
+_DEFAULT_MIN_CANDLES_INTRADAY = 20
+
+
+def _resolve_min_candles_intraday() -> int:
+    """
+    Resolve MIN_CANDLES_INTRADAY from market.yahoo_provider if exported,
+    falling back to 20 when absent. Rejects invalid types/values (including bool, <= 0).
+    """
+    if not hasattr(_yahoo_provider_mod, "MIN_CANDLES_INTRADAY"):
+        return _DEFAULT_MIN_CANDLES_INTRADAY
+    raw_val = getattr(_yahoo_provider_mod, "MIN_CANDLES_INTRADAY")
+    if type(raw_val) is not int or raw_val <= 0:
+        raise ValueError(f"Invalid MIN_CANDLES_INTRADAY threshold: {raw_val!r}")
+    return raw_val
+
+
+MIN_CANDLES_INTRADAY = _resolve_min_candles_intraday()
+
+
+def _resolve_optional_universe_loader(func_name: str, universe_label: str):
+    """
+    Lazily resolve an optional universe helper (Nifty 50, Nifty Bank, BSE).
+    Supports monkeypatching on this module or market.universe; raises ValueError if unavailable.
+    """
+    loader = globals().get(func_name)
+    if callable(loader):
+        return loader
+    loader = getattr(_universe_mod, func_name, None)
+    if callable(loader):
+        return loader
+    raise ValueError(
+        f"Unsupported universe '{universe_label}': helper '{func_name}' is not available in market.universe."
+    )
 from data.stocks import Stock
 from scanner.scanner_engine import ScannerEngine
 from ranking.score_engine import ScoreEngine
@@ -460,6 +504,41 @@ class IntradayScannerService:
         # NEW: F&O Filter Engine
         self.fno_filter = FNOFilterEngine()
 
+    @staticmethod
+    def normalize_intraday_symbol(raw_symbol: Any) -> str:
+        """Normalize symbol case, whitespace, and exchange prefix while preserving .NS/.BO distinction."""
+        if not isinstance(raw_symbol, str):
+            return ""
+        sym = raw_symbol.strip().upper()
+        if not sym:
+            return ""
+        if sym.startswith(("NSE:", "BSE:")):
+            sym = sym[4:].strip()
+        return sym
+
+    @classmethod
+    def deduplicate_stock_list(cls, items: Optional[List[Any]]) -> List[Any]:
+        """Deterministically deduplicate Stock/dict/str entries by normalized symbol, preserving first occurrence."""
+        if not items:
+            return []
+        seen = set()
+        deduped: List[Any] = []
+        for item in items:
+            if isinstance(item, dict):
+                raw_sym = item.get("symbol")
+            elif hasattr(item, "symbol"):
+                raw_sym = getattr(item, "symbol", None)
+            elif isinstance(item, str):
+                raw_sym = item
+            else:
+                continue
+            key = cls.normalize_intraday_symbol(raw_sym)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+        return deduped
+
     def get_health(self) -> Dict[str, Any]:
         """Expose current health dictionary for Intraday scanner (mirroring SwingScannerService)."""
         return dict(self.last_health) if getattr(self, "last_health", None) else {
@@ -472,8 +551,9 @@ class IntradayScannerService:
         
     def _get_market_trend(self, manager) -> str:
         try:
+            min_candles = _resolve_min_candles_intraday()
             ohlcv = manager.get_history("^NSEI", "5m", "2d")
-            if len(ohlcv) > 10:
+            if ohlcv and len(ohlcv) >= min_candles:
                 import pandas as pd
                 df = pd.DataFrame([{'High': c.high, 'Low': c.low, 'Close': c.close, 'Volume': c.volume} for c in ohlcv])
                 df['Typical_Price'] = (df['High'] + df['Low'] + df['Close']) / 3
@@ -486,11 +566,45 @@ class IntradayScannerService:
             logger.warning(f"Market trend calculation failed: {e}")
         return "NEUTRAL"
 
-    def execute_intraday_scan(self, timeframe: str = "5m", progress_callback=None) -> List[Dict[str, Any]]:
+    def execute_intraday_scan(
+        self,
+        timeframe: str = "5m",
+        progress_callback=None,
+        *,
+        index: str = "All",
+        exchange: str = "NSE",
+    ) -> List[Dict[str, Any]]:
+        if not isinstance(exchange, str):
+            raise ValueError(f"Invalid exchange type: '{type(exchange).__name__}'. Supported exchanges are 'NSE' and 'BSE'.")
+        norm_exchange = exchange.strip().upper()
+        if norm_exchange not in ("NSE", "BSE"):
+            raise ValueError(f"Unsupported exchange '{exchange}'. Supported exchanges are 'NSE' and 'BSE'.")
+
+        if not isinstance(index, str):
+            raise ValueError(f"Invalid index type: '{type(index).__name__}'. Supported indices are 'All', 'Nifty 50', and 'Nifty Bank'.")
+        _index_map = {
+            "all": "All",
+            "nifty 50": "Nifty 50",
+            "nifty bank": "Nifty Bank",
+        }
+        norm_index = _index_map.get(index.strip().lower())
+        if norm_index is None:
+            raise ValueError(f"Unsupported index '{index}'. Supported indices are 'All', 'Nifty 50', and 'Nifty Bank'.")
+
+        if norm_exchange == "BSE" and norm_index != "All":
+            raise ValueError(f"Unsupported index '{index}' for BSE exchange. BSE supports only index='All'.")
+
+        # Validate optional non-default universe helpers before starting scan
+        bse_loader = _resolve_optional_universe_loader("get_bse_symbols", "BSE") if norm_exchange == "BSE" else None
+        n50_loader = _resolve_optional_universe_loader("get_nifty50_symbols", "Nifty 50") if norm_index == "Nifty 50" else None
+        nbank_loader = _resolve_optional_universe_loader("get_nifty_bank_symbols", "Nifty Bank") if norm_index == "Nifty Bank" else None
+
         start_time = time.time()
         self.is_scanning = True
         observed_candle_timestamps: Dict[str, str] = {}
-        logger.info("Scan Started: Intraday Scanner")
+        observed_timeframes: Dict[str, str] = {}
+        observed_provenance: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        logger.info(f"Scan Started: Intraday Scanner (exchange={norm_exchange}, index={norm_index}, timeframe={timeframe})")
         
         try:
             # 1. Setup
@@ -501,24 +615,110 @@ class IntradayScannerService:
             manager = MarketDataManager()
             manager.connect()
             data_provider = _IntradayMarketDataCacheWrapper(manager)
+            yahoo_provider = getattr(manager, "yahoo", None)
+            initial_yahoo_stats = (
+                dict(yahoo_provider.stats)
+                if yahoo_provider is not None and isinstance(getattr(yahoo_provider, "stats", None), dict)
+                else None
+            )
+            initial_yahoo_cache_keys = (
+                set(yahoo_provider._cache.keys())
+                if yahoo_provider is not None and isinstance(getattr(yahoo_provider, "_cache", None), dict)
+                else None
+            )
+            _raw_init_ohlcv = getattr(data_provider, "last_ohlcv_status", {})
+            initial_ohlcv_status = (
+                {k: copy.deepcopy(v) for k, v in _raw_init_ohlcv.items() if isinstance(v, dict)}
+                if isinstance(_raw_init_ohlcv, dict)
+                else {}
+            )
+            _raw_init_prov = getattr(data_provider, "ohlcv_provenance_by_key", {})
+            initial_ohlcv_provenance = (
+                {k: copy.deepcopy(v) for k, v in _raw_init_prov.items() if isinstance(v, dict)}
+                if isinstance(_raw_init_prov, dict)
+                else {}
+            )
+            live_quote_fetched_count = 0
             
             logger.info(f"Provider Class: {type(data_provider).__name__}")
             logger.info(f"Market Provider: {market_provider}")
             logger.info(f"Connected: {data_provider.is_connected()}")
             logger.info("-" * 50)
             
-            # 2. Get Universe (Standard Architecture)
-            logger.info("Fetching Symbol Universe (F&O Only)...")
-            fno_data = get_fno_symbols()
-            if not fno_data:
-                raise ValueError("Empty universe returned from get_fno_symbols()")
-                
-            stock_list = []
-            for item in fno_data:
-                sym = item["symbol"]
-                sector = item.get("sector", "N/A")
-                stock_list.append(Stock(symbol=sym, company_name=sym, sector=sector, is_fno=True, is_nifty50=False))
+            # 2. Get Universe (Exchange & Index Routing)
+            if norm_exchange == "BSE":
+                logger.info("Fetching Symbol Universe (BSE All)...")
+                bse_symbols_raw = bse_loader()
+                if not bse_symbols_raw:
+                    raise ValueError("Empty universe returned from get_bse_symbols()")
+                universe_data = [
+                    {
+                        "symbol": sym if sym.endswith(".BO") else f"{sym}.BO",
+                        "sector": "BSE",
+                        "mcap": "Unknown",
+                    }
+                    for sym in bse_symbols_raw
+                    if sym and not sym.endswith(".NS")
+                ]
+                stock_list = [
+                    Stock(
+                        symbol=item["symbol"],
+                        company_name=item["symbol"],
+                        sector=item.get("sector", "BSE"),
+                        is_fno=False,
+                        is_nifty50=False,
+                    )
+                    for item in universe_data
+                ]
+            elif norm_index == "Nifty 50":
+                logger.info("Fetching Symbol Universe (NSE NIFTY 50)...")
+                universe_data = n50_loader()
+                if not universe_data:
+                    raise ValueError("Empty universe returned from get_nifty50_symbols()")
+                fno_symbol_set = {item["symbol"] for item in get_fno_symbols()}
+                stock_list = [
+                    Stock(
+                        symbol=item["symbol"],
+                        company_name=item["symbol"],
+                        sector=item.get("sector", "N/A"),
+                        is_fno=(item["symbol"] in fno_symbol_set),
+                        is_nifty50=True,
+                    )
+                    for item in universe_data
+                ]
+            elif norm_index == "Nifty Bank":
+                logger.info("Fetching Symbol Universe (NSE NIFTY Bank)...")
+                universe_data = nbank_loader()
+                if not universe_data:
+                    raise ValueError("Empty universe returned from get_nifty_bank_symbols()")
+                fno_symbol_set = {item["symbol"] for item in get_fno_symbols()}
+                stock_list = [
+                    Stock(
+                        symbol=item["symbol"],
+                        company_name=item["symbol"],
+                        sector=item.get("sector", "N/A"),
+                        is_fno=(item["symbol"] in fno_symbol_set),
+                        is_nifty50=False,
+                    )
+                    for item in universe_data
+                ]
+            else:
+                logger.info("Fetching Symbol Universe (F&O Only)...")
+                universe_data = get_fno_symbols()
+                if not universe_data:
+                    raise ValueError("Empty universe returned from get_fno_symbols()")
+                stock_list = [
+                    Stock(
+                        symbol=item["symbol"],
+                        company_name=item["symbol"],
+                        sector=item.get("sector", "N/A"),
+                        is_fno=True,
+                        is_nifty50=False,
+                    )
+                    for item in universe_data
+                ]
 
+            stock_list = self.deduplicate_stock_list(stock_list)
             total_universe_val = len(stock_list)
 
             score_engine = ScoreEngine()
@@ -601,26 +801,27 @@ class IntradayScannerService:
                         if (cand_sym, "1h", "1mo") in cache_snapshot and not getattr(cand_r, 'ohlcv_1h', None):
                             setattr(cand_r, 'ohlcv_1h', cache_snapshot[(cand_sym, "1h", "1mo")])
                 
+            # Bulk pre-cache 1d/1mo data before per-symbol IntradayEngine loop to avoid sequential individual fetches
+            daily_symbols = [r.symbol for r in raw_results if getattr(r, "symbol", None)]
+            if daily_symbols and hasattr(manager, "pre_cache"):
+                try:
+                    logger.info(
+                        f"Pre-caching daily universe (1d/1mo) for {len(daily_symbols)} symbols via MarketDataManager gateway..."
+                    )
+                    manager.pre_cache(daily_symbols, interval="1d", period="1mo")
+                except Exception as e:
+                    logger.warning(f"Bulk pre-cache failed for 1d/1mo (falling back to per-candidate fetch): {e}")
+
             processed_results = []
+            pipeline_rejected_records: List[Dict[str, Any]] = []
+            wait_records: List[Dict[str, Any]] = []
+            loop_error_records: List[Dict[str, Any]] = []
+            symbol_dispositions: Dict[str, str] = {}
             total = len(raw_results)
             completed = 0
             
             for r in raw_results:
                 symbol = r.symbol
-                
-                try:
-                    price = manager.get_live_price(symbol)
-                except Exception:
-                    price = 0.0
-                if price <= 0:
-                    price = getattr(r, 'price', 0.0)
-
-                try:
-                    volume = manager.get_live_quote(symbol).get('volume', 0.0)
-                except Exception:
-                    volume = 0.0
-                if volume <= 0:
-                    volume = getattr(r, 'volume', 0.0)
                 decision_str = getattr(r.signal, 'value', str(r.signal))
                 
                 try:
@@ -639,6 +840,10 @@ class IntradayScannerService:
                                 parsed_intra_ts = _normalize_candle_timestamp(ohlcv_intra[-1].timestamp)
                                 if parsed_intra_ts:
                                     observed_candle_timestamps[symbol] = parsed_intra_ts
+                                    observed_timeframes[symbol] = "5m"
+                                    intra_prov = getattr(ohlcv_intra, "provenance", None)
+                                    if isinstance(intra_prov, dict) and intra_prov:
+                                        observed_provenance[(symbol, "5m")] = dict(intra_prov)
 
                             ohlcv_15m = _resolve_reusable_timeframe(
                                 result=r,
@@ -647,6 +852,19 @@ class IntradayScannerService:
                                 cache_provider=data_provider,
                                 fallback_fn=lambda: manager.get_history(symbol, interval="15m", period="5d")
                             )
+                            if (
+                                str(timeframe or "").strip().lower() == "15m"
+                                and symbol not in observed_candle_timestamps
+                                and ohlcv_15m
+                                and hasattr(ohlcv_15m[-1], "timestamp")
+                            ):
+                                parsed_15m_ts = _normalize_candle_timestamp(ohlcv_15m[-1].timestamp)
+                                if parsed_15m_ts:
+                                    observed_candle_timestamps[symbol] = parsed_15m_ts
+                                    observed_timeframes[symbol] = "15m"
+                                    m15_prov = getattr(ohlcv_15m, "provenance", None)
+                                    if isinstance(m15_prov, dict) and m15_prov:
+                                        observed_provenance[(symbol, "15m")] = dict(m15_prov)
 
                             ohlcv_1h = _resolve_reusable_timeframe(
                                 result=r,
@@ -678,7 +896,7 @@ class IntradayScannerService:
                             )
                             
                             if ie_res.get("status") == "WAIT" or ie_res.get("signal") == "WAIT":
-                                decision_str = getattr(r.signal, 'value', str(r.signal))
+                                decision_str = "WAIT"
                             elif "signal" in ie_res and ie_res["signal"] not in ["WAIT", "NO_DATA"]:
                                 decision_str = ie_res["signal"]
                             else:
@@ -689,7 +907,44 @@ class IntradayScannerService:
 
                     if decision_str in ["NO_DATA", "EXCLUDED"]:
                         logger.info(f"IntradayEngine REJECTED {symbol} ({decision_str})")
+                        pipeline_rejected_records.append({
+                            "symbol": symbol,
+                            "stage": "IntradayEngine",
+                            "reason": f"IntradayEngine returned {decision_str}",
+                            "original_signal": getattr(r.signal, 'value', str(r.signal)),
+                            "pipeline_status": decision_str,
+                        })
+                        symbol_dispositions[symbol] = "PIPELINE_REJECTED"
+                        completed += 1
                         continue
+
+                    if decision_str == "WAIT":
+                        wait_records.append({
+                            "symbol": symbol,
+                            "stage": "IntradayEngine",
+                            "reason": "Explicit WAIT preserved from IntradayEngine",
+                            "original_signal": getattr(r.signal, 'value', str(r.signal)),
+                        })
+                        symbol_dispositions[symbol] = "WAIT"
+                        completed += 1
+                        continue
+
+                    try:
+                        price = manager.get_live_price(symbol)
+                    except Exception:
+                        price = 0.0
+                    if price <= 0:
+                        price = getattr(r, 'price', 0.0)
+
+                    try:
+                        quote_res = manager.get_live_quote(symbol)
+                        if isinstance(quote_res, dict) and quote_res:
+                            live_quote_fetched_count += 1
+                        volume = quote_res.get('volume', 0.0) if isinstance(quote_res, dict) else 0.0
+                    except Exception:
+                        volume = 0.0
+                    if volume <= 0:
+                        volume = getattr(r, 'volume', 0.0)
 
                     # 4. Refine with Master Signal Pipeline
                     pipeline_res = self.pipeline.run(
@@ -724,6 +979,20 @@ class IntradayScannerService:
                     t2 = safe_float(pipeline_res.get("target_2", 0.0), 0.0)
 
                     if entry == 0.0 or sl == 0.0 or t1 == 0.0:
+                        invalid_fields = []
+                        if entry == 0.0: invalid_fields.append("Entry")
+                        if sl == 0.0: invalid_fields.append("Stop Loss")
+                        if t1 == 0.0: invalid_fields.append("Target 1")
+                        rej_reason = pipeline_res.get("execution_reason") or f"Invalid trade levels ({', '.join(invalid_fields)})"
+                        pipeline_rejected_records.append({
+                            "symbol": symbol,
+                            "stage": "MasterSignalPipeline",
+                            "reason": str(rej_reason),
+                            "original_signal": decision_str,
+                            "pipeline_status": pipeline_res.get("status", "REJECTED"),
+                        })
+                        symbol_dispositions[symbol] = "PIPELINE_REJECTED"
+                        completed += 1
                         continue
                     rr = pipeline_res.get("risk_reward", 2.0)
                     
@@ -806,7 +1075,7 @@ class IntradayScannerService:
                         
                     processed_results.append({
                         "Symbol": symbol,
-                        "Company": symbol.replace(".NS", ""),
+                        "Company": symbol.replace(".NS", "").replace(".BO", ""),
                         "Sector": sector,
                         "Price": round(price, 2),
                         "Signal": decision_str,
@@ -835,6 +1104,12 @@ class IntradayScannerService:
 
                 except Exception as e:
                     logger.error(f"Error evaluating symbol {symbol}: {e}")
+                    loop_error_records.append({
+                        "symbol": symbol,
+                        "stage": "IntradayEvaluation",
+                        "reason": str(e),
+                    })
+                    symbol_dispositions[symbol] = "ERROR"
                     
                 completed += 1
                 if progress_callback:
@@ -850,6 +1125,7 @@ class IntradayScannerService:
             
             elite_candidates = []
             for res in processed_results:
+                sym = res.get("Symbol", "")
                 elite_res = ese.evaluate(dict(res)) # pass copy so full export is untouched
                 if elite_res is not None:
                     pee_res = pee.evaluate(elite_res)
@@ -868,6 +1144,24 @@ class IntradayScannerService:
                         pee_res["Timestamp"] = f"{res.get('Timestamp', '')} | Hold: {pee_res.get('Expected Holding Time', '')}"
                         pee_res["Company"] = f"{res.get('Company', '')} - {pee_res.get('Reason Selected', '')}"
                         elite_candidates.append(pee_res)
+                    else:
+                        pipeline_rejected_records.append({
+                            "symbol": sym,
+                            "stage": "PrecisionEntryEngine",
+                            "reason": "Rejected by PrecisionEntryEngine",
+                            "original_signal": res.get("Signal", "WATCH"),
+                            "pipeline_status": "REJECTED",
+                        })
+                        symbol_dispositions[sym] = "PIPELINE_REJECTED"
+                else:
+                    pipeline_rejected_records.append({
+                        "symbol": sym,
+                        "stage": "EliteSelectionEngine",
+                        "reason": "Rejected by EliteSelectionEngine",
+                        "original_signal": res.get("Signal", "WATCH"),
+                        "pipeline_status": "REJECTED",
+                    })
+                    symbol_dispositions[sym] = "PIPELINE_REJECTED"
                     
             buys = [res for res in elite_candidates if str(res.get("Signal", "")).upper() in ["BUY", "STRONG_BUY", "INSTITUTIONAL_BUY"]]
             watches = [res for res in elite_candidates if str(res.get("Signal", "")).upper() == "WATCH"]
@@ -876,68 +1170,311 @@ class IntradayScannerService:
             buys.sort(key=lambda x: float(x.get("Score", 0)), reverse=True)
             watches.sort(key=lambda x: float(x.get("Score", 0)), reverse=True)
             sells.sort(key=lambda x: float(x.get("Score", 0)), reverse=True)
-            
-            elite_picks = buys[:10] + watches[:10] + sells[:10]
+
+            pre_cap_buy_count = len(buys)
+            pre_cap_watch_count = len(watches)
+            pre_cap_sell_count = len(sells)
+
+            selected_buys = buys[:10]
+            selected_watches = watches[:10]
+            selected_sells = sells[:10]
+            elite_picks = selected_buys + selected_watches + selected_sells
+
+            rank_limited_candidates = buys[10:] + watches[10:] + sells[10:]
+            rank_limited_count = len(rank_limited_candidates)
+
+            for x in selected_buys:
+                symbol_dispositions[x.get("Symbol", "")] = "ELITE_BUY"
+            for x in selected_watches:
+                symbol_dispositions[x.get("Symbol", "")] = "ELITE_WATCH"
+            for x in selected_sells:
+                symbol_dispositions[x.get("Symbol", "")] = "ELITE_SELL"
+            for x in rank_limited_candidates:
+                symbol_dispositions[x.get("Symbol", "")] = "RANK_LIMITED"
+
+            elite_buy_count = len(selected_buys)
+            elite_watch_count = len(selected_watches)
+            elite_sell_count = len(selected_sells)
+            wait_count = len(wait_records)
+            pipeline_rejected_count = len(pipeline_rejected_records)
             
             self.last_results = elite_picks
             exec_time = time.time() - start_time
-            logger.info(f"Scan Completed: Intraday Scanner. Found {len(processed_results)} assets. Filtered to {len(elite_picks)} Elite Picks. Exec time: {exec_time:.2f}s")
+            logger.info(
+                f"Scan Completed: Intraday Scanner. Processed {len(processed_results)} assets. "
+                f"Elite Picks: {len(elite_picks)} (BUY={elite_buy_count}, WATCH={elite_watch_count}, SELL={elite_sell_count}), "
+                f"Rank-Limited: {rank_limited_count}, WAIT: {wait_count}, Pipeline-Rejected: {pipeline_rejected_count}. "
+                f"Exec time: {exec_time:.2f}s"
+            )
 
-            # --- STAGE 3: UNDERLYING INTRADAY CANDLE METADATA EXTRACTION (STEP 69) ---
+            # --- STAGE 3: UNDERLYING INTRADAY CANDLE METADATA EXTRACTION (STEP 69 / STEP T5.5.5.5) ---
+            from core.signal_orchestrator import SignalOrchestrator
+            _canon_fn = SignalOrchestrator.canonical_symbol_key
+
             last_ohlcv_status = getattr(data_provider, 'last_ohlcv_status', {})
-            candle_timestamps: Dict[str, str] = dict(observed_candle_timestamps)
+            ohlcv_provenance_by_key = getattr(data_provider, 'ohlcv_provenance_by_key', {})
+            candle_timestamps: Dict[str, str] = {}
+            canon_timeframes: Dict[str, str] = {}
+            canon_provenance: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            ambiguous_canon_keys: set = set()
+
+            for raw_sym, ts_val in observed_candle_timestamps.items():
+                ck = _canon_fn(raw_sym)
+                if not ck:
+                    continue
+                if ck in candle_timestamps and candle_timestamps[ck] != ts_val:
+                    ambiguous_canon_keys.add(ck)
+                else:
+                    candle_timestamps[ck] = ts_val
+                tf_val = observed_timeframes.get(raw_sym)
+                if tf_val:
+                    canon_timeframes[ck] = tf_val
+                    req_prov = observed_provenance.get((raw_sym, tf_val))
+                    if isinstance(req_prov, dict):
+                        canon_provenance[(ck, tf_val)] = req_prov
+
+            norm_req_tf = str(timeframe or "").strip().lower()
+
             if isinstance(last_ohlcv_status, dict):
                 for sym, meta_item in last_ohlcv_status.items():
                     if isinstance(meta_item, dict):
+                        ck = _canon_fn(sym)
+                        if not ck or ck in ambiguous_canon_keys:
+                            continue
+                        # Ignore stale last_ohlcv_status entries for Angel One timestamp extraction
+                        # (_resolve_symbol_provenance rejects unchanged entries uniformly for all providers)
+                        if str(market_provider or "").strip().lower() == "angel" and initial_ohlcv_status.get(sym) == meta_item:
+                            continue
+                        meta_iv = str(meta_item.get("interval") or "").strip().lower()
+                        if meta_iv and norm_req_tf and meta_iv != norm_req_tf:
+                            continue
                         raw_ts = meta_item.get("newest_candle_timestamp")
                         parsed_ts = _normalize_candle_timestamp(raw_ts)
-                        if parsed_ts and sym not in candle_timestamps:
-                            candle_timestamps[sym] = parsed_ts
+                        if parsed_ts and ck not in candle_timestamps:
+                            candle_timestamps[ck] = parsed_ts
 
             for r in raw_results:
                 sym = getattr(r, 'symbol', None)
-                if sym and sym not in candle_timestamps:
+                ck = _canon_fn(sym)
+                if ck and ck not in ambiguous_canon_keys and ck not in candle_timestamps:
                     raw_c_ts = getattr(r, 'candle_timestamp', None) or getattr(r, 'newest_candle_timestamp', None)
                     parsed_ts = _normalize_candle_timestamp(raw_c_ts)
                     if parsed_ts:
-                        candle_timestamps[sym] = parsed_ts
+                        candle_timestamps[ck] = parsed_ts
+                        r_tf = getattr(r, 'timeframe', None) or getattr(r, 'interval', None)
+                        if isinstance(r_tf, str) and r_tf.strip():
+                            canon_timeframes[ck] = r_tf.strip().lower()
+
+            for bad_ck in ambiguous_canon_keys:
+                candle_timestamps.pop(bad_ck, None)
+                canon_timeframes.pop(bad_ck, None)
 
             latest_candle_ts = max(candle_timestamps.values()) if candle_timestamps else None
+
+            # Strict per-symbol metadata isolation: NEVER fall back to scan-wide latest_candle_ts
+            # or another symbol's timestamp/timeframe/provider (STEP T5.5.5.5).
+            _verified_open_providers = ("paytm", "yahoo")
+
+            def _resolve_symbol_provenance(
+                raw_sym_key: str,
+                has_own_ts: bool,
+                sym_tf: Optional[str] = None,
+            ) -> Tuple[Optional[str], Optional[str]]:
+                if not has_own_ts:
+                    return None, None
+                ck = _canon_fn(raw_sym_key)
+                if not ck or ck in ambiguous_canon_keys:
+                    return None, None
+
+                norm_tf_key = str(sym_tf or norm_req_tf or "").strip().lower()
+                stale_entry_rejected = False
+
+                # 1. Exact request-level provenance tied to the OHLCV list consumed for (ck, sym_tf)
+                if norm_tf_key and (ck, norm_tf_key) in canon_provenance:
+                    req_prov = canon_provenance[(ck, norm_tf_key)]
+                    prov_canon = req_prov.get("canonical_symbol")
+                    prov_iv = str(req_prov.get("interval") or "").strip().lower()
+                    if (not prov_canon or prov_canon == ck) and (not prov_iv or prov_iv == norm_tf_key):
+                        prov_str = str(req_prov.get("provider") or "").strip()
+                        if prov_str:
+                            prov_lower = prov_str.lower()
+                            if "angel" in prov_lower:
+                                return prov_str, None
+                            if any(tok in prov_lower for tok in _verified_open_providers):
+                                return prov_str, "open"
+                            return prov_str, None
+
+                # 2. Per-(canonical_symbol, interval) provenance registry (ignore unchanged pre-scan entries)
+                if norm_tf_key and isinstance(ohlcv_provenance_by_key, dict):
+                    reg_item = ohlcv_provenance_by_key.get((ck, norm_tf_key))
+                    if isinstance(reg_item, dict):
+                        if initial_ohlcv_provenance.get((ck, norm_tf_key)) == reg_item:
+                            stale_entry_rejected = True
+                        else:
+                            prov_str = str(reg_item.get("provider") or "").strip()
+                            if prov_str:
+                                prov_lower = prov_str.lower()
+                                if "angel" in prov_lower:
+                                    return prov_str, None
+                                if any(tok in prov_lower for tok in _verified_open_providers):
+                                    return prov_str, "open"
+                                return prov_str, None
+
+                # 3. Legacy last_ohlcv_status fallback (uniformly reject unchanged pre-scan entries for ALL providers)
+                meta_item = None
+                matched_key = None
+                if isinstance(last_ohlcv_status, dict):
+                    # Exact key or canonical match only (never strip .BO/.NS into a colliding bare key)
+                    if raw_sym_key in last_ohlcv_status:
+                        matched_key = raw_sym_key
+                        meta_item = last_ohlcv_status.get(raw_sym_key)
+                    elif ck in last_ohlcv_status:
+                        matched_key = ck
+                        meta_item = last_ohlcv_status.get(ck)
+                    elif ck.endswith(".NS"):
+                        bare = ck[:-3]
+                        cand_meta = last_ohlcv_status.get(bare)
+                        if isinstance(cand_meta, dict):
+                            matched_key = bare
+                            meta_item = cand_meta
+                    if isinstance(meta_item, dict):
+                        prev_meta = (
+                            initial_ohlcv_status.get(matched_key)
+                            or initial_ohlcv_status.get(raw_sym_key)
+                            or initial_ohlcv_status.get(ck)
+                        )
+                        if prev_meta == meta_item:
+                            meta_item = None
+                            stale_entry_rejected = True
+                        else:
+                            meta_iv = str(meta_item.get("interval") or "").strip().lower()
+                            if meta_iv and norm_tf_key and meta_iv != norm_tf_key:
+                                meta_item = None
+                                stale_entry_rejected = True
+
+                if isinstance(meta_item, dict) and meta_item.get("provider"):
+                    prov_str = str(meta_item.get("provider", "")).strip()
+                    prov_lower = prov_str.lower()
+                    if "angel" in prov_lower:
+                        return prov_str, None
+                    if any(tok in prov_lower for tok in _verified_open_providers):
+                        return prov_str, "open"
+                    return prov_str, None
+
+                if stale_entry_rejected:
+                    return "UNKNOWN", None
+
+                if norm_exchange == "BSE" or ck.endswith(".BO"):
+                    return "YahooFinance", "open"
+
+                mp_raw = str(market_provider or "").strip()
+                mp_lower = mp_raw.lower()
+                if any(tok in mp_lower for tok in _verified_open_providers):
+                    return ("PaytmMoney" if "paytm" in mp_lower else "YahooFinance"), "open"
+                return (mp_raw or "UNKNOWN"), None
+
+            scan_ts_types: set = set()
+            for res_item in (*processed_results, *elite_picks):
+                if not isinstance(res_item, dict):
+                    continue
+                res_sym = str(res_item.get("Symbol", "")).strip()
+                ck = _canon_fn(res_sym)
+                if not ck or ck in ambiguous_canon_keys:
+                    continue
+
+                sym_c_ts = candle_timestamps.get(ck)
+                sym_tf = None
+                if sym_c_ts:
+                    res_item["candle_timestamp"] = sym_c_ts
+                    sym_tf = canon_timeframes.get(ck) or (norm_req_tf if norm_req_tf else None)
+                    if sym_tf:
+                        res_item["timeframe"] = sym_tf
+
+                sym_prov, sym_ts_type = _resolve_symbol_provenance(res_sym, has_own_ts=bool(sym_c_ts), sym_tf=sym_tf)
+                if sym_prov:
+                    res_item["provider"] = sym_prov
+                if sym_ts_type:
+                    res_item["candle_timestamp_type"] = sym_ts_type
+                    scan_ts_types.add(sym_ts_type)
+
+            scan_candle_ts_type = next(iter(scan_ts_types)) if len(scan_ts_types) == 1 else None
 
             # Truthful provider attribution
             fb_count = sum(1 for s in last_ohlcv_status.values() if isinstance(s, dict) and s.get("fallback_used")) if isinstance(last_ohlcv_status, dict) else 0
             paytm_p = getattr(data_provider, 'paytm', None)
             data_feed_conn = getattr(data_provider, 'is_connected', lambda: True)()
-            if paytm_p and getattr(paytm_p, 'is_connected', lambda: False)():
+            paytm_connected = bool(paytm_p and getattr(paytm_p, 'is_connected', lambda: False)())
+            if paytm_connected:
                 if fb_count > 0:
                     primary_provider_label = "Paytm Money + Yahoo Finance (Fallback)"
                     secondary_provider_label = "Yahoo Finance (Intraday Fallback)"
                     provider_mode = "HYBRID_FALLBACK"
+                    candle_provenance = "HYBRID_FALLBACK"
                 else:
                     primary_provider_label = "Paytm Money (Live)"
                     secondary_provider_label = "Yahoo Finance (Standby)"
                     provider_mode = "PAYTM_PRIMARY"
+                    candle_provenance = "PAYTM_LIVE"
+                quote_provenance = "QUOTE_FETCHED" if live_quote_fetched_count > 0 else "NOT_FETCHED"
             else:
-                primary_provider_label = "Yahoo Finance (Live)"
                 secondary_provider_label = "Paytm Money (Standby)"
                 provider_mode = "YAHOO_PRIMARY"
+                final_stats = getattr(yahoo_provider, "stats", None) if yahoo_provider is not None else None
+                final_cache = getattr(yahoo_provider, "_cache", None) if yahoo_provider is not None else None
+                if isinstance(initial_yahoo_stats, dict) and isinstance(final_stats, dict):
+                    cache_hits_delta = max(0, int(final_stats.get("cache_hits", 0)) - int(initial_yahoo_stats.get("cache_hits", 0)))
+                    downloads_delta = max(0, int(final_stats.get("successful_downloads", 0)) - int(initial_yahoo_stats.get("successful_downloads", 0)))
+                    new_cache_keys = (
+                        len(set(final_cache.keys()) - initial_yahoo_cache_keys)
+                        if isinstance(initial_yahoo_cache_keys, set) and isinstance(final_cache, dict)
+                        else 0
+                    )
+                    if downloads_delta > 0 or new_cache_keys > 0:
+                        primary_provider_label = "Yahoo Finance (Fetched Historical)"
+                        candle_provenance = "YAHOO_FETCHED_HISTORICAL"
+                    elif cache_hits_delta > 0:
+                        # Honest cached label: YahooFinanceProvider does not expose per-request RAM vs disk origin.
+                        primary_provider_label = "Yahoo Finance (Cached Historical)"
+                        candle_provenance = "YAHOO_CACHED_HISTORICAL"
+                    else:
+                        primary_provider_label = "Yahoo Finance (Provenance Unknown)"
+                        candle_provenance = "UNKNOWN"
+                else:
+                    primary_provider_label = "Yahoo Finance (Provenance Unknown)"
+                    candle_provenance = "UNKNOWN"
+                quote_provenance = "QUOTE_PROVENANCE_UNVERIFIED" if live_quote_fetched_count > 0 else "NOT_FETCHED"
 
-            total_scanned_val = len(processed_results)
+            scan_stats = getattr(scanner, "last_scan_stats", None)
+            if isinstance(scan_stats, dict) and ("no_data" in scan_stats or "errors" in scan_stats):
+                no_data_count = max(0, safe_int(scan_stats.get("no_data", 0), 0))
+                scanner_error_count = max(0, safe_int(scan_stats.get("errors", 0), 0))
+                total_scanned_val = len(raw_results) - len(loop_error_records)
+            else:
+                # Fallback for test mocks that do not populate ScannerEngine.last_scan_stats
+                total_scanned_val = len(raw_results) - len(loop_error_records)
+                no_data_count = max(0, total_universe_val - len(raw_results))
+                scanner_error_count = 0
+
+            error_count = scanner_error_count + len(loop_error_records)
 
             scanner_health = {
                 "data_feed_status": "CONNECTED" if data_feed_conn else "DISCONNECTED",
                 "primary_provider": primary_provider_label,
                 "secondary_provider": secondary_provider_label,
                 "provider_mode": provider_mode,
+                "data_provenance": candle_provenance,
+                "candle_provenance": candle_provenance,
+                "quote_provenance": quote_provenance,
                 "requested_interval": timeframe,
                 "cache_status": "COMPLETED",
                 "latest_candle_timestamp": latest_candle_ts,
+                "candle_timestamp_type": scan_candle_ts_type,
                 "candle_coverage_verified": False,
                 "candles_observed_count": len(candle_timestamps),
                 "total_universe": total_universe_val,
                 "api_status": "ONLINE" if data_feed_conn else "OFFLINE",
                 "latency_ms": round(exec_time * 1000, 1),
-                "failures_count": 0,
+                "failures_count": error_count,
                 "retries_count": 0
             }
             self.last_health = scanner_health
@@ -946,20 +1483,32 @@ class IntradayScannerService:
                 "total_universe": total_universe_val,
                 "total_scanned": total_scanned_val,
                 "qualified_count": len(elite_picks),
-                "filter_rejected_count": max(0, total_scanned_val - len(elite_picks)),
-                "no_data_count": max(0, total_universe_val - total_scanned_val),
-                "buy_count": len(buys),
-                "watch_count": len(watches),
-                "sell_count": len(sells),
-                "rejected_count": max(0, total_universe_val - len(elite_picks)),
-                "wait_count": 0,
-                "error_count": 0,
+                "elite_buy_count": elite_buy_count,
+                "elite_watch_count": elite_watch_count,
+                "elite_sell_count": elite_sell_count,
+                "pre_cap_buy_count": pre_cap_buy_count,
+                "pre_cap_watch_count": pre_cap_watch_count,
+                "pre_cap_sell_count": pre_cap_sell_count,
+                "rank_limited_count": rank_limited_count,
+                "pipeline_rejected_count": pipeline_rejected_count,
+                "pipeline_rejected_records": pipeline_rejected_records,
+                "filter_rejected_count": pipeline_rejected_count,
+                "no_data_count": no_data_count,
+                "buy_count": elite_buy_count,
+                "watch_count": elite_watch_count,
+                "sell_count": elite_sell_count,
+                "rejected_count": pipeline_rejected_count + no_data_count,
+                "wait_count": wait_count,
+                "wait_records": wait_records,
+                "error_count": error_count,
+                "symbol_dispositions": symbol_dispositions,
                 "market_quality": "HIGH",
                 "exec_time": exec_time,
                 "rejection_analytics": {},
                 "pipeline_stages": [],
                 "scanner_health": scanner_health,
                 "latest_candle_timestamp": latest_candle_ts,
+                "candle_timestamp_type": scan_candle_ts_type,
                 "candle_coverage_verified": False,
                 "candles_observed_count": len(candle_timestamps),
                 "market_summary": {},

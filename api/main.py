@@ -617,6 +617,12 @@ _INTRADAY_CACHE = {
     "last_updated": 0.0,
     "is_scanning": False
 }
+_DEFAULT_INTRADAY_CACHE_KEY = ("intraday", "All", "NSE")
+_INTRADAY_CACHE_BY_KEY: Dict[tuple, Dict[str, Any]] = {
+    _DEFAULT_INTRADAY_CACHE_KEY: _INTRADAY_CACHE,
+}
+
+
 def _get_swing_cache_entry(cache_key: tuple) -> Dict[str, Any]:
     """Return the isolated Swing cache dict for cache_key (must hold _CACHE_LOCK)."""
     if cache_key == _DEFAULT_SWING_CACHE_KEY:
@@ -625,6 +631,17 @@ def _get_swing_cache_entry(cache_key: tuple) -> Dict[str, Any]:
     if entry is None:
         entry = {"data": None, "last_updated": 0.0, "is_scanning": False}
         _SCANNER_CACHE_BY_KEY[cache_key] = entry
+    return entry
+
+
+def _get_intraday_cache_entry(cache_key: tuple) -> Dict[str, Any]:
+    """Return the isolated Intraday cache dict for cache_key (must hold _INTRADAY_LOCK)."""
+    if cache_key == _DEFAULT_INTRADAY_CACHE_KEY:
+        return _INTRADAY_CACHE
+    entry = _INTRADAY_CACHE_BY_KEY.get(cache_key)
+    if entry is None:
+        entry = {"data": None, "last_updated": 0.0, "is_scanning": False}
+        _INTRADAY_CACHE_BY_KEY[cache_key] = entry
     return entry
 
 
@@ -754,6 +771,38 @@ def _resolve_swing_api_universe(universe: Optional[str]) -> str:
     return resolved_universe
 
 
+def _resolve_intraday_api_params(index: Optional[str], exchange: Optional[str]) -> tuple:
+    """Validate and normalize Intraday API index and exchange parameters."""
+    raw_exchange = "NSE" if exchange is None else exchange
+    if not isinstance(raw_exchange, str):
+        raise HTTPException(status_code=400, detail="Invalid exchange parameter.")
+    norm_exchange = raw_exchange.strip().upper()
+    if norm_exchange not in ("NSE", "BSE"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported exchange '{raw_exchange}'. Supported exchanges are 'NSE' and 'BSE'.",
+        )
+
+    raw_index = "All" if index is None else index
+    if not isinstance(raw_index, str):
+        raise HTTPException(status_code=400, detail="Invalid index parameter.")
+    _index_map = {
+        "all": "All",
+        "nifty 50": "Nifty 50",
+        "nifty bank": "Nifty Bank",
+    }
+    norm_index = _index_map.get(raw_index.strip().lower())
+    if norm_index is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported index '{raw_index}'. Supported indices are 'All', 'Nifty 50', and 'Nifty Bank'.",
+        )
+    if norm_exchange == "BSE" and norm_index != "All":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported index '{raw_index}' for BSE exchange. BSE supports only index='All'.",
+        )
+    return norm_index, norm_exchange
 
 def _get_intraday_cache_ttl() -> float:
     try:
@@ -1713,9 +1762,55 @@ def _run_background_scan(universe: Optional[str] = None):
             _get_swing_cache_entry(cache_key)["is_scanning"] = False
 
 
+def _run_background_intraday_scan(index: str = "All", exchange: str = "NSE"):
+    if index == "All" and exchange == "NSE":
+        _run_enterprise_orchestration()
+        return
 
-def _run_background_intraday_scan():
-    _run_enterprise_orchestration()
+    cache_key = ("intraday", index, exchange)
+    try:
+        from application.intraday_scanner_service import IntradayScannerService
+        intra_service = IntradayScannerService()
+        intra_res = intra_service.execute_intraday_scan(index=index, exchange=exchange)
+        now_ts = time.time()
+        if hasattr(intra_res, "last_cache_payload") and isinstance(getattr(intra_res, "last_cache_payload", None), dict):
+            payload = intra_res.last_cache_payload
+        elif isinstance(getattr(intra_service, "last_cache_payload", None), dict):
+            payload = intra_service.last_cache_payload
+        elif isinstance(intra_res, dict):
+            payload = intra_res
+        else:
+            payload = {"qualified_results": list(intra_res or []), "total_universe": len(intra_res or [])}
+
+        intra_signals = payload.get("qualified_results", []) if isinstance(payload, dict) else []
+        display_intra = _orchestrate_single_engine_signals("intraday", intra_signals)
+
+        json_intra = json.loads(json.dumps(payload, default=str))
+        if isinstance(json_intra, dict):
+            _reconcile_orchestrated_payload(json_intra, display_intra, len(intra_signals), now_ts)
+            json_intra["index"] = index
+            json_intra["exchange"] = exchange
+        with _INTRADAY_LOCK:
+            entry = _get_intraday_cache_entry(cache_key)
+            entry["data"] = json_intra
+            entry["last_updated"] = now_ts
+            entry["is_scanning"] = False
+        intra_meta = _get_provider_metadata(scan_data=json_intra if isinstance(json_intra, dict) else None)
+        _publish_orchestrated_scanner_alerts(
+            "intraday",
+            display_intra,
+            latest_candle_timestamp=json_intra.get("latest_candle_timestamp") if isinstance(json_intra, dict) else None,
+            market_status=intra_meta.get("market_status", "CLOSED"),
+            requested_interval=json_intra.get("requested_interval") if isinstance(json_intra, dict) else None,
+            total_scanned=int(json_intra.get("total_scanned", 0) or 0) if isinstance(json_intra, dict) else 0,
+            total_universe=int(json_intra.get("total_universe", 0) or 0) if isinstance(json_intra, dict) else 0,
+            candle_coverage_verified=bool(json_intra.get("candle_coverage_verified", False)) if isinstance(json_intra, dict) else False,
+        )
+    except Exception as e:
+        logger.error(f"Background Intraday scan failed for index={index}, exchange={exchange}: {e}", exc_info=True)
+    finally:
+        with _INTRADAY_LOCK:
+            _get_intraday_cache_entry(cache_key)["is_scanning"] = False
 
 def _delayed_startup_scan():
     time.sleep(5)  # Short delay for uvicorn port binding
@@ -2117,40 +2212,70 @@ async def run_swing_scanner(debug: bool = False, universe: Optional[str] = None)
         }
 
 @v1_router.get("/scanner/intraday", tags=["Scanner"])
-async def run_intraday_scanner(debug: bool = False):
-    logger.info(f"Intraday scanner endpoint called (debug={debug})")
+async def run_intraday_scanner(
+    debug: bool = False,
+    index: Optional[str] = None,
+    exchange: Optional[str] = None,
+):
+    resolved_index, resolved_exchange = _resolve_intraday_api_params(index, exchange)
+    cache_key = ("intraday", resolved_index, resolved_exchange)
+    is_default = cache_key == _DEFAULT_INTRADAY_CACHE_KEY
+    logger.info(
+        f"Intraday scanner endpoint called (debug={debug}, index={resolved_index}, exchange={resolved_exchange})"
+    )
     try:
         current_time = time.time()
         with _INTRADAY_LOCK:
-            raw_data = _INTRADAY_CACHE["data"]
-            last_updated = _INTRADAY_CACHE["last_updated"]
-            is_scanning = _INTRADAY_CACHE["is_scanning"]
-        
+            cache_entry = _get_intraday_cache_entry(cache_key)
+            raw_data = cache_entry["data"]
+            last_updated = cache_entry["last_updated"]
+            is_scanning = cache_entry["is_scanning"]
+
         ttl = _get_intraday_cache_ttl()
-        
+        default_total = (raw_data.get("total_universe", 184) if isinstance(raw_data, dict) else 184)
+
         if raw_data is None:
-            logger.info("Intraday cache empty. Triggering live background scan...")
-            if not _ORCHESTRATION_IS_RUNNING:
+            logger.info(
+                f"Intraday cache empty (index={resolved_index}, exchange={resolved_exchange}). Triggering live background scan..."
+            )
+            if (not is_default) or (not _ORCHESTRATION_IS_RUNNING):
                 with _INTRADAY_LOCK:
-                    if not _INTRADAY_CACHE["is_scanning"]:
-                        _INTRADAY_CACHE["is_scanning"] = True
-                        threading.Thread(target=_run_background_intraday_scan, daemon=True).start()
-            return _normalize_scanner_response(None, is_scanning=True, total_universe=184, ttl_seconds=ttl)
+                    cache_entry = _get_intraday_cache_entry(cache_key)
+                    if not cache_entry["is_scanning"]:
+                        cache_entry["is_scanning"] = True
+                        threading.Thread(
+                            target=_run_background_intraday_scan,
+                            args=(resolved_index, resolved_exchange),
+                            daemon=True,
+                        ).start()
+            resp = _normalize_scanner_response(None, is_scanning=True, total_universe=default_total, ttl_seconds=ttl)
+            if not is_default:
+                resp["index"] = resolved_index
+                resp["exchange"] = resolved_exchange
+            return resp
 
         # Stale-While-Revalidate: If expired, trigger background scan while serving last valid scan
         if current_time - last_updated > ttl:
-            logger.info(f"Intraday cache expired (age: {current_time - last_updated:.1f}s > TTL {ttl}s). Triggering background scan (stale-while-revalidate)...")
-            if not _ORCHESTRATION_IS_RUNNING:
+            logger.info(
+                f"Intraday cache expired for index={resolved_index}, exchange={resolved_exchange} "
+                f"(age: {current_time - last_updated:.1f}s > TTL {ttl}s). Triggering background scan (stale-while-revalidate)..."
+            )
+            if (not is_default) or (not _ORCHESTRATION_IS_RUNNING):
                 with _INTRADAY_LOCK:
-                    if not _INTRADAY_CACHE["is_scanning"]:
-                        _INTRADAY_CACHE["is_scanning"] = True
-                        threading.Thread(target=_run_background_intraday_scan, daemon=True).start()
+                    cache_entry = _get_intraday_cache_entry(cache_key)
+                    if not cache_entry["is_scanning"]:
+                        cache_entry["is_scanning"] = True
+                        threading.Thread(
+                            target=_run_background_intraday_scan,
+                            args=(resolved_index, resolved_exchange),
+                            daemon=True,
+                        ).start()
             is_scanning = True
 
         resp_dict = _normalize_scanner_response(
             raw_data,
             is_scanning=is_scanning,
-            total_universe=184,
+            total_universe=default_total,
             cache_timestamp=last_updated,
             ttl_seconds=ttl,
         )
