@@ -1,0 +1,11 @@
+/var/www/RAHUUL_RADAR/logs/telegram*.log {
+    daily
+    maxsize 20M
+    missingok
+    rotate 14
+    compress
+    delaycompress
+    notifempty
+    copytruncate
+    su opc opc
+}

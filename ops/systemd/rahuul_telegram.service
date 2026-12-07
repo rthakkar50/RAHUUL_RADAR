@@ -1,0 +1,32 @@
+[Unit]
+Description=RAHUUL_RADAR Enterprise Telegram Command Center Service
+After=network.target rahuul_radar.service
+Wants=rahuul_radar.service
+
+[Service]
+Type=simple
+User=opc
+Group=opc
+WorkingDirectory=/var/www/RAHUUL_RADAR
+Environment="PATH=/var/www/RAHUUL_RADAR/venv/bin"
+Environment="PYTHONUNBUFFERED=1"
+EnvironmentFile=-/etc/rahuul-radar/ws.env
+EnvironmentFile=/var/www/RAHUUL_RADAR/.env
+ExecStart=/var/www/RAHUUL_RADAR/venv/bin/python /var/www/RAHUUL_RADAR/telegram_controller.py
+
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=45
+
+# Security & Privilege Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
