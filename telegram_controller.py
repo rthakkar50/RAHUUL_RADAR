@@ -8,11 +8,14 @@ import sys
 import json
 import time
 import re
+import signal
+import secrets
 import threading
 import urllib.request
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
+from typing import Optional, Any
 
 try:
     import schedule
@@ -27,6 +30,26 @@ from core.telegram_intelligence import TelegramIntelligence
 
 service = TelegramService.get_instance()
 intel = TelegramIntelligence.get_instance()
+_shutdown_event = threading.Event()
+
+
+def request_shutdown(signum=None, frame=None) -> None:
+    """Signal-safe, idempotent shutdown request for polling and background workers."""
+    _shutdown_event.set()
+    service.stop_background_tasks(join_timeout=0.0)
+
+
+def reset_shutdown() -> None:
+    """Reset shutdown event (used by tests)."""
+    _shutdown_event.clear()
+
+
+def install_signal_handlers() -> None:
+    """Register SIGTERM/SIGINT handlers when running in the main thread."""
+    if threading.current_thread() is not threading.main_thread():
+        return
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
 
 def handle_command(text, bot_token, chat_id):
     return handle_text_command(text, bot_token, chat_id)
@@ -37,17 +60,45 @@ def auto_refresh_paytm_token(max_retries=3):
 def get_config():
     return service.get_config()
 
-def is_authorized(chat_id):
+def _resolve_authorized_chat_id() -> Optional[str]:
+    """Resolve and validate the configured authorized Telegram chat ID; returns None if missing/invalid."""
     config = get_config()
-    authorized_chat_id = str(config.get("telegram_authorized_chat_id", os.environ.get("AUTHORIZED_CHAT_ID", "")))
-    if authorized_chat_id and str(chat_id) != authorized_chat_id:
+    if not isinstance(config, dict):
+        config = {}
+    candidates = (
+        config.get("telegram_authorized_chat_id"),
+        config.get("telegram_chat_id"),
+        os.environ.get("AUTHORIZED_CHAT_ID"),
+        os.environ.get("TELEGRAM_CHAT_ID"),
+    )
+    for candidate in candidates:
+        if TelegramService.is_valid_chat_id(candidate):
+            if isinstance(candidate, (int, float)) and not isinstance(candidate, bool):
+                return str(int(candidate))
+            return str(candidate).strip()
+    return None
+
+
+def is_authorized(chat_id) -> bool:
+    """Fail-closed authorization: denies missing, empty, or malformed chat IDs."""
+    if not TelegramService.is_valid_chat_id(chat_id):
         return False
-    return True
+    authorized_chat_id = _resolve_authorized_chat_id()
+    if not authorized_chat_id:
+        return False
+    if isinstance(chat_id, (int, float)) and not isinstance(chat_id, bool):
+        incoming = str(int(chat_id))
+    else:
+        incoming = str(chat_id).strip()
+    return secrets.compare_digest(incoming.encode("utf-8"), authorized_chat_id.encode("utf-8"))
 
 def send_message(token, chat_id, text, reply_markup=None):
     return service.send_message(token, chat_id, text, reply_markup=reply_markup)
 
 def edit_message(token, chat_id, message_id, text, reply_markup=None):
+    if not service.is_outbound_enabled():
+        service._log_suppressed("editMessageText")
+        return False
     clean_text = service.sanitize_text(text)
     url = f"https://api.telegram.org/bot{token}/editMessageText"
     data_dict = {
@@ -64,11 +115,33 @@ def edit_message(token, chat_id, message_id, text, reply_markup=None):
         req = urllib.request.Request(url, data=data)
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status == 200
+    except urllib.error.HTTPError as he:
+        if he.code == 400:
+            try:
+                plain_dict = {
+                    "chat_id": str(chat_id),
+                    "message_id": message_id,
+                    "text": clean_text,
+                }
+                if reply_markup:
+                    plain_dict["reply_markup"] = json.dumps(reply_markup)
+                plain_data = urllib.parse.urlencode(plain_dict).encode("utf-8")
+                plain_req = urllib.request.Request(url, data=plain_data)
+                with urllib.request.urlopen(plain_req, timeout=10) as resp:
+                    return resp.status == 200
+            except Exception as fallback_err:
+                service.error_logger.error(f"edit_message plain-text fallback failed: {fallback_err}")
+                return False
+        service.error_logger.error(f"edit_message failed: {he}")
+        return False
     except Exception as e:
         service.error_logger.error(f"edit_message failed: {e}")
         return False
 
 def answer_callback(token, callback_query_id, text=""):
+    if not service.is_outbound_enabled():
+        service._log_suppressed("answerCallbackQuery")
+        return False
     url = f"https://api.telegram.org/bot{token}/answerCallbackQuery"
     data_dict = {"callback_query_id": callback_query_id, "text": text}
     data = urllib.parse.urlencode(data_dict).encode("utf-8")
@@ -87,11 +160,13 @@ def get_home_menu():
     keyboard = {
         "inline_keyboard": [
             [{"text": "🚀 Dashboard", "callback_data": "menu_dashboard"}, {"text": "📊 Scanner", "callback_data": "menu_scanner"}],
+            [{"text": "🛡️ Sentinel", "callback_data": "action_sentinel"}, {"text": "🌐 Macro", "callback_data": "action_macro"}],
+            [{"text": "📐 Optimizer", "callback_data": "action_optimizer"}, {"text": "📰 News", "callback_data": "action_news"}],
             [{"text": "💼 Portfolio", "callback_data": "menu_portfolio"}, {"text": "📑 Positions", "callback_data": "menu_positions"}],
             [{"text": "🧾 Paper Control", "callback_data": "menu_paper"}, {"text": "🛡️ Risk Center", "callback_data": "action_port_risk"}],
-            [{"text": "❤️ Health", "callback_data": "menu_health"}, {"text": "🔐 Token Center", "callback_data": "menu_token_center"}],
-            [{"text": "🔔 Notifications", "callback_data": "menu_notifications"}, {"text": "👑 Admin", "callback_data": "menu_admin"}],
-            [{"text": "🔄 Refresh UI", "callback_data": "menu_home"}]
+            [{"text": "👀 Watchlist", "callback_data": "action_scan_watchlist"}, {"text": "❤️ Health", "callback_data": "menu_health"}],
+            [{"text": "🔐 Token Center", "callback_data": "menu_token_center"}, {"text": "🔔 Notifications", "callback_data": "menu_notifications"}],
+            [{"text": "👑 Admin", "callback_data": "menu_admin"}, {"text": "🔄 Refresh UI", "callback_data": "menu_home"}]
         ]
     }
     return add_timestamp(text), keyboard
@@ -150,12 +225,11 @@ def get_back_menu(refresh_callback: str = "menu_home"):
 
 def handle_callback(data: str, callback_id: str, chat_id: int, message_id: int, token: str):
     start_t = time.time()
-    answer_callback(token, callback_id)
-
     if not is_authorized(chat_id):
-        service.audit_command(str(chat_id), data, (time.time() - start_t) * 1000, False, "Unauthorized")
-        edit_message(token, chat_id, message_id, "⛔ Access Denied.")
+        service.audit_command("redacted", data, (time.time() - start_t) * 1000, False, "Unauthorized")
         return
+
+    answer_callback(token, callback_id)
 
     try:
         if data == "menu_home":
@@ -227,6 +301,18 @@ def handle_callback(data: str, callback_id: str, chat_id: int, message_id: int, 
         elif data == "menu_health":
             text = intel.get_system_health()
             edit_message(token, chat_id, message_id, add_timestamp(text), get_back_menu("menu_health"))
+        elif data == "action_sentinel":
+            text = intel.get_sentinel_report()
+            edit_message(token, chat_id, message_id, add_timestamp(text), get_back_menu("action_sentinel"))
+        elif data == "action_macro":
+            text = intel.get_macro_report()
+            edit_message(token, chat_id, message_id, add_timestamp(text), get_back_menu("action_macro"))
+        elif data == "action_optimizer":
+            text = intel.get_optimizer_report()
+            edit_message(token, chat_id, message_id, add_timestamp(text), get_back_menu("action_optimizer"))
+        elif data == "action_news":
+            text = intel.get_news_report() if hasattr(intel, "get_news_report") else intel.get_market_intelligence_report()
+            edit_message(token, chat_id, message_id, add_timestamp(text), get_back_menu("action_news"))
         else:
             text, kb = get_home_menu()
             edit_message(token, chat_id, message_id, text, kb)
@@ -236,11 +322,58 @@ def handle_callback(data: str, callback_id: str, chat_id: int, message_id: int, 
         service.audit_command(str(chat_id), data, (time.time() - start_t) * 1000, False, str(e), 0)
         edit_message(token, chat_id, message_id, f"❌ Error: `{e}`", get_back_menu("menu_home"))
 
+def _parse_min_score_arg(arg: str) -> Optional[float]:
+    """Parse strict 'min_score=<0..100>' argument; returns None if invalid or absent."""
+    if not arg:
+        return None
+    m = re.match(r"^min_score=(\d+(?:\.\d+)?)$", arg.strip(), re.IGNORECASE)
+    if not m:
+        return None
+    val = float(m.group(1))
+    if 0.0 <= val <= 100.0:
+        return val
+    return None
+
+
+def register_bot_commands(token: str) -> bool:
+    """Register bot commands with Telegram setMyCommands (no-op if token invalid or outbound disabled)."""
+    if not service.is_outbound_enabled():
+        service._log_suppressed("setMyCommands")
+        return False
+    if not is_valid_bot_token(token):
+        return False
+    commands = [
+        {"command": "start", "description": "Open Command Center"},
+        {"command": "help", "description": "Show Command Center menu"},
+        {"command": "health", "description": "System health status"},
+        {"command": "diagnostics", "description": "Subsystem diagnostics"},
+        {"command": "swing", "description": "Swing scanner (optional min_score=80)"},
+        {"command": "intraday", "description": "Intraday scanner (optional min_score=80)"},
+        {"command": "sentinel", "description": "AI Sentinel market monitoring"},
+        {"command": "optimizer", "description": "Portfolio optimizer insights"},
+        {"command": "macro", "description": "Global macro market brief"},
+        {"command": "news", "description": "Market news brief"},
+        {"command": "risk", "description": "Portfolio risk report"},
+        {"command": "watchlist", "description": "View monitored watchlist"},
+        {"command": "portfolio", "description": "Portfolio summary"},
+        {"command": "orders", "description": "Broker order book"},
+        {"command": "positions", "description": "Open positions"},
+    ]
+    url = f"https://api.telegram.org/bot{token}/setMyCommands"
+    payload = urllib.parse.urlencode({"commands": json.dumps(commands)}).encode("utf-8")
+    try:
+        req = urllib.request.Request(url, data=payload)
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return resp.status == 200
+    except Exception as e:
+        service.error_logger.error(f"setMyCommands failed: {e}")
+        return False
+
+
 def handle_text_command(text, token, chat_id):
     start_t = time.time()
     if not is_authorized(chat_id):
-        service.audit_command(str(chat_id), text, (time.time() - start_t) * 1000, False, "Unauthorized")
-        send_message(token, chat_id, "⛔ Access Denied.")
+        service.audit_command("redacted", text, (time.time() - start_t) * 1000, False, "Unauthorized")
         return
 
     parts = text.strip().split()
@@ -249,7 +382,7 @@ def handle_text_command(text, token, chat_id):
 
     try:
         reply = ""
-        if cmd in ("/menu", "/help"):
+        if cmd in ("/start", "/menu", "/help"):
             txt, kb = get_home_menu()
             send_message(token, chat_id, txt, reply_markup=kb)
             service.audit_command(str(chat_id), cmd, (time.time() - start_t) * 1000, True, "", len(txt))
@@ -258,7 +391,7 @@ def handle_text_command(text, token, chat_id):
             reply = intel.get_enterprise_dashboard()
         elif cmd in ("/status", "/health"):
             reply = intel.get_system_health()
-        elif cmd == "/diag":
+        elif cmd in ("/diag", "/diagnostics"):
             reply = intel.get_diagnostics_report()
         elif cmd == "/ping":
             reply = intel.get_ping_report()
@@ -275,11 +408,23 @@ def handle_text_command(text, token, chat_id):
         elif cmd == "/token_auto":
             reply = intel.toggle_auto_refresh()
         elif cmd in ("/scanner", "/swing", "/fno", "/highvolume", "/breakout", "/topbuy", "/topsell", "/top", "/recent"):
-            reply = intel.get_scanner_summary("swing")
+            min_score = _parse_min_score_arg(arg)
+            if arg and min_score is None:
+                reply = "❌ Invalid scanner filter. Usage: `/swing min_score=80` (0-100)."
+            else:
+                reply = intel.get_scanner_summary("swing", min_score=min_score)
         elif cmd == "/intraday":
-            reply = intel.get_scanner_summary("intraday")
-        elif cmd == "/market":
-            reply = intel.get_market_status()
+            min_score = _parse_min_score_arg(arg)
+            if arg and min_score is None:
+                reply = "❌ Invalid scanner filter. Usage: `/intraday min_score=80` (0-100)."
+            else:
+                reply = intel.get_scanner_summary("intraday", min_score=min_score)
+        elif cmd == "/sentinel":
+            reply = intel.get_sentinel_report()
+        elif cmd == "/optimizer":
+            reply = intel.get_optimizer_report()
+        elif cmd == "/macro":
+            reply = intel.get_macro_report()
         elif cmd == "/news":
             reply = intel.get_market_news()
         elif cmd == "/copilot":
@@ -318,9 +463,9 @@ def handle_text_command(text, token, chat_id):
             reply = intel.get_open_positions_report()
         elif cmd == "/closed":
             reply = intel.get_closed_positions_report()
-        elif cmd == "/trade" and arg:
+        elif cmd == "/trade":
             reply = intel.execute_paper_trade_cmd(arg, "BUY")
-        elif cmd == "/close" and arg:
+        elif cmd == "/close":
             reply = intel.close_paper_trade_cmd(arg)
         elif cmd in ("/history", "/performance", "/statistics"):
             reply = intel.get_performance_report()
@@ -336,8 +481,6 @@ def handle_text_command(text, token, chat_id):
             reply = intel.get_equity_report()
         elif cmd == "/exposure":
             reply = intel.get_exposure_report()
-        elif cmd == "/risk":
-            reply = intel.get_risk_report()
         elif cmd == "/sector":
             reply = intel.get_sector_report()
         elif cmd == "/add" and arg:
@@ -358,16 +501,12 @@ def handle_text_command(text, token, chat_id):
             reply = intel.get_broker_funds()
         elif cmd == "/holdings":
             reply = intel.get_broker_holdings()
-        elif cmd == "/positions":
-            reply = intel.get_broker_positions()
         elif cmd == "/orders":
             reply = intel.get_broker_orders()
         elif cmd == "/preview":
-            reply = intel.get_broker_order_preview(arg if arg else "RELIANCE")
+            reply = intel.get_broker_order_preview(arg)
         elif cmd == "/analytics":
             reply = intel.get_analytics_report()
-        elif cmd == "/strategy":
-            reply = intel.get_strategy_report()
         elif cmd == "/heatmap":
             reply = intel.get_heatmap_report()
         elif cmd == "/replay":
@@ -402,8 +541,7 @@ def run_scheduler(token):
     if schedule is None:
         return
 
-    config = service.get_config()
-    chat_id = config.get("telegram_authorized_chat_id")
+    chat_id = _resolve_authorized_chat_id()
     if not chat_id:
         return
 
@@ -424,45 +562,118 @@ def run_scheduler(token):
         schedule.run_pending()
         time.sleep(1)
 
-def telegram_polling(token):
+def is_valid_bot_token(token: Any) -> bool:
+    """
+    Validate whether a token is non-empty, non-placeholder, and conforms to
+    Telegram Bot API token specifications (e.g., '123456789:ABCdefGHIjkl...').
+    """
+    if not token or not isinstance(token, str):
+        return False
+    token_str = token.strip()
+    if not token_str:
+        return False
+    # Strictly reject placeholder, example, and obsolete test tokens
+    placeholder_pattern = r"(your_|dummy|placeholder|example|test_token|mock_|<.*>)"
+    if re.search(placeholder_pattern, token_str, re.IGNORECASE):
+        return False
+    # Standard Telegram Bot token pattern: <bot_id>:<token_hash>
+    if not re.match(r"^\d{6,14}:[A-Za-z0-9_-]{20,}$", token_str):
+        return False
+    return True
+
+def resolve_bot_token(config: Optional[dict] = None) -> Optional[str]:
+    """
+    Safely resolves the Telegram Bot token strictly through supported configuration mechanisms:
+    1. config.json 'telegram_bot_token'
+    2. config.json 'telegram_token'
+    3. Environment variable 'TELEGRAM_BOT_TOKEN'
+    4. Environment variable 'TELEGRAM_TOKEN'
+
+    Returns None if missing, placeholder, or invalid. Never uses hardcoded fallback credentials.
+    """
+    if config is None:
+        config = service.get_config()
+    if not isinstance(config, dict):
+        config = {}
+
+    candidates = [
+        config.get("telegram_bot_token"),
+        config.get("telegram_token"),
+        os.environ.get("TELEGRAM_BOT_TOKEN"),
+        os.environ.get("TELEGRAM_TOKEN"),
+    ]
+
+    for candidate in candidates:
+        if candidate and is_valid_bot_token(candidate):
+            return str(candidate).strip()
+
+    return None
+
+def telegram_polling(token: Optional[str] = None, max_polls: Optional[int] = None):
+    """
+    Long-polling loop for Telegram updates.
+    Disables polling safely if token is missing or invalid.
+    """
+    if not is_valid_bot_token(token):
+        service.logger.warning("Telegram Bot Token is not configured or invalid. Polling disabled safely.")
+        return False
+
     last_update_id = 0
     backoff = 1
+    poll_count = 0
+    register_bot_commands(token)
     service.start_background_tasks(token)
 
-    t_sched = threading.Thread(target=run_scheduler, args=(token,), daemon=True)
-    t_sched.start()
+    try:
+        while not _shutdown_event.is_set():
+            if max_polls is not None and poll_count >= max_polls:
+                break
+            poll_count += 1
+            try:
+                url = f"https://api.telegram.org/bot{token}/getUpdates?offset={last_update_id + 1}&timeout=30"
+                req = urllib.request.Request(url)
+                with urllib.request.urlopen(req, timeout=35) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        backoff = 1
+                        for result in data.get("result", []):
+                            if _shutdown_event.is_set():
+                                break
+                            last_update_id = result["update_id"]
 
-    while True:
-        try:
-            url = f"https://api.telegram.org/bot{token}/getUpdates?offset={last_update_id + 1}&timeout=30"
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=35) as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    backoff = 1
-                    for result in data.get("result", []):
-                        last_update_id = result["update_id"]
+                            if "callback_query" in result:
+                                cb = result["callback_query"]
+                                handle_callback(cb["data"], cb["id"], cb["message"]["chat"]["id"], cb["message"]["message_id"], token)
+                            elif "message" in result:
+                                message = result.get("message", {})
+                                text = message.get("text", "")
+                                chat_id = message.get("chat", {}).get("id")
+                                if text and chat_id:
+                                    handle_text_command(text, token, chat_id)
+            except Exception as e:
+                if _shutdown_event.is_set():
+                    break
+                service.error_logger.error(f"Telegram polling disconnect/error: {e}. Retrying in {backoff}s...")
+                if _shutdown_event.wait(backoff):
+                    break
+                backoff = min(backoff * 2, 30)
+    finally:
+        service.stop_background_tasks(join_timeout=3.0)
 
-                        if "callback_query" in result:
-                            cb = result["callback_query"]
-                            handle_callback(cb["data"], cb["id"], cb["message"]["chat"]["id"], cb["message"]["message_id"], token)
-                        elif "message" in result:
-                            message = result.get("message", {})
-                            text = message.get("text", "")
-                            chat_id = message.get("chat", {}).get("id")
-                            if text and chat_id:
-                                handle_text_command(text, token, chat_id)
-        except Exception as e:
-            service.error_logger.error(f"Telegram polling disconnect/error: {e}. Retrying in {backoff}s...")
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 30)
+    return True
 
 def main():
     print("Starting RAHUUL RADAR Enterprise Telegram Command Center (v7.0.0 - Certified)...")
+    install_signal_handlers()
     config = service.get_config()
-    token = config.get("telegram_bot_token") or config.get("telegram_token") or os.environ.get("TELEGRAM_BOT_TOKEN") or "8805672111:AAEBsy0L4Za7hb-2BthOd9WIvc37QdKXPPQ"
+    token = resolve_bot_token(config)
+    if not token:
+        msg = "Telegram Bot Token is not configured or invalid. Polling disabled safely. Configure 'telegram_bot_token' in config.json or set TELEGRAM_BOT_TOKEN environment variable."
+        print(f"WARNING: {msg}")
+        service.logger.warning(msg)
+        return False
 
-    telegram_polling(token)
+    return telegram_polling(token)
 
 if __name__ == "__main__":
     main()

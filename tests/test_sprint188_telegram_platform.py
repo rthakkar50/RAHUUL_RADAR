@@ -3,6 +3,7 @@ import sys
 import unittest
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 BASE_DIR = Path(__file__).parent.parent.absolute()
 sys.path.insert(0, str(BASE_DIR))
@@ -44,32 +45,51 @@ class TestSprint188TelegramPlatform(unittest.TestCase):
         self.assertIn("api", hb)
 
     def test_06_intelligence_commands(self):
-        health = self.intel.get_system_health()
-        self.assertIn("SYSTEM HEALTH", health)
+        def fake_fetch(endpoint, method="GET"):
+            if endpoint == "/api/v1/health":
+                return {"status": "online", "version": "v7.0.0"}
+            if endpoint == "/api/v1/brokers":
+                return {"availableBrokers": [{"name": "paytm", "authenticated": False, "health": "AUTH_REQUIRED"}]}
+            if endpoint == "/api/v1/scanner/swing":
+                return {
+                    "universe_size": 200,
+                    "total_scanned": 200,
+                    "qualified_results": [
+                        {"symbol": "RELIANCE.NS", "signal": "BUY", "score": 85.0, "entry": 2500.0}
+                    ],
+                }
+            if endpoint == "/api/v1/macro":
+                return {"regime": "BULLISH", "timestamp": "2026-11-30T09:00:00", "source": "mock"}
+            return {}
 
-        diag = self.intel.get_diagnostics_report()
-        self.assertIn("ENTERPRISE DIAGNOSTICS", diag)
+        with patch("core.backend_url_resolver.BackendUrlResolver.fetch_api_with_retry", side_effect=fake_fetch) as mock_fetch:
+            health = self.intel.get_system_health()
+            self.assertIn("SYSTEM HEALTH", health)
 
-        ping = self.intel.get_ping_report()
-        self.assertIn("PONG", ping)
+            diag = self.intel.get_diagnostics_report()
+            self.assertIn("ENTERPRISE DIAGNOSTICS", diag)
 
-        help_man = self.intel.get_help_manual()
-        self.assertIn("COMMAND", help_man)
+            ping = self.intel.get_ping_report()
+            self.assertIn("PONG", ping)
 
-        settings = self.intel.get_settings_summary()
-        self.assertIn("SETTINGS SUMMARY", settings)
+            help_man = self.intel.get_help_manual()
+            self.assertIn("COMMAND", help_man)
 
-        token_st = self.intel.get_paytm_status_detailed()
-        self.assertIn("PAYTM TOKEN STATUS", token_st)
+            settings = self.intel.get_settings_summary()
+            self.assertIn("SETTINGS SUMMARY", settings)
 
-        scanner_sum = self.intel.get_scanner_summary("swing")
-        self.assertIn("SWING SCANNER", scanner_sum)
+            token_st = self.intel.get_paytm_status_detailed()
+            self.assertIn("PAYTM TOKEN STATUS", token_st)
 
-        copilot = self.intel.get_copilot_analysis("RELIANCE")
-        self.assertIn("AI COPILOT", copilot)
+            scanner_sum = self.intel.get_scanner_summary("swing")
+            self.assertIn("SWING SCANNER", scanner_sum)
 
-        morning = self.intel.generate_morning_report()
-        self.assertIn("MORNING MARKET REPORT", morning)
+            copilot = self.intel.get_copilot_analysis("RELIANCE")
+            self.assertIn("AI COPILOT", copilot)
+
+            morning = self.intel.generate_morning_report()
+            self.assertIn("MORNING MARKET BRIEF", morning)
+            self.assertTrue(mock_fetch.called)
 
     def test_07_export_file_generation(self):
         csv_file = self.intel.generate_export_file("csv", "portfolio")
