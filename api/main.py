@@ -605,6 +605,10 @@ _SCANNER_CACHE = {
     "last_updated": 0.0,
     "is_scanning": False
 }
+_DEFAULT_SWING_CACHE_KEY = ("swing", "NIFTY 200")
+_SCANNER_CACHE_BY_KEY: Dict[tuple, Dict[str, Any]] = {
+    _DEFAULT_SWING_CACHE_KEY: _SCANNER_CACHE,
+}
 CACHE_TTL_SECONDS = 300.0  # 5 minutes cache lifetime (SPRINT-195 TASK-2)
 
 _INTRADAY_LOCK = threading.Lock()
@@ -613,6 +617,143 @@ _INTRADAY_CACHE = {
     "last_updated": 0.0,
     "is_scanning": False
 }
+def _get_swing_cache_entry(cache_key: tuple) -> Dict[str, Any]:
+    """Return the isolated Swing cache dict for cache_key (must hold _CACHE_LOCK)."""
+    if cache_key == _DEFAULT_SWING_CACHE_KEY:
+        return _SCANNER_CACHE
+    entry = _SCANNER_CACHE_BY_KEY.get(cache_key)
+    if entry is None:
+        entry = {"data": None, "last_updated": 0.0, "is_scanning": False}
+        _SCANNER_CACHE_BY_KEY[cache_key] = entry
+    return entry
+
+
+import inspect as _swing_inspect
+
+_SWING_UNIVERSE_FALLBACK_ALIASES = {
+    "NIFTY 200": ("NIFTY 200", "NSE"),
+    "NIFTY200": ("NIFTY 200", "NSE"),
+    "NIFTY_200": ("NIFTY 200", "NSE"),
+    "F&O STOCKS": ("F&O Stocks", "NSE"),
+    "F&O": ("F&O Stocks", "NSE"),
+    "FNO": ("F&O Stocks", "NSE"),
+    "FNO STOCKS": ("F&O Stocks", "NSE"),
+    "NIFTY 50": ("Nifty 50", "NSE"),
+    "NIFTY50": ("Nifty 50", "NSE"),
+    "NIFTY_50": ("Nifty 50", "NSE"),
+    "NIFTY BANK": ("Nifty Bank", "NSE"),
+    "NIFTYBANK": ("Nifty Bank", "NSE"),
+    "NIFTY_BANK": ("Nifty Bank", "NSE"),
+    "BANKNIFTY": ("Nifty Bank", "NSE"),
+    "BSE": ("BSE", "BSE"),
+    "BSE ALL": ("BSE", "BSE"),
+}
+
+
+def _swing_execute_supports_params(swing_cls_or_instance: Any) -> tuple:
+    exec_fn = getattr(swing_cls_or_instance, "execute_swing_scan", None)
+    if not callable(exec_fn):
+        return (False, False)
+    sig = _swing_inspect.signature(exec_fn)
+    accepts_var_kw = any(
+        p.kind == _swing_inspect.Parameter.VAR_KEYWORD
+        for p in sig.parameters.values()
+    )
+    return (
+        accepts_var_kw or ("universe" in sig.parameters),
+        accepts_var_kw or ("exchange" in sig.parameters),
+    )
+
+
+def _call_execute_swing_scan(
+    swing_service: Any,
+    *,
+    universe: Optional[str] = None,
+    exchange: Optional[str] = None,
+    progress_callback: Any = None,
+    market_data_manager: Any = None,
+) -> Any:
+    sig = _swing_inspect.signature(swing_service.execute_swing_scan)
+    accepts_var_kw = any(
+        p.kind == _swing_inspect.Parameter.VAR_KEYWORD
+        for p in sig.parameters.values()
+    )
+    kwargs: Dict[str, Any] = {}
+    if universe is not None:
+        if "universe" in sig.parameters or accepts_var_kw:
+            kwargs["universe"] = universe
+        elif universe != "NIFTY 200":
+            raise ValueError(
+                f"Universe '{universe}' is not supported by the active SwingScannerService."
+            )
+    if exchange is not None:
+        if "exchange" in sig.parameters or accepts_var_kw:
+            kwargs["exchange"] = exchange
+        elif str(exchange).strip().upper() != "NSE":
+            raise ValueError(
+                f"Exchange '{exchange}' is not supported by the active SwingScannerService."
+            )
+    if progress_callback is not None and (
+        "progress_callback" in sig.parameters or accepts_var_kw
+    ):
+        kwargs["progress_callback"] = progress_callback
+    if market_data_manager is not None and (
+        "market_data_manager" in sig.parameters or accepts_var_kw
+    ):
+        kwargs["market_data_manager"] = market_data_manager
+    return swing_service.execute_swing_scan(**kwargs)
+
+
+def _resolve_swing_api_universe(universe: Optional[str]) -> str:
+    """Validate and normalize Swing API universe parameter via SwingScannerService."""
+    from application.swing_scanner_service import SwingScannerService
+
+    resolver = getattr(SwingScannerService, "_resolve_swing_universe", None)
+    if callable(resolver):
+        try:
+            resolved_universe, resolved_exchange = resolver("NSE", universe)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+    else:
+        if universe is None:
+            resolved_universe, resolved_exchange = ("NIFTY 200", "NSE")
+        elif not isinstance(universe, str):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Invalid universe type: '{type(universe).__name__}'. "
+                    "Supported universes are 'NIFTY 200', 'F&O Stocks', 'Nifty 50', 'Nifty Bank', and 'BSE'."
+                ),
+            )
+        else:
+            norm_key = universe.strip().upper()
+            resolved = _SWING_UNIVERSE_FALLBACK_ALIASES.get(norm_key)
+            if resolved is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Unsupported universe '{universe}'. "
+                        "Supported universes are 'NIFTY 200', 'F&O Stocks', 'Nifty 50', 'Nifty Bank', and 'BSE'."
+                    ),
+                )
+            resolved_universe, resolved_exchange = resolved
+
+    supports_universe, supports_exchange = _swing_execute_supports_params(
+        SwingScannerService
+    )
+    if resolved_universe != "NIFTY 200" and not supports_universe:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Universe '{resolved_universe}' is not supported by the active SwingScannerService.",
+        )
+    if resolved_exchange != "NSE" and not supports_exchange:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Exchange '{resolved_exchange}' is not supported by the active SwingScannerService.",
+        )
+    return resolved_universe
+
+
 
 def _get_intraday_cache_ttl() -> float:
     try:
@@ -1480,8 +1621,6 @@ def _run_enterprise_orchestration():
         except Exception:
             pass
 
-def _run_background_scan():
-    _run_enterprise_orchestration()
 def _orchestrate_single_engine_signals(engine_name: str, signals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Run SignalOrchestrator single-engine enrichment without fabricating opposite-engine signals."""
     if not signals:
@@ -1518,6 +1657,60 @@ def _reconcile_orchestrated_payload(
         no_data = payload.get("no_data_count", 0)
         payload["rejected_count"] = payload["filter_rejected_count"] + (no_data if isinstance(no_data, int) else 0)
     return payload
+
+
+def _run_background_scan(universe: Optional[str] = None):
+    if universe is None or universe == "NIFTY 200":
+        _run_enterprise_orchestration()
+        return
+
+    cache_key = ("swing", universe)
+    try:
+        from application.swing_scanner_service import SwingScannerService
+        swing_service = SwingScannerService()
+        swing_res = _call_execute_swing_scan(swing_service, universe=universe)
+        now_ts = time.time()
+        swing_signals = swing_res.get("qualified_results", []) if isinstance(swing_res, dict) else []
+        display_swing = _orchestrate_single_engine_signals("swing", swing_signals)
+
+        json_swing = json.loads(json.dumps(swing_res, default=str))
+        if isinstance(json_swing, dict):
+            _reconcile_orchestrated_payload(json_swing, display_swing, len(swing_signals), now_ts)
+            sh = swing_res.get("scanner_health") if isinstance(swing_res, dict) else None
+            latest_c_ts = sh.get("latest_candle_timestamp") if isinstance(sh, dict) else None
+            if latest_c_ts:
+                json_swing["latest_candle_timestamp"] = latest_c_ts
+            json_swing["universe"] = universe
+
+        swing_cache_updated = False
+        with _CACHE_LOCK:
+            entry = _get_swing_cache_entry(cache_key)
+            existing_swing = entry.get("data")
+            last_upd = entry.get("last_updated", 0.0)
+            is_expired = (last_upd == 0.0) or (now_ts - last_upd > CACHE_TTL_SECONDS)
+            if _is_valid_complete_cache(json_swing, existing_swing, is_existing_expired=is_expired):
+                entry["data"] = json_swing
+                entry["last_updated"] = now_ts
+                swing_cache_updated = True
+            else:
+                logger.info(f"[SPRINT-196F] Preserved existing valid Swing cache for universe={universe}.")
+            entry["is_scanning"] = False
+        if swing_cache_updated:
+            swing_meta = _get_provider_metadata(scan_data=json_swing if isinstance(json_swing, dict) else None)
+            _publish_orchestrated_scanner_alerts(
+                "swing",
+                display_swing,
+                latest_candle_timestamp=latest_c_ts if isinstance(json_swing, dict) else None,
+                market_status=swing_meta.get("market_status", "CLOSED"),
+                total_scanned=int(json_swing.get("total_scanned", 0) or 0) if isinstance(json_swing, dict) else 0,
+                total_universe=int(json_swing.get("total_universe", 0) or 0) if isinstance(json_swing, dict) else 0,
+                candle_coverage_verified=bool(json_swing.get("candle_coverage_verified", False)) if isinstance(json_swing, dict) else False,
+            )
+    except Exception as e:
+        logger.error(f"Background Swing scan failed for universe={universe}: {e}", exc_info=True)
+    finally:
+        with _CACHE_LOCK:
+            _get_swing_cache_entry(cache_key)["is_scanning"] = False
 
 
 
@@ -1830,38 +2023,65 @@ def _normalize_scanner_response(
 
 # Swing Scanner Endpoint (Returns instantly from cache)
 @v1_router.get("/scanner/swing", tags=["Scanner"])
-async def run_swing_scanner(debug: bool = False):
-    logger.info(f"Swing scanner endpoint called (debug={debug})")
+async def run_swing_scanner(debug: bool = False, universe: Optional[str] = None):
+    resolved_universe = _resolve_swing_api_universe(universe)
+    cache_key = ("swing", resolved_universe)
+    is_default = cache_key == _DEFAULT_SWING_CACHE_KEY
+    logger.info(f"Swing scanner endpoint called (debug={debug}, universe={resolved_universe})")
     try:
         current_time = time.time()
         with _CACHE_LOCK:
-            raw_data = _SCANNER_CACHE["data"]
-            last_updated = _SCANNER_CACHE["last_updated"]
-            is_scanning = _SCANNER_CACHE["is_scanning"]
-        
+            cache_entry = _get_swing_cache_entry(cache_key)
+            raw_data = cache_entry["data"]
+            last_updated = cache_entry["last_updated"]
+            is_scanning = cache_entry["is_scanning"]
+
+        default_total = (raw_data.get("total_universe", 200) if isinstance(raw_data, dict) else 200)
+
         if raw_data is None:
-            logger.info("Cache empty on request. Triggering live background scan...")
-            if not _ORCHESTRATION_IS_RUNNING:
+            logger.info(f"Cache empty on request (universe={resolved_universe}). Triggering live background scan...")
+            if (not is_default) or (not _ORCHESTRATION_IS_RUNNING):
                 with _CACHE_LOCK:
-                    if not _SCANNER_CACHE["is_scanning"]:
-                        _SCANNER_CACHE["is_scanning"] = True
-                        threading.Thread(target=_run_background_scan, daemon=True).start()
-            return _normalize_scanner_response(None, is_scanning=True, total_universe=200, ttl_seconds=CACHE_TTL_SECONDS)
+                    cache_entry = _get_swing_cache_entry(cache_key)
+                    if not cache_entry["is_scanning"]:
+                        cache_entry["is_scanning"] = True
+                        threading.Thread(
+                            target=_run_background_scan,
+                            args=(resolved_universe,),
+                            daemon=True,
+                        ).start()
+            resp = _normalize_scanner_response(
+                None,
+                is_scanning=True,
+                total_universe=default_total,
+                ttl_seconds=CACHE_TTL_SECONDS,
+            )
+            if not is_default:
+                resp["universe"] = resolved_universe
+            return resp
 
         # Stale-While-Revalidate: If expired, trigger background scan while serving last valid scan
         if current_time - last_updated > CACHE_TTL_SECONDS:
-            logger.info(f"Swing cache expired (age: {current_time - last_updated:.1f}s > TTL {CACHE_TTL_SECONDS}s). Triggering background scan (stale-while-revalidate)...")
-            if not _ORCHESTRATION_IS_RUNNING:
+            logger.info(
+                f"Swing cache expired for universe={resolved_universe} "
+                f"(age: {current_time - last_updated:.1f}s > TTL {CACHE_TTL_SECONDS}s). Triggering background scan (stale-while-revalidate)..."
+            )
+            if (not is_default) or (not _ORCHESTRATION_IS_RUNNING):
                 with _CACHE_LOCK:
-                    if not _SCANNER_CACHE["is_scanning"]:
-                        _SCANNER_CACHE["is_scanning"] = True
-                        threading.Thread(target=_run_background_scan, daemon=True).start()
+                    cache_entry = _get_swing_cache_entry(cache_key)
+                    if not cache_entry["is_scanning"]:
+                        cache_entry["is_scanning"] = True
+                        threading.Thread(
+                            target=_run_background_scan,
+                            args=(resolved_universe,),
+                            daemon=True,
+                        ).start()
             is_scanning = True
 
         resp_dict = _normalize_scanner_response(
             raw_data,
             is_scanning=is_scanning,
-            total_universe=200,
+            total_universe=default_total,
             cache_timestamp=last_updated,
             ttl_seconds=CACHE_TTL_SECONDS,
         )
