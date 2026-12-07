@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, Request, status, HTTPException
+from fastapi import FastAPI, APIRouter, Request, status, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, FileResponse, Response, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from utils.logger import get_logger
@@ -6,11 +6,14 @@ import time
 from typing import Any, Optional, Dict, List, Union, Tuple
 
 import threading
+import asyncio
 import os
 import sys
 import json
 import math
 import hmac
+import uuid
+from urllib.parse import urlsplit
 import secrets
 from datetime import datetime, timezone, timedelta
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
@@ -1972,9 +1975,460 @@ def _stop_intraday_scheduler(timeout: float = 5.0) -> None:
         app.state.intraday_scheduler_thread = None
 
 
+# ── Phase 4 Freshness Telemetry Worker Lifecycle (Task P4-R2D / P4-R2D-FIX1) ─
+import inspect as _inspect
+
+telemetry_worker: Optional[Any] = None
+_freshness_telemetry_worker: Optional[Any] = None
+_telemetry_watcher_task: Optional[asyncio.Task] = None
+_telemetry_lock_guard = threading.Lock()
+_telemetry_startup_lock: Optional[asyncio.Lock] = None
+_telemetry_startup_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+def _get_telemetry_startup_lock() -> asyncio.Lock:
+    """Returns an asyncio.Lock bound to the currently running event loop."""
+    global _telemetry_startup_lock, _telemetry_startup_lock_loop
+    running_loop = asyncio.get_running_loop()
+    with _telemetry_lock_guard:
+        if _telemetry_startup_lock is None or _telemetry_startup_lock_loop is not running_loop:
+            _telemetry_startup_lock = asyncio.Lock()
+            _telemetry_startup_lock_loop = running_loop
+        return _telemetry_startup_lock
+
+def _is_freshness_telemetry_enabled() -> bool:
+    """Checks whether the in-process FreshnessTelemetryWorker feature flag is enabled."""
+    return os.getenv("FRESHNESS_TELEMETRY_ENABLED", "false").strip().lower() in ("true", "1", "yes", "t", "enabled", "on")
+
+def get_telemetry_worker() -> Optional[Any]:
+    """Returns the active FreshnessTelemetryWorker instance if initialized and running."""
+    return telemetry_worker
+
+def get_telemetry_watcher_task() -> Optional[asyncio.Task]:
+    """Returns the active late-attachment watcher task if running."""
+    return _telemetry_watcher_task
+
+def _is_broadcaster_running() -> bool:
+    """Checks if an active MarketBroadcaster instance is currently running."""
+    app_state = getattr(app, "state", None)
+    if app_state is not None:
+        for attr_name in ("broadcaster", "market_broadcaster"):
+            b = _safe_inspect_attr(app_state, attr_name)
+            if b is not None and _safe_inspect_attr(b, "is_running") is True:
+                return True
+    try:
+        from market.stream_manager import MarketBroadcaster
+        mb = getattr(MarketBroadcaster, "_instance", None)
+        if mb is not None and _safe_inspect_attr(mb, "is_running") is True:
+            return True
+    except Exception:
+        pass
+    return False
+
+def _has_explicit_attr(obj: Any, attr_name: str) -> bool:
+    """Checks if an attribute genuinely exists on an object without creating Mock children."""
+    if obj is None:
+        return False
+    from unittest.mock import NonCallableMock
+    if isinstance(obj, NonCallableMock):
+        if attr_name in getattr(obj, "__dict__", {}):
+            return True
+        return isinstance(_inspect.getattr_static(type(obj), attr_name, None), property)
+    return hasattr(obj, attr_name)
+
+def _safe_inspect_attr(obj: Any, attr_name: str) -> Any:
+    """
+    Reads an attribute from an existing runtime object without triggering
+    Mock/MagicMock dynamic child-attribute creation when absent.
+    """
+    if not _has_explicit_attr(obj, attr_name):
+        return None
+    return getattr(obj, attr_name, None)
+
+def _is_broadcaster_callback_in(pb_callbacks: Any, broadcaster: Any) -> bool:
+    """Verifies broadcaster.on_broker_tick is registered in pb_callbacks for the exact broadcaster instance."""
+    tick_cb = _safe_inspect_attr(broadcaster, "on_broker_tick")
+    if tick_cb is None or not isinstance(pb_callbacks, (list, tuple, set)):
+        return False
+    target_func = getattr(tick_cb, "__func__", None)
+    for cb in pb_callbacks:
+        if cb is tick_cb:
+            return True
+        if getattr(cb, "__self__", None) is broadcaster:
+            if target_func is None or getattr(cb, "__func__", None) is target_func or cb == tick_cb:
+                return True
+    return False
+
+def _resolve_telemetry_runtime_references() -> Tuple[Optional[Any], Optional[Any]]:
+    """
+    Resolves already-active MarketBroadcaster and PaytmLiveBroadcast runtime instances
+    using strict object identity (`is`).
+    Never calls MarketBroadcaster.get_instance(), PaytmLiveBroadcast.get_instance(),
+    or BrokerManager(), and never instantiates providers, brokers, or WebSockets.
+    Returns (None, None) with a warning if required references are missing, inactive,
+    or fail identity verification.
+    """
+    # 1. Resolve already-existing MarketBroadcaster (never call get_instance())
+    broadcaster_candidates: List[Tuple[str, Any]] = []
+    app_state = getattr(app, "state", None)
+    if app_state is not None:
+        for attr_name in ("broadcaster", "market_broadcaster"):
+            val = _safe_inspect_attr(app_state, attr_name)
+            if val is not None:
+                broadcaster_candidates.append((f"app.state.{attr_name}", val))
+
+    try:
+        from market.stream_manager import MarketBroadcaster
+        singleton_mb = getattr(MarketBroadcaster, "_instance", None)
+        if singleton_mb is not None:
+            broadcaster_candidates.append(("MarketBroadcaster._instance", singleton_mb))
+    except Exception as e:
+        logger.warning(f"Freshness telemetry could not inspect MarketBroadcaster._instance: {e}")
+        return None, None
+
+    if not broadcaster_candidates:
+        logger.warning("Freshness telemetry skipped: no active MarketBroadcaster instance exists.")
+        return None, None
+
+    broadcaster_label, broadcaster = broadcaster_candidates[0]
+    for cand_label, cand_obj in broadcaster_candidates[1:]:
+        if cand_obj is not broadcaster:
+            logger.warning(
+                f"Freshness telemetry skipped: MarketBroadcaster identity mismatch "
+                f"({broadcaster_label} is not {cand_label})."
+            )
+            return None, None
+
+    if _safe_inspect_attr(broadcaster, "is_running") is not True:
+        logger.warning(
+            f"Freshness telemetry skipped: {broadcaster_label} is not running (is_running != True)."
+        )
+        return None, None
+
+    # 2. Resolve existing active provider/broker/WebSocket references without instantiation
+    pipeline_ws_refs: List[Tuple[str, Any]] = []
+    broker_candidates: List[Tuple[str, Any]] = []
+
+    if app_state is not None:
+        for attr_name in ("ws_broadcast", "paytm_ws", "paytm_websocket"):
+            val = _safe_inspect_attr(app_state, attr_name)
+            if val is not None:
+                pipeline_ws_refs.append((f"app.state.{attr_name}", val))
+
+        for attr_name in ("provider", "data_provider", "paytm_provider"):
+            prov = _safe_inspect_attr(app_state, attr_name)
+            if prov is not None and _has_explicit_attr(prov, "ws_cache"):
+                ws_cache = _safe_inspect_attr(prov, "ws_cache")
+                if ws_cache is None:
+                    logger.warning(f"Freshness telemetry skipped: app.state.{attr_name}.ws_cache is None.")
+                    return broadcaster, None
+                pipeline_ws_refs.append((f"app.state.{attr_name}.ws_cache", ws_cache))
+
+        mdm = _safe_inspect_attr(app_state, "market_data_manager")
+        if mdm is not None:
+            mdm_paytm = _safe_inspect_attr(mdm, "paytm")
+            if mdm_paytm is not None and _has_explicit_attr(mdm_paytm, "ws_cache"):
+                ws_cache = _safe_inspect_attr(mdm_paytm, "ws_cache")
+                if ws_cache is None:
+                    logger.warning("Freshness telemetry skipped: app.state.market_data_manager.paytm.ws_cache is None.")
+                    return broadcaster, None
+                pipeline_ws_refs.append(("app.state.market_data_manager.paytm.ws_cache", ws_cache))
+
+        state_broker = _safe_inspect_attr(app_state, "broker")
+        if state_broker is not None:
+            broker_candidates.append(("app.state.broker", state_broker))
+
+    try:
+        from broker.broker_manager import BrokerManager
+        bm = getattr(BrokerManager, "_instance", None)
+        if bm is not None:
+            bm_broker = _safe_inspect_attr(bm, "active_broker")
+            if bm_broker is not None:
+                broker_candidates.append(("BrokerManager._instance.active_broker", bm_broker))
+    except Exception as e:
+        logger.debug(f"Could not inspect BrokerManager._instance for telemetry: {e}")
+
+    if len(broker_candidates) > 1:
+        b0_label, b0_obj = broker_candidates[0]
+        for b_label, b_obj in broker_candidates[1:]:
+            if b_obj is not b0_obj:
+                logger.warning(
+                    f"Freshness telemetry skipped: active broker identity mismatch "
+                    f"({b0_label} is not {b_label})."
+                )
+                return broadcaster, None
+
+    for b_label, broker_obj in broker_candidates:
+        b_ws = _safe_inspect_attr(broker_obj, "_ws_broadcast")
+        if b_ws is not None:
+            pipeline_ws_refs.append((f"{b_label}._ws_broadcast", b_ws))
+        b_prov = _safe_inspect_attr(broker_obj, "_data_provider")
+        if b_prov is not None and _has_explicit_attr(b_prov, "ws_cache"):
+            b_ws_cache = _safe_inspect_attr(b_prov, "ws_cache")
+            if b_ws_cache is None:
+                logger.warning(f"Freshness telemetry skipped: {b_label}._data_provider.ws_cache is None.")
+                return broadcaster, None
+            pipeline_ws_refs.append((f"{b_label}._data_provider.ws_cache", b_ws_cache))
+
+    # c. Verified explicit WebSocket references held by active MarketBroadcaster (if present)
+    for attr_name in ("ws_broadcast", "_ws_broadcast", "paytm_ws", "_pb"):
+        mb_ws = _safe_inspect_attr(broadcaster, attr_name)
+        if mb_ws is not None:
+            pipeline_ws_refs.append((f"{broadcaster_label}.{attr_name}", mb_ws))
+
+    # d. Existing PaytmLiveBroadcast._instance (never call get_instance())
+    try:
+        from market.paytm_websocket import PaytmLiveBroadcast
+        pb_singleton = getattr(PaytmLiveBroadcast, "_instance", None)
+    except Exception as e:
+        logger.warning(f"Freshness telemetry could not inspect PaytmLiveBroadcast._instance: {e}")
+        return broadcaster, None
+
+    # 3. Verify strict `is` object identity across all resolved references
+    if pipeline_ws_refs:
+        primary_label, primary_ws = pipeline_ws_refs[0]
+        for ref_label, ref_ws in pipeline_ws_refs[1:]:
+            if ref_ws is not primary_ws:
+                logger.warning(
+                    f"Freshness telemetry skipped: PaytmLiveBroadcast identity mismatch "
+                    f"({primary_label} is not {ref_label})."
+                )
+                return broadcaster, None
+
+        if pb_singleton is not None and pb_singleton is not primary_ws:
+            logger.warning(
+                f"Freshness telemetry skipped: PaytmLiveBroadcast._instance identity mismatch "
+                f"(PaytmLiveBroadcast._instance is not {primary_label})."
+            )
+            return broadcaster, None
+
+        cb_registered = _safe_inspect_attr(broadcaster, "_is_callback_registered")
+        pb_callbacks = _safe_inspect_attr(primary_ws, "callbacks")
+        if (
+            isinstance(broadcaster, MarketBroadcaster)
+            and cb_registered is True
+            and isinstance(pb_callbacks, (list, tuple, set))
+            and not _is_broadcaster_callback_in(pb_callbacks, broadcaster)
+        ):
+            logger.warning(
+                f"Freshness telemetry skipped: {broadcaster_label} callback is not registered on {primary_label}."
+            )
+            return broadcaster, None
+
+        return broadcaster, primary_ws
+
+    # No explicit pipeline WS reference from app.state / BrokerManager / broadcaster attributes;
+    # accept PaytmLiveBroadcast._instance ONLY when proven wired to the running broadcaster pipeline.
+    if pb_singleton is None:
+        logger.warning("Freshness telemetry skipped: no active PaytmLiveBroadcast runtime reference exists.")
+        return broadcaster, None
+
+    cb_registered = _safe_inspect_attr(broadcaster, "_is_callback_registered")
+    pb_callbacks = _safe_inspect_attr(pb_singleton, "callbacks")
+    if cb_registered is True and _is_broadcaster_callback_in(pb_callbacks, broadcaster):
+        return broadcaster, pb_singleton
+
+    logger.warning(
+        "Freshness telemetry skipped: PaytmLiveBroadcast._instance identity cannot be matched "
+        "to an active provider, broker, or running broadcaster pipeline."
+    )
+    return broadcaster, None
+
+_DEFAULT_TELEMETRY_POLL_INTERVAL = 0.5
+_DEFAULT_TELEMETRY_MAX_POLL_INTERVAL = 5.0
+_MIN_TELEMETRY_POLL_INTERVAL = 0.01
+_MAX_TELEMETRY_POLL_UPPER_LIMIT = 60.0
+
+def _parse_positive_finite_float(env_name: str, default: float) -> float:
+    """Parses a positive, finite float from env_name, returning default on invalid input."""
+    raw = os.getenv(env_name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+    except (ValueError, TypeError):
+        logger.warning(f"Invalid {env_name}={raw!r}; using default {default}s.")
+        return default
+    if not math.isfinite(val) or val <= 0.0:
+        logger.warning(f"Out-of-range {env_name}={raw!r}; using default {default}s.")
+        return default
+    return val
+
+def _resolve_telemetry_polling_config() -> Tuple[float, float]:
+    """
+    Resolves (initial_interval, max_interval) for the telemetry watcher with safe
+    defaults, positive floor (_MIN_TELEMETRY_POLL_INTERVAL), upper ceiling
+    (_MAX_TELEMETRY_POLL_UPPER_LIMIT), and max_interval >= initial_interval.
+    """
+    initial = _parse_positive_finite_float(
+        "FRESHNESS_TELEMETRY_POLL_INTERVAL", _DEFAULT_TELEMETRY_POLL_INTERVAL
+    )
+    maximum = _parse_positive_finite_float(
+        "FRESHNESS_TELEMETRY_MAX_POLL_INTERVAL", _DEFAULT_TELEMETRY_MAX_POLL_INTERVAL
+    )
+    initial = max(_MIN_TELEMETRY_POLL_INTERVAL, min(initial, _MAX_TELEMETRY_POLL_UPPER_LIMIT))
+    maximum = max(_MIN_TELEMETRY_POLL_INTERVAL, min(maximum, _MAX_TELEMETRY_POLL_UPPER_LIMIT))
+    if maximum < initial:
+        maximum = initial
+    return initial, maximum
+
+async def _telemetry_watcher_loop() -> None:
+    """
+    Single-flight background watcher that polls with capped backoff for late-initialized
+    PaytmLiveBroadcast / provider identity when MarketBroadcaster is already running.
+    Exits immediately when:
+      - FreshnessTelemetryWorker is successfully started
+      - MarketBroadcaster stops running or is shut down
+      - FRESHNESS_TELEMETRY_ENABLED is false
+      - Task is cancelled
+    """
+    initial_interval, max_interval = _resolve_telemetry_polling_config()
+    backoff_multiplier = 1.5
+    interval = initial_interval
+
+    try:
+        while True:
+            # Check feature flag
+            if not _is_freshness_telemetry_enabled():
+                logger.info("Freshness telemetry disabled; exiting late-attachment watcher.")
+                break
+
+            # Check if worker is already active
+            if telemetry_worker is not None:
+                current_state = getattr(telemetry_worker, "state", None)
+                if current_state in ("HEALTHY", "DEGRADED", "STARTING"):
+                    logger.info("FreshnessTelemetryWorker is active; exiting late-attachment watcher.")
+                    break
+
+            # Check if broadcaster is still running
+            if not _is_broadcaster_running():
+                logger.info("MarketBroadcaster is not running; exiting late-attachment watcher.")
+                break
+
+            # Non-busy capped backoff wait
+            await asyncio.sleep(interval)
+            interval = min(interval * backoff_multiplier, max_interval)
+
+            # Re-check flag and broadcaster after sleep
+            if not _is_freshness_telemetry_enabled() or not _is_broadcaster_running():
+                break
+
+            # Attempt attachment
+            started = await _maybe_start_freshness_telemetry()
+            if started:
+                logger.info("FreshnessTelemetryWorker successfully started by late-attachment watcher.")
+                break
+    except asyncio.CancelledError:
+        logger.debug("Telemetry late-attachment watcher cancelled.")
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error in telemetry late-attachment watcher: {e}", exc_info=True)
+    finally:
+        global _telemetry_watcher_task
+        if _telemetry_watcher_task is asyncio.current_task():
+            _telemetry_watcher_task = None
+
+async def _maybe_start_freshness_telemetry() -> bool:
+    """
+    Idempotently starts FreshnessTelemetryWorker attached exclusively to exact
+    already-active runtime MarketBroadcaster and PaytmLiveBroadcast instances.
+    If MarketBroadcaster is running but PaytmLiveBroadcast/provider is not yet
+    available, spawns a single-flight background watcher to achieve eventual attachment.
+    Returns immediately when FRESHNESS_TELEMETRY_ENABLED is false.
+    """
+    if not _is_freshness_telemetry_enabled():
+        return False
+
+    global telemetry_worker, _freshness_telemetry_worker, _telemetry_watcher_task
+    lock = _get_telemetry_startup_lock()
+    async with lock:
+        if not _is_freshness_telemetry_enabled():
+            return False
+
+        if telemetry_worker is not None:
+            current_state = getattr(telemetry_worker, "state", None)
+            if current_state in ("HEALTHY", "DEGRADED", "STARTING"):
+                logger.info("FreshnessTelemetryWorker is already running; skipping duplicate startup.")
+                return True
+
+            logger.warning(
+                f"Existing FreshnessTelemetryWorker in state '{current_state}'; "
+                "stopping and cleaning up before retrying."
+            )
+            try:
+                await telemetry_worker.stop()
+            except Exception as cleanup_err:
+                logger.error(
+                    f"Failed stopping previous FreshnessTelemetryWorker during recovery; "
+                    f"aborting replacement startup: {cleanup_err}",
+                    exc_info=True,
+                )
+                return False
+
+            telemetry_worker = None
+            _freshness_telemetry_worker = None
+            if hasattr(app, "state"):
+                app.state.freshness_telemetry_worker = None
+
+        try:
+            broadcaster, ws_broadcast = _resolve_telemetry_runtime_references()
+            if broadcaster is None:
+                # No active running broadcaster exists; do not start worker or watcher
+                return False
+
+            if ws_broadcast is None:
+                # Active running broadcaster exists, but matching PaytmLiveBroadcast is not yet available.
+                # Start single-flight watcher if not already running on current loop.
+                running_loop = asyncio.get_running_loop()
+                watcher_running = (
+                    _telemetry_watcher_task is not None
+                    and not _telemetry_watcher_task.done()
+                    and getattr(_telemetry_watcher_task, "get_loop", lambda: None)() is running_loop
+                )
+                if not watcher_running:
+                    _telemetry_watcher_task = asyncio.create_task(
+                        _telemetry_watcher_loop(),
+                        name="telemetry_late_attachment_watcher",
+                    )
+                    logger.info("Spawned late-attachment watcher task for FreshnessTelemetryWorker.")
+                return False
+
+            # Matching runtime references available!
+            # If watcher is running from a background task (not current task), cancel it
+            if (
+                _telemetry_watcher_task is not None
+                and not _telemetry_watcher_task.done()
+                and _telemetry_watcher_task is not asyncio.current_task()
+            ):
+                _telemetry_watcher_task.cancel()
+                _telemetry_watcher_task = None
+
+            db_path = os.getenv("FRESHNESS_TELEMETRY_DB_PATH", "data/freshness_telemetry.db")
+            from ops.monitoring.freshness_telemetry_worker import FreshnessTelemetryWorker
+            worker = FreshnessTelemetryWorker(
+                broadcaster=broadcaster,
+                ws_broadcast=ws_broadcast,
+                db_path=db_path,
+            )
+            started = await worker.start()
+            if started:
+                telemetry_worker = worker
+                _freshness_telemetry_worker = worker
+                if hasattr(app, "state"):
+                    app.state.freshness_telemetry_worker = worker
+                logger.info("FreshnessTelemetryWorker started successfully.")
+                return True
+
+            logger.warning("FreshnessTelemetryWorker failed to start cleanly.")
+            return False
+        except Exception as e:
+            logger.error(f"Error initializing FreshnessTelemetryWorker during deferred startup: {e}", exc_info=True)
+            return False
+
 @app.on_event("startup")
 async def startup_event():
     logger.info("Server booted successfully. Mobile API ready.")
+    # 3. Freshness Telemetry Worker (Disabled by default via FRESHNESS_TELEMETRY_ENABLED)
+    await _maybe_start_freshness_telemetry()
     threading.Thread(target=_delayed_startup_scan, daemon=True).start()
     # 5. Intraday Scanner Scheduler (Disabled by default via INTRADAY_SCHEDULER_ENABLED)
     _maybe_start_intraday_scheduler()
@@ -1982,6 +2436,69 @@ async def startup_event():
 async def shutdown_event():
     # 0.1 Gracefully stop Intraday Scanner Scheduler if running
     _stop_intraday_scheduler()
+    # 0A. Cleanly cancel and await late-attachment watcher task if running
+    global _telemetry_watcher_task
+    if _telemetry_watcher_task is not None and not _telemetry_watcher_task.done():
+        try:
+            running_loop = asyncio.get_running_loop()
+            if getattr(_telemetry_watcher_task, "get_loop", lambda: None)() is running_loop:
+                logger.info("Cancelling telemetry watcher task during shutdown...")
+                _telemetry_watcher_task.cancel()
+                await _telemetry_watcher_task
+        except (asyncio.CancelledError, Exception) as e:
+            logger.debug(f"Telemetry watcher task cancelled cleanly during shutdown: {e}")
+        finally:
+            _telemetry_watcher_task = None
+
+    # 0B. Cleanly stop FreshnessTelemetryWorker if running
+    global telemetry_worker, _freshness_telemetry_worker
+    if telemetry_worker is not None:
+        try:
+            logger.info("Stopping FreshnessTelemetryWorker during shutdown...")
+            await telemetry_worker.stop()
+            logger.info("FreshnessTelemetryWorker stopped cleanly during shutdown.")
+        except Exception as e:
+            logger.error(f"Error stopping FreshnessTelemetryWorker during shutdown (continuing cleanup): {e}", exc_info=True)
+        finally:
+            telemetry_worker = None
+            _freshness_telemetry_worker = None
+            if hasattr(app, "state"):
+                app.state.freshness_telemetry_worker = None
+
+    # 1. Stop MarketBroadcaster (async)
+    broadcaster = None
+    try:
+        from market.stream_manager import MarketBroadcaster
+        broadcaster = getattr(MarketBroadcaster, "_instance", None)
+        if broadcaster is not None:
+            await broadcaster.stop()
+            logger.info("MarketBroadcaster stopped cleanly during shutdown.")
+        else:
+            logger.debug("MarketBroadcaster instance was not initialized; skipping stop.")
+    except Exception as e:
+        logger.error(f"Error stopping MarketBroadcaster during shutdown (continuing cleanup): {e}", exc_info=True)
+
+    # 2. Cleanly disconnect PaytmLiveBroadcast without blocking event loop
+    try:
+        from market.paytm_websocket import PaytmLiveBroadcast
+        pb = getattr(PaytmLiveBroadcast, "_instance", None)
+        if pb is not None:
+            # Defensive unregistration of broadcaster callback if broadcaster existed
+            if broadcaster is not None and hasattr(broadcaster, "on_broker_tick"):
+                try:
+                    pb.remove_callback(broadcaster.on_broker_tick)
+                except Exception:
+                    pass
+
+            await asyncio.to_thread(pb.disconnect)
+            logger.info("PaytmLiveBroadcast disconnected cleanly during shutdown.")
+        else:
+            logger.debug("PaytmLiveBroadcast instance was not initialized; skipping disconnect.")
+    except Exception as e:
+        logger.error(f"Error disconnecting PaytmLiveBroadcast during shutdown: {e}", exc_info=True)
+
+    logger.info("Graceful shutdown of market streaming resources complete.")
+
 
 
 def _normalize_scanner_response(
@@ -5531,6 +6048,425 @@ async def get_stream_status():
     except Exception as e:
         logger.error(f"Error fetching stream status: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+# -------------------------------------------------------------------------
+# Real-Time WebSocket Market Stream Endpoint (STEP 224-B)
+# -------------------------------------------------------------------------
+
+_DEFAULT_WS_MAX_MESSAGE_BYTES = 16 * 1024  # 16 KiB
+_MIN_WS_MAX_MESSAGE_BYTES = 1024           # 1 KiB
+_MAX_WS_MAX_MESSAGE_BYTES = 1024 * 1024    # 1 MiB
+
+_DEFAULT_WS_MAX_CONNECTIONS = 100
+_MIN_WS_MAX_CONNECTIONS = 1
+_MAX_WS_MAX_CONNECTIONS = 10000
+
+_ws_conn_lock = threading.Lock()
+_ws_active_connections: int = 0
+
+
+def _get_ws_max_message_bytes() -> int:
+    """Resolves bounded WS_MAX_MESSAGE_BYTES in [1 KiB, 1 MiB], defaulting to 16 KiB."""
+    raw = os.getenv("WS_MAX_MESSAGE_BYTES")
+    if raw is None or not raw.strip():
+        return _DEFAULT_WS_MAX_MESSAGE_BYTES
+    try:
+        val = int(raw.strip())
+    except (ValueError, TypeError):
+        logger.warning("Invalid WS_MAX_MESSAGE_BYTES configuration; using default 16384 bytes.")
+        return _DEFAULT_WS_MAX_MESSAGE_BYTES
+    if val < _MIN_WS_MAX_MESSAGE_BYTES or val > _MAX_WS_MAX_MESSAGE_BYTES:
+        logger.warning("Out-of-range WS_MAX_MESSAGE_BYTES configuration; using default 16384 bytes.")
+        return _DEFAULT_WS_MAX_MESSAGE_BYTES
+    return val
+
+
+def _get_ws_max_connections() -> int:
+    """Resolves bounded WS_MAX_CONNECTIONS in [1, 10000], defaulting to 100 per process."""
+    raw = os.getenv("WS_MAX_CONNECTIONS")
+    if raw is None or not raw.strip():
+        return _DEFAULT_WS_MAX_CONNECTIONS
+    try:
+        val = int(raw.strip())
+    except (ValueError, TypeError):
+        logger.warning("Invalid WS_MAX_CONNECTIONS configuration; using default 100.")
+        return _DEFAULT_WS_MAX_CONNECTIONS
+    if val < _MIN_WS_MAX_CONNECTIONS or val > _MAX_WS_MAX_CONNECTIONS:
+        logger.warning("Out-of-range WS_MAX_CONNECTIONS configuration; using default 100.")
+        return _DEFAULT_WS_MAX_CONNECTIONS
+    return val
+
+
+def _try_reserve_ws_connection_slot() -> bool:
+    """Atomically reserves a per-process WebSocket connection slot if under WS_MAX_CONNECTIONS."""
+    global _ws_active_connections
+    max_conns = _get_ws_max_connections()
+    with _ws_conn_lock:
+        if _ws_active_connections >= max_conns:
+            return False
+        _ws_active_connections += 1
+        return True
+
+
+def _release_ws_connection_slot() -> None:
+    """Atomically releases one per-process WebSocket connection slot without underflow."""
+    global _ws_active_connections
+    with _ws_conn_lock:
+        if _ws_active_connections > 0:
+            _ws_active_connections -= 1
+
+
+def _get_ws_active_connections() -> int:
+    """Returns the current per-process active WebSocket connection count."""
+    with _ws_conn_lock:
+        return _ws_active_connections
+
+
+def _normalize_ws_origin(raw_origin: str) -> Optional[str]:
+    """
+    Strictly normalizes and validates an HTTP/HTTPS Origin value.
+    Rejects wildcards, 'null', whitespace, credentials, paths, queries, fragments,
+    and non-HTTP(S) schemes.
+    """
+    if not isinstance(raw_origin, str):
+        return None
+    candidate = raw_origin.strip()
+    if not candidate or candidate == "*" or candidate.lower() == "null":
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in candidate):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    if not parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path != "" or parsed.query != "" or parsed.fragment != "":
+        return None
+    hostname = parsed.hostname
+    if not hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host_lower = hostname.lower()
+    if ":" in host_lower and not host_lower.startswith("["):
+        host_fmt = f"[{host_lower}]"
+    else:
+        host_fmt = host_lower
+    is_default_port = (
+        port is None
+        or (scheme == "http" and port == 80)
+        or (scheme == "https" and port == 443)
+    )
+    if is_default_port:
+        return f"{scheme}://{host_fmt}"
+    return f"{scheme}://{host_fmt}:{port}"
+
+
+def _get_ws_allowed_origins() -> set:
+    """Parses ALLOWED_ORIGINS into a set of strictly normalized HTTP/HTTPS origins (ignoring '*')."""
+    raw = os.getenv("ALLOWED_ORIGINS", "").strip()
+    if not raw:
+        return set()
+    allowed = set()
+    for entry in raw.split(","):
+        norm = _normalize_ws_origin(entry)
+        if norm is not None:
+            allowed.add(norm)
+    return allowed
+
+
+def _validate_ws_origin(websocket: WebSocket) -> bool:
+    """
+    Validates WebSocket Origin header against ALLOWED_ORIGINS:
+    - Rejects duplicate Origin headers.
+    - Allows missing Origin only so authenticated non-browser clients remain supported
+      (caller still enforces _validate_ws_trading_auth).
+    - Rejects 'null', malformed origins, wildcards, and unlisted origins.
+    """
+    origin_headers = websocket.headers.getlist("origin")
+    if len(origin_headers) > 1:
+        logger.warning("WebSocket origin rejected: duplicate Origin headers supplied.")
+        return False
+    if not origin_headers:
+        return True
+    norm_origin = _normalize_ws_origin(origin_headers[0])
+    if norm_origin is None:
+        logger.warning("WebSocket origin rejected: invalid or null Origin header.")
+        return False
+    allowed = _get_ws_allowed_origins()
+    if norm_origin not in allowed:
+        logger.warning("WebSocket origin rejected: Origin not in ALLOWED_ORIGINS allowlist.")
+        return False
+    return True
+
+
+def _validate_ws_trading_auth(websocket: WebSocket) -> bool:
+    """
+    Validates trading API key authentication for WebSocket connections.
+    Enforces Category 4 security contract:
+    - Rejects duplicate credential headers.
+    - Rejects Admin token supplied as authentication.
+    - Rejects credentials provided via query parameters (headers only).
+    - Uses constant-time comparison against RADAR_API_KEY.
+    - Fails closed: returns False on any missing or invalid credential.
+    """
+    # Rule 6: Duplicate header check
+    if (len(websocket.headers.getlist("x-api-key")) > 1 or 
+        len(websocket.headers.getlist("authorization")) > 1 or 
+        len(websocket.headers.getlist("x-admin-token")) > 1):
+        logger.warning("WebSocket auth rejected: ambiguous duplicate credential headers supplied.")
+        return False
+
+    # Rule 5: Admin Token supplied as auth -> Strictly prohibited on market streaming
+    x_admin_token_raw = websocket.headers.get("x-admin-token")
+    if x_admin_token_raw is not None and x_admin_token_raw.strip():
+        logger.warning("WebSocket auth rejected: Admin Token is not permitted for market streaming.")
+        return False
+
+    server_key = os.getenv("RADAR_API_KEY")
+    if not server_key or not server_key.strip():
+        logger.error("WebSocket auth rejected: RADAR_API_KEY is not configured on server.")
+        return False
+
+    server_admin = os.getenv("RADAR_ADMIN_TOKEN") or os.getenv("ADMIN_API_KEY")
+    server_key_bytes = server_key.strip().encode("utf-8")
+
+    x_api_key_raw = websocket.headers.get("x-api-key")
+    auth_header_raw = websocket.headers.get("authorization")
+
+    # Step 1: Inspect Authorization Bearer syntax if present
+    auth_bearer_token: Optional[str] = None
+    if auth_header_raw is not None:
+        auth_header_str = auth_header_raw.strip()
+        if not auth_header_str:
+            logger.warning("WebSocket auth rejected: empty Authorization header.")
+            return False
+        parts = auth_header_str.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            logger.warning("WebSocket auth rejected: malformed Authorization header; expected 'Bearer <token>'.")
+            return False
+        auth_bearer_token = parts[1].strip()
+
+        # Rule 5: If Bearer matches Admin token, reject!
+        if server_admin and server_admin.strip():
+            if secrets.compare_digest(auth_bearer_token.encode("utf-8"), server_admin.strip().encode("utf-8")):
+                logger.warning("WebSocket auth rejected: Bearer matches Admin token; Admin tokens prohibited on market stream.")
+                return False
+
+    # Step 2: Inspect X-Api-Key if present
+    x_api_key: Optional[str] = None
+    if x_api_key_raw is not None:
+        val = x_api_key_raw.strip()
+        if not val:
+            logger.warning("WebSocket auth rejected: empty X-Api-Key header.")
+            return False
+        x_api_key = val
+
+    # Must provide either X-Api-Key or Authorization Bearer
+    if x_api_key is None and auth_bearer_token is None:
+        logger.warning("WebSocket auth rejected: no trading credentials provided in headers.")
+        return False
+
+    # Validate X-Api-Key if provided
+    if x_api_key is not None:
+        if not secrets.compare_digest(x_api_key.encode("utf-8"), server_key_bytes):
+            logger.warning("WebSocket auth rejected: invalid X-Api-Key.")
+            return False
+
+    # Validate Authorization Bearer if provided
+    if auth_bearer_token is not None:
+        if not secrets.compare_digest(auth_bearer_token.encode("utf-8"), server_key_bytes):
+            logger.warning("WebSocket auth rejected: invalid Authorization Bearer trading key.")
+            return False
+
+    return True
+
+
+@v1_router.websocket("/ws")
+@app.websocket("/ws/v1")
+async def websocket_market_stream(websocket: WebSocket):
+    """
+    Real-Time WebSocket Market Data Streaming Endpoint.
+    
+    Paths:
+    - /api/v1/ws (mounted on v1_router)
+    - /ws/v1 (mounted on app root for backward-compatibility)
+
+    Authentication:
+    - Category 4 Trading API Key (X-Api-Key or Authorization: Bearer).
+    - Validated BEFORE accepting connection.
+    - Admin token strictly rejected.
+
+    Message Protocol:
+    - Inbound: {"action": "subscribe", "topics": ["RELIANCE", ...]}
+    - Inbound: {"action": "unsubscribe", "topics": ["RELIANCE", ...]}
+    - Inbound: {"action": "ping"}
+    - Outbound: Standardized LiveEventModel ticks and pong/status events.
+    """
+    # Rule 9: Validate Origin and trading authentication before reserving slot,
+    # starting broadcaster, registering client, or accepting connection.
+    if not _validate_ws_origin(websocket) or not _validate_ws_trading_auth(websocket):
+        await websocket.close(
+            code=status.WS_1008_POLICY_VIOLATION,
+            reason="Unauthorized: Valid Trading API key and allowed Origin required"
+        )
+        return
+
+    if not _try_reserve_ws_connection_slot():
+        logger.warning("WebSocket connection rejected: maximum concurrent connections reached.")
+        await websocket.close(
+            code=status.WS_1013_TRY_AGAIN_LATER,
+            reason="Server WebSocket connection capacity reached"
+        )
+        return
+
+    slot_released = False
+    broadcaster = None
+    client_id = None
+    client_registered = False
+    max_msg_bytes = _get_ws_max_message_bytes()
+
+    try:
+        await websocket.accept()
+
+        from market.stream_manager import MarketBroadcaster
+        broadcaster = MarketBroadcaster.get_instance()
+        broadcaster.start()
+        if getattr(broadcaster, "is_running", False) is True:
+            await _maybe_start_freshness_telemetry()
+
+        client_id = f"client_{uuid.uuid4().hex[:12]}"
+        client_queue = await broadcaster.register_client(client_id)
+        client_registered = True
+
+        # Send initial connection confirmation
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await websocket.send_json({
+            "event_type": "connected",
+            "client_id": client_id,
+            "message": "Connected to RAHUUL_RADAR Real-Time Market Stream",
+            "timestamp": now_iso
+        })
+
+        async def send_loop():
+            try:
+                while True:
+                    event = await client_queue.get()
+                    client_queue.task_done()
+                    await websocket.send_json(event)
+            except (WebSocketDisconnect, asyncio.CancelledError):
+                pass
+            except Exception as err:
+                logger.debug(f"WebSocket client {client_id} send loop terminated: {err}")
+
+        async def receive_loop():
+            try:
+                while True:
+                    raw_msg = await websocket.receive_text()
+                    msg_bytes = len(raw_msg.encode("utf-8"))
+                    if msg_bytes > max_msg_bytes:
+                        logger.warning(
+                            f"WebSocket client {client_id} disconnected: inbound message size "
+                            f"{msg_bytes} bytes exceeds limit {max_msg_bytes} bytes."
+                        )
+                        try:
+                            await websocket.close(
+                                code=status.WS_1009_MESSAGE_TOO_BIG,
+                                reason="Message exceeds maximum allowed size"
+                            )
+                        except Exception:
+                            pass
+                        return
+
+                    try:
+                        payload = json.loads(raw_msg)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        await websocket.send_json({"event_type": "error", "message": "Malformed JSON payload"})
+                        continue
+
+                    if not isinstance(payload, dict):
+                        await websocket.send_json({"event_type": "error", "message": "JSON payload must be an object"})
+                        continue
+
+                    action = str(payload.get("action") or "").strip().lower()
+
+                    if action == "ping":
+                        await websocket.send_json({
+                            "event_type": "pong",
+                            "timestamp": datetime.now(timezone.utc).isoformat()
+                        })
+                    elif action == "subscribe":
+                        raw_topics = payload.get("topics", payload.get("topic", []))
+                        if isinstance(raw_topics, str):
+                            raw_topics = [raw_topics]
+                        if not isinstance(raw_topics, list):
+                            await websocket.send_json({"event_type": "error", "message": "'topics' must be a list"})
+                            continue
+                        valid_topics = [str(t).strip() for t in raw_topics if str(t).strip() and len(str(t)) <= 50][:100]
+                        if valid_topics:
+                            subs = await broadcaster.subscribe_topics(client_id, valid_topics)
+                            await websocket.send_json({"event_type": "subscribed", "topics": subs})
+                        else:
+                            await websocket.send_json({"event_type": "error", "message": "No valid topics provided for subscription"})
+                    elif action == "unsubscribe":
+                        raw_topics = payload.get("topics", payload.get("topic", []))
+                        if isinstance(raw_topics, str):
+                            raw_topics = [raw_topics]
+                        if not isinstance(raw_topics, list):
+                            await websocket.send_json({"event_type": "error", "message": "'topics' must be a list"})
+                            continue
+                        valid_topics = [str(t).strip() for t in raw_topics if str(t).strip() and len(str(t)) <= 50][:100]
+                        if valid_topics:
+                            unsubs = await broadcaster.unsubscribe_topics(client_id, valid_topics)
+                            await websocket.send_json({"event_type": "unsubscribed", "topics": unsubs})
+                        else:
+                            await websocket.send_json({"event_type": "error", "message": "No valid topics provided for unsubscription"})
+                    else:
+                        await websocket.send_json({
+                            "event_type": "error",
+                            "message": f"Unknown action: '{action}'. Allowed actions: ping, subscribe, unsubscribe"
+                        })
+            except (WebSocketDisconnect, asyncio.CancelledError):
+                pass
+            except Exception as err:
+                logger.debug(f"WebSocket client {client_id} receive loop terminated: {err}")
+
+        send_task = asyncio.create_task(send_loop())
+        recv_task = asyncio.create_task(receive_loop())
+
+        done, pending = await asyncio.wait(
+            [send_task, recv_task],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+    finally:
+        # Rule 11: Ensure disconnect and exception paths always unregister client,
+        # release connection slot once, and close socket cleanly.
+        if client_registered and broadcaster is not None and client_id is not None:
+            try:
+                await broadcaster.unregister_client(client_id)
+            except Exception:
+                pass
+        if not slot_released:
+            _release_ws_connection_slot()
+            slot_released = True
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+        if client_id is not None:
+            logger.info(f"WebSocket client {client_id} disconnected cleanly.")
 
 # Interactive Watchlists & Multi-Timeframe Endpoints (SPRINT-278)
 @v1_router.get("/watchlists", tags=["Watchlists"])
