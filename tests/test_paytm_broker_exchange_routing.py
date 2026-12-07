@@ -30,6 +30,13 @@ class TestPaytmBrokerExchangeRouting(unittest.TestCase):
     """Validates explicit NSE/BSE exchange routing and backward compatibility in PaytmBroker.place_order()."""
 
     def setUp(self):
+        env_patch = patch.dict(os.environ, {
+            "PAYTM_API_KEY": "synthetic_test_paytm_key",
+            "PAYTM_API_SECRET": "synthetic_test_paytm_secret",
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
         self.broker = PaytmBroker()
         self.broker.is_connected = True
         self.broker._headers = {"x-jwt-token": "test-token", "Content-Type": "application/json"}

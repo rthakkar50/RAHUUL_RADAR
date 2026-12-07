@@ -1315,19 +1315,139 @@ class PaytmBroker(BaseBroker):
         except Exception as e:
             raise OrderPlacementError(f"Paytm cancel order failed: {e}")
 
-    def square_off(self, symbol: str) -> bool:
+    def square_off(
+        self,
+        symbol: str,
+        exchange: Optional[str] = None,
+        product: Optional[str] = None,
+    ) -> bool:
         if not self.is_connected:
             raise BrokerAuthError("Square off blocked: Paytm Money is disconnected.")
-        
-        self.logger.info(f"Executing live square off for symbol: {symbol}")
-        positions = self.get_positions()
-        pos = next((p for p in positions if p.symbol == symbol), None)
-        if pos and pos.qty != 0:
-            opp_txn = "SELL" if pos.qty > 0 else "BUY"
-            # Place exit order
-            self.place_order(symbol, abs(pos.qty), OrderType.MARKET, action=opp_txn)
-            return True
-        return True
+
+        raw_sym = str(symbol or "").strip().upper()
+        if not raw_sym:
+            self.logger.error("Square off rejected: empty symbol.")
+            return False
+
+        req_exchange = "NSE" if raw_sym.endswith(".NS") else ("BSE" if raw_sym.endswith(".BO") else None)
+        clean_req_sym = raw_sym.replace(".NS", "").replace(".BO", "")
+        if not clean_req_sym:
+            self.logger.error(f"Square off rejected: invalid symbol {symbol!r}.")
+            return False
+
+        explicit_exchange: Optional[str] = None
+        if exchange is not None:
+            if not isinstance(exchange, str) or not exchange.strip():
+                self.logger.error(f"Square off rejected for {symbol}: invalid exchange filter {exchange!r}.")
+                return False
+            explicit_exchange = exchange.strip().upper()
+            if explicit_exchange not in ("NSE", "BSE"):
+                self.logger.error(f"Square off rejected for {symbol}: unsupported exchange {exchange!r}.")
+                return False
+            if req_exchange and req_exchange != explicit_exchange:
+                self.logger.error(
+                    f"Square off rejected for {symbol}: symbol suffix '{req_exchange}' conflicts with exchange '{explicit_exchange}'."
+                )
+                return False
+        filter_exchange = explicit_exchange or req_exchange
+
+        filter_product: Optional[str] = None
+        if product is not None:
+            if not isinstance(product, str) or not product.strip():
+                self.logger.error(f"Square off rejected for {symbol}: invalid product filter {product!r}.")
+                return False
+            raw_filter_prod = product.strip().upper()
+            if raw_filter_prod in ("I", "INTRADAY"):
+                filter_product = "I"
+            elif raw_filter_prod in ("C", "DELIVERY"):
+                filter_product = "C"
+            else:
+                self.logger.error(f"Square off rejected for {symbol}: unsupported product filter {product!r}.")
+                return False
+
+        self.logger.info(f"Executing guarded protective square off for symbol: {symbol}")
+        positions = self.get_positions() or []
+
+        matches = []
+        for p in positions:
+            p_raw = str(getattr(p, "symbol", "") or "").strip().upper()
+            p_clean = p_raw.replace(".NS", "").replace(".BO", "")
+            if p_clean != clean_req_sym:
+                continue
+            p_exch = str(getattr(p, "exchange", "") or "").strip().upper()
+            if filter_exchange and p_exch != filter_exchange:
+                continue
+            p_raw_prod = str(getattr(p, "product", "") or "").strip().upper()
+            p_prod = "I" if p_raw_prod in ("I", "INTRADAY") else ("C" if p_raw_prod in ("C", "DELIVERY") else "")
+            if filter_product and p_prod != filter_product:
+                continue
+            matches.append(p)
+
+        if not matches:
+            self.logger.warning(f"Square off aborted: no open position found for {symbol}.")
+            return False
+
+        if len(matches) > 1:
+            self.logger.error(
+                f"Square off rejected for {symbol}: ambiguous match ({len(matches)} positions found; "
+                "specify unique exchange and product)."
+            )
+            return False
+
+        pos = matches[0]
+        raw_qty = getattr(pos, "qty", 0)
+        if raw_qty is None or isinstance(raw_qty, bool):
+            self.logger.error(f"Square off rejected for {symbol}: invalid position qty {raw_qty!r}.")
+            return False
+        try:
+            pos_qty = int(raw_qty)
+        except (ValueError, TypeError):
+            self.logger.error(f"Square off rejected for {symbol}: non-integer position qty {raw_qty!r}.")
+            return False
+
+        if pos_qty <= 0:
+            if pos_qty < 0:
+                self.logger.error(
+                    f"Square off rejected for {symbol}: short position (qty={pos_qty}) is unsupported by protective SELL exit."
+                )
+            else:
+                self.logger.warning(f"Square off aborted: zero open quantity for {symbol}.")
+            return False
+
+        raw_prod = str(getattr(pos, "product", "") or "").strip().upper()
+        if raw_prod in ("I", "INTRADAY"):
+            norm_product = "I"
+        elif raw_prod in ("C", "DELIVERY"):
+            norm_product = "C"
+        else:
+            self.logger.error(f"Square off rejected for {symbol}: missing or unsupported product metadata ({raw_prod!r}).")
+            return False
+
+        pos_exch = str(getattr(pos, "exchange", "") or "").strip().upper()
+        if pos_exch not in ("NSE", "BSE"):
+            self.logger.error(f"Square off rejected for {symbol}: missing or unsupported exchange metadata ({pos_exch!r}).")
+            return False
+        if filter_exchange and pos_exch != filter_exchange:
+            self.logger.error(
+                f"Square off rejected for {symbol}: requested exchange '{filter_exchange}' does not match position exchange '{pos_exch}'."
+            )
+            return False
+
+        try:
+            from core.paytm_order_engine import PaytmOrderEngine
+            order_engine = PaytmOrderEngine(broker=self)
+            res = order_engine.execute_protective_exit(
+                symbol=clean_req_sym,
+                quantity=pos_qty,
+                order_type_str="MARKET",
+                price=0.0,
+                product=norm_product,
+                exchange=pos_exch,
+            )
+            return bool(isinstance(res, dict) and res.get("success") is True and res.get("status") == "SUBMITTED")
+        except Exception as e:
+            self.logger.error(f"Guarded square_off failed for {symbol}: {e}")
+            return False
 
     # -------------------------------------------------------------------------
     # 15. Market LTP & Symbol Search
