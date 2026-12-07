@@ -20,6 +20,9 @@ class TelegramBot:
         cls._recent_messages.clear()
 
     def _send(self, token: str, chat_id: str, message: str, dedupe_key: str = None) -> bool:
+        from core.telegram_service import TelegramService
+        if not TelegramService.is_outbound_enabled():
+            return False
         if not token or not chat_id:
             logger.warning("Telegram token or chat_id missing in _send. Skipping.")
             return False

@@ -17,6 +17,9 @@ class TelegramChannel(BaseChannel):
         cls._recent_alerts.clear()
         
     def send(self, event: AlertEvent):
+        from core.telegram_service import TelegramService
+        if not TelegramService.is_outbound_enabled():
+            return
         if not self.bot_token or not self.chat_id:
             print("Telegram channel not configured. Skipping.")
             return
