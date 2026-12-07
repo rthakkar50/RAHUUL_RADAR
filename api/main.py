@@ -748,6 +748,486 @@ SCANNER_BUY_SIGNALS = frozenset({"BUY", "STRONG_BUY", "INSTITUTIONAL_BUY"})
 SCANNER_SELL_SIGNALS = frozenset({"SELL", "STRONG_SELL", "INSTITUTIONAL_SELL", "EARLY SELL"})
 SCANNER_WATCH_SIGNALS = frozenset({"WATCH", "READY"})
 
+_WS_ACTIONABLE_SCANNER_SIGNALS = frozenset({
+    "BUY",
+    "SELL",
+    "STRONG_BUY",
+    "STRONG BUY",
+    "STRONG_SELL",
+    "STRONG SELL",
+    "INSTITUTIONAL_BUY",
+    "INSTITUTIONAL_SELL",
+})
+
+
+def _extract_finite_float(value: Any) -> Optional[float]:
+    """Converts value to a finite float if valid, otherwise returns None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _extract_risk_reward(item: Dict[str, Any]) -> Optional[float]:
+    """Parses Risk Reward / RR / risk_reward (supports '1:2.5' strings) into a finite float or None."""
+    raw_rr = item.get("Risk Reward")
+    if raw_rr is None:
+        raw_rr = item.get("RR")
+    if raw_rr is None:
+        raw_rr = item.get("risk_reward")
+    if raw_rr is None or isinstance(raw_rr, bool):
+        return None
+    if isinstance(raw_rr, str):
+        cleaned = raw_rr.strip()
+        if not cleaned:
+            return None
+        if cleaned.startswith("1:"):
+            cleaned = cleaned[2:].replace("+", "").strip()
+        return _extract_finite_float(cleaned)
+    return _extract_finite_float(raw_rr)
+
+
+def _resolve_stable_signal_timestamp(
+    item: Dict[str, Any],
+    latest_candle_timestamp: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Resolves a deterministic timestamp for event_id in strict priority order:
+    1. Signal-level candle timestamp
+    2. Completed scan latest_candle_timestamp
+    3. Existing stable signal Timestamp / timestamp
+    Returns None if no stable timestamp is available (never fabricates now()).
+    """
+    candidates = (
+        item.get("candle_timestamp"),
+        item.get("latest_candle_timestamp"),
+        item.get("Candle Timestamp"),
+        latest_candle_timestamp,
+        item.get("Timestamp"),
+        item.get("timestamp"),
+    )
+    for cand in candidates:
+        if isinstance(cand, str):
+            stripped = cand.strip()
+            if stripped:
+                return stripped
+        elif cand is not None and not isinstance(cand, bool):
+            text = str(cand).strip()
+            if text:
+                return text
+    return None
+
+
+_INTRADAY_TIMEFRAME_MAX_AGE_SECONDS: Dict[str, float] = {
+    "5m": 900.0,
+    "5min": 900.0,
+    "5minute": 900.0,
+    "5": 900.0,
+    "15m": 1800.0,
+    "15min": 1800.0,
+    "15minute": 1800.0,
+    "15": 1800.0,
+}
+
+_INTRADAY_TIMEFRAME_INTERVAL_SECONDS: Dict[str, float] = {
+    "5m": 300.0,
+    "5min": 300.0,
+    "5minute": 300.0,
+    "5": 300.0,
+    "15m": 900.0,
+    "15min": 900.0,
+    "15minute": 900.0,
+    "15": 900.0,
+}
+
+_WEEKLY_TIMEFRAMES = frozenset({"1wk", "1w", "weekly", "week"})
+_POST_MARKET_SWING_LABEL = "POST-MARKET — FOR NEXT SESSION"
+
+
+def _parse_timestamp_ist(raw_ts: Optional[str]) -> Optional[datetime]:
+    """Parses ISO-8601 or common YYYY-MM-DD[ HH:MM[:SS]] timestamps into IST-aware datetime."""
+    if not raw_ts or not isinstance(raw_ts, str):
+        return None
+    clean_ts = raw_ts.replace("Z", "+00:00").split(" | ")[0].strip()
+    if not clean_ts:
+        return None
+    parsed: Optional[datetime] = None
+    try:
+        parsed = datetime.fromisoformat(clean_ts)
+    except Exception:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                parsed = datetime.strptime(clean_ts, fmt)
+                break
+            except Exception:
+                pass
+    if parsed is None:
+        return None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(IST_TZ)
+    return parsed.replace(tzinfo=IST_TZ)
+
+
+def _evaluate_alert_freshness_policy(
+    engine_name: str,
+    item: Dict[str, Any],
+    stable_ts: str,
+    *,
+    market_status: Optional[str] = None,
+    requested_interval: Optional[str] = None,
+    total_scanned: int = 0,
+    total_universe: int = 0,
+    candle_coverage_verified: bool = False,
+    now_ist: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Centralized strategy-aware freshness & market-session eligibility evaluator.
+    Returns:
+      {
+        "eligible": bool,
+        "alert_class": "ACTIONABLE_ALERT" | "INFORMATIONAL_ALERT" | "SUPPRESS_STALE_ALERT",
+        "freshness": str,
+        "notification_label": Optional[str],
+        "reason": str,
+      }
+    """
+    engine = str(engine_name or "").strip().lower()
+    if engine == "risk":
+        return {
+            "eligible": True,
+            "alert_class": "PRESERVE_RISK_ALERT",
+            "freshness": "LIVE",
+            "notification_label": None,
+            "reason": "Risk alerts are transition-based and exempt from market-hour gates.",
+        }
+
+    ref_now = now_ist.astimezone(IST_TZ) if now_ist is not None else datetime.now(IST_TZ)
+    candle_ist = _parse_timestamp_ist(stable_ts)
+    if candle_ist is None:
+        return {
+            "eligible": False,
+            "alert_class": "SUPPRESS_STALE_ALERT",
+            "freshness": "UNKNOWN",
+            "notification_label": None,
+            "reason": "Malformed or unparseable candle timestamp.",
+        }
+
+    if "candle_complete" in item:
+        raw_complete = item.get("candle_complete")
+    elif "is_candle_complete" in item:
+        raw_complete = item.get("is_candle_complete")
+    else:
+        raw_complete = None
+
+    if raw_complete is False:
+        return {
+            "eligible": False,
+            "alert_class": "SUPPRESS_STALE_ALERT",
+            "freshness": "UNKNOWN",
+            "notification_label": None,
+            "reason": "Incomplete source candle cannot be published.",
+        }
+    if raw_complete is not None and type(raw_complete) is not bool:
+        return {
+            "eligible": False,
+            "alert_class": "SUPPRESS_STALE_ALERT",
+            "freshness": "UNKNOWN",
+            "notification_label": None,
+            "reason": "CANDLE_COMPLETION_UNVERIFIED: invalid candle_complete type.",
+        }
+
+    m_status = str(market_status or "CLOSED").strip().upper()
+    freshness_eval = _evaluate_market_data_freshness(
+        stable_ts,
+        market_status=m_status,
+        total_scanned=total_scanned,
+        total_universe=total_universe,
+        candle_coverage_verified=candle_coverage_verified,
+    )
+    eval_freshness = freshness_eval.get("freshness", "UNKNOWN")
+
+    if eval_freshness in ("STALE", "UNKNOWN"):
+        return {
+            "eligible": False,
+            "alert_class": "SUPPRESS_STALE_ALERT",
+            "freshness": eval_freshness,
+            "notification_label": None,
+            "reason": freshness_eval.get("detail", f"Source data marked {eval_freshness}."),
+        }
+
+    raw_tf = (
+        item.get("timeframe")
+        or item.get("interval")
+        or item.get("requested_interval")
+        or requested_interval
+    )
+    norm_tf = str(raw_tf).strip().lower() if raw_tf is not None else ""
+
+    if engine == "swing":
+        if norm_tf in _WEEKLY_TIMEFRAMES:
+            # Weekly bar must be explicitly verified complete or strictly from a prior completed week
+            current_week_monday = (ref_now - timedelta(days=ref_now.weekday())).date()
+            if item.get("candle_complete") is not True and candle_ist.date() >= current_week_monday:
+                return {
+                    "eligible": False,
+                    "alert_class": "SUPPRESS_STALE_ALERT",
+                    "freshness": "UNKNOWN",
+                    "notification_label": None,
+                    "reason": "Weekly Swing candle completion unverified for current week.",
+                }
+
+        is_daily_midnight = (
+            candle_ist.hour == 0 and candle_ist.minute == 0 and candle_ist.second == 0
+        )
+        if m_status == "OPEN":
+            if is_daily_midnight and item.get("candle_complete") is not True:
+                return {
+                    "eligible": False,
+                    "alert_class": "SUPPRESS_STALE_ALERT",
+                    "freshness": "UNKNOWN",
+                    "notification_label": None,
+                    "reason": "In-progress daily Swing candle during OPEN session.",
+                }
+            return {
+                "eligible": True,
+                "alert_class": "ACTIONABLE_ALERT",
+                "freshness": eval_freshness,
+                "notification_label": None,
+                "reason": "Eligible live Swing signal on verified session candle.",
+            }
+
+        # Market CLOSED and eval_freshness in ("FRESH", "PARTIAL") -> today's completed session candle
+        return {
+            "eligible": True,
+            "alert_class": "INFORMATIONAL_ALERT",
+            "freshness": "POST_MARKET_INFO",
+            "notification_label": _POST_MARKET_SWING_LABEL,
+            "reason": "Post-market completed Swing candle classified as informational for next session.",
+        }
+
+    if engine == "intraday":
+        if m_status != "OPEN":
+            return {
+                "eligible": False,
+                "alert_class": "SUPPRESS_STALE_ALERT",
+                "freshness": "STALE",
+                "notification_label": None,
+                "reason": "Intraday actionable alerts suppressed while exchange is CLOSED.",
+            }
+
+        max_age_sec = _INTRADAY_TIMEFRAME_MAX_AGE_SECONDS.get(norm_tf)
+        interval_sec = _INTRADAY_TIMEFRAME_INTERVAL_SECONDS.get(norm_tf)
+        if max_age_sec is None or interval_sec is None:
+            return {
+                "eligible": False,
+                "alert_class": "SUPPRESS_STALE_ALERT",
+                "freshness": "UNKNOWN",
+                "notification_label": None,
+                "reason": f"Unsupported or ambiguous Intraday timeframe ({norm_tf or 'missing'}).",
+            }
+
+        ts_kind = str(item.get("candle_timestamp_type", item.get("timestamp_type", ""))).strip().lower()
+        if ts_kind not in ("", "open", "close"):
+            return {
+                "eligible": False,
+                "alert_class": "SUPPRESS_STALE_ALERT",
+                "freshness": "UNKNOWN",
+                "notification_label": None,
+                "reason": "CANDLE_COMPLETION_UNVERIFIED: unsupported timestamp semantics.",
+            }
+
+        if raw_complete is None and ts_kind not in ("open", "close"):
+            return {
+                "eligible": False,
+                "alert_class": "SUPPRESS_STALE_ALERT",
+                "freshness": "UNKNOWN",
+                "notification_label": None,
+                "reason": "CANDLE_COMPLETION_UNVERIFIED: missing candle_complete and timestamp_type.",
+            }
+
+        completion_ist = candle_ist + timedelta(seconds=interval_sec) if ts_kind == "open" else candle_ist
+        age_sec = (ref_now - completion_ist).total_seconds()
+
+        if age_sec < 0:
+            reason_msg = (
+                "In-progress Intraday candle (before bar completion)."
+                if ts_kind == "open"
+                else "Future-dated Intraday candle timestamp."
+            )
+            return {
+                "eligible": False,
+                "alert_class": "SUPPRESS_STALE_ALERT",
+                "freshness": "UNKNOWN",
+                "notification_label": None,
+                "reason": reason_msg,
+            }
+        if age_sec > max_age_sec:
+            return {
+                "eligible": False,
+                "alert_class": "SUPPRESS_STALE_ALERT",
+                "freshness": "STALE",
+                "notification_label": None,
+                "reason": f"Intraday {norm_tf} candle age {age_sec:.0f}s exceeds {max_age_sec:.0f}s limit.",
+            }
+
+        return {
+            "eligible": True,
+            "alert_class": "ACTIONABLE_ALERT",
+            "freshness": eval_freshness,
+            "notification_label": None,
+            "reason": f"Eligible Intraday {norm_tf} candle (age {max(0.0, age_sec):.0f}s <= {max_age_sec:.0f}s).",
+        }
+
+    return {
+        "eligible": False,
+        "alert_class": "SUPPRESS_STALE_ALERT",
+        "freshness": "UNKNOWN",
+        "notification_label": None,
+        "reason": f"Unknown engine '{engine}' for alert freshness policy.",
+    }
+
+
+def _publish_orchestrated_scanner_alerts(
+    engine_name: str,
+    signals: Any,
+    latest_candle_timestamp: Optional[str] = None,
+    freshness: Optional[str] = None,
+    *,
+    market_status: Optional[str] = None,
+    requested_interval: Optional[str] = None,
+    total_scanned: int = 0,
+    total_universe: int = 0,
+    candle_coverage_verified: bool = False,
+    now_ist: Optional[datetime] = None,
+) -> int:
+    """
+    Publishes final, already-orchestrated Swing/Intraday signals through
+    MarketBroadcaster.publish_alert_event() with mutually exclusive routing
+    (trade_alert vs scanner_signal), deterministic event_id, and fail-safe isolation.
+    """
+    if not isinstance(signals, (list, tuple)) or not signals:
+        return 0
+
+    engine = str(engine_name or "").strip().lower()
+    if not engine:
+        return 0
+
+    try:
+        from market.stream_manager import MarketBroadcaster
+        from core.telegram_intelligence import TelegramIntelligence
+        broadcaster = MarketBroadcaster.get_instance()
+        intel = TelegramIntelligence.get_instance()
+    except Exception as init_err:
+        logger.warning(f"Alert publisher unavailable for {engine}: {init_err}")
+        return 0
+
+    published_count = 0
+    seen_event_ids: Set[str] = set()
+
+    for item in signals:
+        if not isinstance(item, dict):
+            continue
+
+        raw_sym = item.get("Symbol") if item.get("Symbol") is not None else item.get("symbol")
+        symbol = str(raw_sym).strip().upper() if raw_sym is not None else ""
+        if not symbol:
+            continue
+
+        raw_sig = item.get("Signal") if item.get("Signal") is not None else item.get("signal")
+        signal_label = str(raw_sig).strip().upper() if raw_sig is not None else ""
+        if not signal_label or signal_label not in _WS_ACTIONABLE_SCANNER_SIGNALS:
+            continue
+
+        stable_ts = _resolve_stable_signal_timestamp(item, latest_candle_timestamp)
+        if not stable_ts:
+            logger.debug(f"Skipping alert publish for {engine}:{symbol} ({signal_label}): missing stable timestamp.")
+            continue
+
+        event_id = f"{engine}:{symbol}:{signal_label}:{stable_ts}"
+        if event_id in seen_event_ids:
+            continue
+        seen_event_ids.add(event_id)
+
+        try:
+            resolved_m_status = market_status
+            if resolved_m_status is None:
+                resolved_m_status = _get_provider_metadata().get("market_status", "CLOSED")
+            policy_res = _evaluate_alert_freshness_policy(
+                engine,
+                item,
+                stable_ts,
+                market_status=resolved_m_status,
+                requested_interval=requested_interval,
+                total_scanned=total_scanned,
+                total_universe=total_universe,
+                candle_coverage_verified=candle_coverage_verified,
+                now_ist=now_ist,
+            )
+        except Exception as policy_err:
+            logger.warning(f"Alert freshness policy evaluation failed for {event_id}: {type(policy_err).__name__}")
+            continue
+
+        if not policy_res.get("eligible"):
+            logger.info(f"Suppressed scanner alert {event_id}: {policy_res.get('reason')}")
+            continue
+
+        price = _extract_finite_float(item.get("Price") if item.get("Price") is not None else item.get("price"))
+        confidence = _extract_finite_float(
+            item.get("Confidence") if item.get("Confidence") is not None else item.get("confidence")
+        )
+        risk_reward = _extract_risk_reward(item)
+        score = _extract_finite_float(item.get("Score") if item.get("Score") is not None else item.get("score"))
+
+        eligibility_setup: Dict[str, Any] = {
+            "symbol": symbol,
+            "signal": signal_label,
+            "decision": signal_label,
+        }
+        if score is not None:
+            eligibility_setup["score"] = score
+        if confidence is not None:
+            eligibility_setup["confidence"] = confidence
+        if risk_reward is not None:
+            eligibility_setup["risk_reward"] = risk_reward
+
+        try:
+            eligible, _ = intel.evaluate_trade_alert_eligibility(eligibility_setup)
+        except Exception as elig_err:
+            logger.warning(f"Trade alert eligibility evaluation failed for {engine}:{symbol}: {elig_err}")
+            eligible = False
+
+        event_type = "trade_alert" if eligible else "scanner_signal"
+
+        event_kwargs: Dict[str, Any] = {
+            "event_type": event_type,
+            "symbol": symbol,
+            "signal": signal_label,
+            "timestamp": stable_ts,
+            "event_id": event_id,
+            "engine": engine,
+            "alert_class": policy_res["alert_class"],
+            "freshness": policy_res["freshness"],
+        }
+        if policy_res.get("notification_label"):
+            event_kwargs["notification_label"] = policy_res["notification_label"]
+        if price is not None:
+            event_kwargs["price"] = price
+        if confidence is not None:
+            event_kwargs["confidence"] = confidence
+        if risk_reward is not None:
+            event_kwargs["risk_reward"] = risk_reward
+
+        try:
+            broadcaster.publish_alert_event(**event_kwargs)
+            published_count += 1
+        except Exception as pub_err:
+            logger.warning(f"MarketBroadcaster alert publish failed for {event_id}: {pub_err}")
+
+    return published_count
+
 
 def _compute_scanner_breakdown_counts(items: Any) -> Tuple[int, int, int]:
     """
@@ -857,6 +1337,7 @@ def _run_enterprise_orchestration():
 
         if latest_c_ts:
             json_swing["latest_candle_timestamp"] = latest_c_ts
+        swing_cache_updated = False
         with _CACHE_LOCK:
             existing_swing = _SCANNER_CACHE.get("data")
             is_expired = (_SCANNER_CACHE.get("last_updated", 0.0) == 0.0) or (time.time() - _SCANNER_CACHE.get("last_updated", 0.0) > CACHE_TTL_SECONDS)
@@ -864,8 +1345,20 @@ def _run_enterprise_orchestration():
                 _SCANNER_CACHE["data"] = json_swing
                 _SCANNER_CACHE["last_updated"] = time.time()
                 _save_cache_to_disk(CACHE_FILE_SWING, json_swing)
+                swing_cache_updated = True
             else:
                 logger.info("[SPRINT-196F] Preserved existing valid Swing cache on final orchestration.")
+        if swing_cache_updated:
+            swing_meta = _get_provider_metadata(scan_data=json_swing)
+            _publish_orchestrated_scanner_alerts(
+                "swing",
+                display_swing,
+                latest_candle_timestamp=latest_c_ts,
+                market_status=swing_meta.get("market_status", "CLOSED"),
+                total_scanned=int(json_swing.get("total_scanned", 0) or 0),
+                total_universe=int(json_swing.get("total_universe", 0) or 0),
+                candle_coverage_verified=bool(json_swing.get("candle_coverage_verified", False)),
+            )
             
         # Update Intraday Cache: Extract verified candle metadata & telemetry (STEP 69/70)
         fno_symbols = get_fno_symbols()
@@ -953,6 +1446,22 @@ def _run_enterprise_orchestration():
             _INTRADAY_CACHE["last_updated"] = time.time()
             _INTRADAY_CACHE["is_scanning"] = False
         _save_cache_to_disk(CACHE_FILE_INTRADAY, intra_cache_res)
+        intra_meta = _get_provider_metadata(scan_data=intra_cache_res)
+        intra_req_interval = (
+            intra_cache_res.get("requested_interval")
+            or (intra_service.last_cache_payload.get("requested_interval") if hasattr(intra_service, "last_cache_payload") and isinstance(intra_service.last_cache_payload, dict) else None)
+            or (intra_res.get("requested_interval") if hasattr(intra_res, "get") else None)
+        )
+        _publish_orchestrated_scanner_alerts(
+            "intraday",
+            display_intra,
+            latest_candle_timestamp=intra_candle_ts,
+            market_status=intra_meta.get("market_status", "CLOSED"),
+            requested_interval=intra_req_interval,
+            total_scanned=int(intra_cache_res.get("total_scanned", 0) or 0),
+            total_universe=int(intra_cache_res.get("total_universe", 0) or 0),
+            candle_coverage_verified=bool(intra_cache_res.get("candle_coverage_verified", False)),
+        )
             
         logger.info(f"Enterprise Signal Orchestration completed in {time.time() - start_time:.2f}s.")
         
