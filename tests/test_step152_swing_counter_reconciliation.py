@@ -11,8 +11,10 @@ Verifies:
 
 Required Reconciliation Invariants:
 - total_universe == total_scanned + no_data_count + error_count
-- total_scanned == qualified_count + filter_rejected_count
-- qualified_count == buy_count + sell_count + watch_count
+- total_scanned == qualified_count + rank_limited_count + actual_wait_count + filter_rejected_count
+- total_universe == qualified_count + rank_limited_count + wait_count + filter_rejected_count + no_data_count + error_count
+- qualified_count == buy_count + ready_count + watch_only_count + sell_count
+- watch_count == watch_ready_count == ready_count + watch_only_count
 """
 
 import unittest
@@ -69,8 +71,14 @@ class TestStep152SwingCounterReconciliation(unittest.TestCase):
         no_data = res["no_data_count"]
         errors = res.get("error_count", 0)
         qualified = res["qualified_count"]
+        rank_limited = res["rank_limited_count"]
+        actual_wait = res["actual_wait_count"]
+        wait_c = res["wait_count"]
         filter_rejected = res["filter_rejected_count"]
         buy_c = res["buy_count"]
+        ready_c = res["ready_count"]
+        watch_only_c = res["watch_only_count"]
+        watch_ready_c = res["watch_ready_count"]
         sell_c = res["sell_count"]
         watch_c = res["watch_count"]
 
@@ -84,13 +92,24 @@ class TestStep152SwingCounterReconciliation(unittest.TestCase):
             f"Master Partition Invariant violated: scanned({tot_scanned}) + no_data({no_data}) + errors({errors}) != universe({tot_universe})"
         )
 
-        # 2. Total Scanned Reconciliation
+        # 2. Mutually Exclusive Disposition Invariant
+        self.assertEqual(wait_c, actual_wait)
         self.assertEqual(
-            qualified + filter_rejected, tot_scanned,
-            f"Scanned Invariant violated: qualified({qualified}) + filter_rejected({filter_rejected}) != scanned({tot_scanned})"
+            qualified + rank_limited + actual_wait + filter_rejected, tot_scanned,
+            f"Scanned Invariant violated: qualified({qualified}) + rank_limited({rank_limited}) + actual_wait({actual_wait}) + filter_rejected({filter_rejected}) != scanned({tot_scanned})"
+        )
+        self.assertEqual(
+            qualified + rank_limited + wait_c + filter_rejected + no_data + errors, tot_universe,
+            f"Master Disposition Invariant violated against universe({tot_universe})"
         )
 
-        # 3. Qualified Breakdown Reconciliation
+        # 3. Category & Backward-Compatibility Reconciliation
+        self.assertEqual(watch_ready_c, ready_c + watch_only_c)
+        self.assertEqual(watch_c, watch_ready_c)
+        self.assertEqual(
+            buy_c + ready_c + watch_only_c + sell_c, qualified,
+            f"Category Invariant violated: buy({buy_c}) + ready({ready_c}) + watch_only({watch_only_c}) + sell({sell_c}) != qualified({qualified})"
+        )
         self.assertEqual(
             buy_c + sell_c + watch_c, qualified,
             f"Qualified Invariant violated: buy({buy_c}) + sell({sell_c}) + watch({watch_c}) != qualified({qualified})"
@@ -122,6 +141,9 @@ class TestStep152SwingCounterReconciliation(unittest.TestCase):
         self.assertEqual(raw_res["total_scanned"], 178)
         self.assertEqual(raw_res["no_data_count"], 0)
         self.assertEqual(raw_res["error_count"], 0)
+        self.assertEqual(raw_res["filter_rejected_count"], 0)
+        self.assertEqual(raw_res["actual_wait_count"], 0)
+        self.assertEqual(raw_res["rank_limited_count"], raw_res["total_scanned"] - raw_res["qualified_count"])
         self._verify_reconciliation_invariants(raw_res, 178)
 
         # Verify API normalized response preserves reconciliation
@@ -156,6 +178,9 @@ class TestStep152SwingCounterReconciliation(unittest.TestCase):
         self.assertEqual(raw_res["total_scanned"], 100)
         self.assertEqual(raw_res["no_data_count"], 78)
         self.assertEqual(raw_res["error_count"], 0)
+        self.assertEqual(raw_res["filter_rejected_count"], 0)
+        self.assertEqual(raw_res["actual_wait_count"], 0)
+        self.assertEqual(raw_res["rank_limited_count"], raw_res["total_scanned"] - raw_res["qualified_count"])
         self._verify_reconciliation_invariants(raw_res, 178)
 
         api_res = _normalize_scanner_response(raw_res, total_universe=178)
@@ -195,6 +220,9 @@ class TestStep152SwingCounterReconciliation(unittest.TestCase):
         self.assertEqual(raw_res["total_scanned"], 100)
         self.assertEqual(raw_res["no_data_count"], 73, "NO_DATA must be exactly 73 (not 78)")
         self.assertEqual(raw_res["error_count"], 5, "ERROR must be exactly 5")
+        self.assertEqual(raw_res["filter_rejected_count"], 0)
+        self.assertEqual(raw_res["actual_wait_count"], 0)
+        self.assertEqual(raw_res["rank_limited_count"], raw_res["total_scanned"] - raw_res["qualified_count"])
         self._verify_reconciliation_invariants(raw_res, 178)
 
         api_res = _normalize_scanner_response(raw_res, total_universe=178)

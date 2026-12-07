@@ -15,7 +15,14 @@ from core.momentum_engine import MomentumEngine
 from core.structure_engine import StructureEngine
 from ranking.score_engine import ScoreEngine
 from core.sector_engine import SectorEngine
-from market.universe import get_all_symbols, get_fno_symbols, get_nifty200_symbols
+from market.universe import (
+    get_all_symbols,
+    get_fno_symbols,
+    get_nifty200_symbols,
+    get_nifty50_symbols,
+    get_nifty_bank_symbols,
+    get_bse_symbols,
+)
 from data.stocks import Stock
 
 from core.master_signal_pipeline import MasterSignalPipeline
@@ -221,15 +228,106 @@ class SwingScannerService:
                 score += 15
                 
         return min(score, 100)
-        
-    def scan_all(self, progress_callback=None) -> List[Dict[str, Any]]:
-        return self.execute_swing_scan(progress_callback=progress_callback)
 
-    def execute_swing_scan(self, progress_callback=None, *, market_data_manager: Optional[Any] = None) -> List[Dict[str, Any]]:
+    @staticmethod
+    def normalize_swing_symbol(raw_symbol: Any) -> str:
+        """Normalize symbol case, whitespace, and exchange prefix while preserving .NS/.BO distinction."""
+        if not isinstance(raw_symbol, str):
+            return ""
+        sym = raw_symbol.strip().upper()
+        if not sym:
+            return ""
+        if sym.startswith(("NSE:", "BSE:")):
+            sym = sym[4:].strip()
+        return sym
+
+    @classmethod
+    def deduplicate_stock_list(cls, items: Optional[List[Any]]) -> List[Any]:
+        """Deterministically deduplicate Stock/dict/str entries by normalized symbol, preserving first occurrence."""
+        if not items:
+            return []
+        seen = set()
+        deduped: List[Any] = []
+        for item in items:
+            if isinstance(item, dict):
+                raw_sym = item.get("symbol")
+            elif hasattr(item, "symbol"):
+                raw_sym = getattr(item, "symbol", None)
+            elif isinstance(item, str):
+                raw_sym = item
+            else:
+                continue
+            key = cls.normalize_swing_symbol(raw_sym)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+        return deduped
+
+    _UNIVERSE_ALIASES = {
+        "NIFTY 200": ("NIFTY 200", "NSE"),
+        "NIFTY200": ("NIFTY 200", "NSE"),
+        "NIFTY_200": ("NIFTY 200", "NSE"),
+        "F&O STOCKS": ("F&O Stocks", "NSE"),
+        "F&O": ("F&O Stocks", "NSE"),
+        "FNO": ("F&O Stocks", "NSE"),
+        "FNO STOCKS": ("F&O Stocks", "NSE"),
+        "NIFTY 50": ("Nifty 50", "NSE"),
+        "NIFTY50": ("Nifty 50", "NSE"),
+        "NIFTY_50": ("Nifty 50", "NSE"),
+        "NIFTY BANK": ("Nifty Bank", "NSE"),
+        "NIFTYBANK": ("Nifty Bank", "NSE"),
+        "NIFTY_BANK": ("Nifty Bank", "NSE"),
+        "BANKNIFTY": ("Nifty Bank", "NSE"),
+        "BSE": ("BSE", "BSE"),
+        "BSE ALL": ("BSE", "BSE"),
+    }
+
+    @classmethod
+    def _resolve_swing_universe(cls, exchange: str, universe: Optional[str]) -> tuple:
+        if not isinstance(exchange, str):
+            raise ValueError(f"Invalid exchange type: '{type(exchange).__name__}'. Supported exchanges are 'NSE' and 'BSE'.")
+        norm_exchange = exchange.strip().upper()
+        if norm_exchange not in ("NSE", "BSE"):
+            raise ValueError(f"Unsupported exchange '{exchange}'. Supported exchanges are 'NSE' and 'BSE'.")
+
+        if universe is None:
+            return ("BSE", "BSE") if norm_exchange == "BSE" else ("NIFTY 200", "NSE")
+
+        if not isinstance(universe, str):
+            raise ValueError(
+                f"Invalid universe type: '{type(universe).__name__}'. "
+                "Supported universes are 'NIFTY 200', 'F&O Stocks', 'Nifty 50', 'Nifty Bank', and 'BSE'."
+            )
+        norm_key = universe.strip().upper()
+        resolved = cls._UNIVERSE_ALIASES.get(norm_key)
+        if resolved is None:
+            raise ValueError(
+                f"Unsupported universe '{universe}'. "
+                "Supported universes are 'NIFTY 200', 'F&O Stocks', 'Nifty 50', 'Nifty Bank', and 'BSE'."
+            )
+        return resolved
+
+    def scan_all(self, progress_callback=None, exchange: str = "NSE", universe: Optional[str] = None) -> List[Dict[str, Any]]:
+        return self.execute_swing_scan(progress_callback=progress_callback, exchange=exchange, universe=universe)
+
+    def execute_swing_scan(
+        self,
+        progress_callback=None,
+        *,
+        market_data_manager: Optional[Any] = None,
+        exchange: str = "NSE",
+        universe: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        selected_universe, norm_exchange = self._resolve_swing_universe(exchange, universe)
+
         self.is_scanning = True
         start_time = time.time()
         logger.info(f"Entered Function: execute_swing_scan in core/swing_scanner_service.py")
-        logger.info(f"Input: progress_callback present = {progress_callback is not None}")
+        logger.info(
+            f"Input: progress_callback present = {progress_callback is not None}, "
+            f"exchange = {norm_exchange}, universe = {selected_universe}"
+        )
         
         try:
             manager = market_data_manager or self.market_data_manager
@@ -249,32 +347,54 @@ class SwingScannerService:
             
             logger.info("Fetching Symbol Universe...")
             universe_start = time.time()
-            fno_data = get_nifty200_symbols()
-            
-            DEFAULT_SYMBOLS = [
-                "RELIANCE.NS",
-                "TCS.NS",
-                "HDFCBANK.NS",
-                "ICICIBANK.NS",
-                "INFY.NS"
-            ]
 
-            # Fallback FIX: If universe empty -> load default symbols
-            if not fno_data:
-                logger.warning("Swing scanner universe empty, loading default fallback symbols.")
-                fno_data = [{"symbol": sym, "sector": "NIFTY 50", "mcap": "Large Cap"} for sym in DEFAULT_SYMBOLS]
+            if selected_universe == "BSE":
+                bse_symbols_raw = get_bse_symbols()
+                # Create independent dict representations for each BSE symbol
+                fno_data = [
+                    {
+                        "symbol": sym if sym.endswith(".BO") else f"{sym}.BO",
+                        "sector": "BSE",
+                        "mcap": "Large Cap",
+                        "company_name": sym.replace(".BO", ""),
+                    }
+                    for sym in bse_symbols_raw
+                    if sym and not sym.endswith(".NS")
+                ]
+            else:
+                if selected_universe == "F&O Stocks":
+                    fno_data = get_fno_symbols()
+                elif selected_universe == "Nifty 50":
+                    fno_data = get_nifty50_symbols()
+                elif selected_universe == "Nifty Bank":
+                    fno_data = get_nifty_bank_symbols()
+                else:
+                    fno_data = get_nifty200_symbols()
                 
-            # Ticker format verification: ensure all symbols end with .NS
-            for item in fno_data:
-                sym = item.get("symbol", "")
-                if sym and not sym.startswith("^") and not sym.endswith(".NS") and not sym.endswith(".BO"):
-                    item["symbol"] = f"{sym}.NS"
+                DEFAULT_SYMBOLS = [
+                    "RELIANCE.NS",
+                    "TCS.NS",
+                    "HDFCBANK.NS",
+                    "ICICIBANK.NS",
+                    "INFY.NS"
+                ]
+
+                # Fallback FIX: If universe empty -> load default symbols
+                if not fno_data:
+                    logger.warning("Swing scanner universe empty, loading default fallback symbols.")
+                    fno_data = [{"symbol": sym, "sector": "NIFTY 50", "mcap": "Large Cap"} for sym in DEFAULT_SYMBOLS]
+                    
+                # Ticker format verification: ensure all symbols end with .NS
+                for item in fno_data:
+                    sym = item.get("symbol", "")
+                    if sym and not sym.startswith("^") and not sym.endswith(".NS") and not sym.endswith(".BO"):
+                        item["symbol"] = f"{sym}.NS"
 
             symbols = [item["symbol"] for item in fno_data]
             print(f"Loaded Symbols Count: {len(symbols)}")
             print(symbols[:10])
             
-            logger.info(f"Swing scanner loaded {len(fno_data)} symbols from source F&O Universe")
+            logger.info(f"Swing scanner loaded {len(fno_data)} symbols from source {norm_exchange} Universe")
             logger.info(f"Swing scanner scan started for {len(fno_data)} symbols")
             logger.info(f"Output Symbol Universe: {len(fno_data)} symbols loaded")
             logger.info(f"Execution Time (Universe): {time.time() - universe_start:.2f}s")
@@ -286,10 +406,12 @@ class SwingScannerService:
             sym_meta = {item["symbol"]: item for item in fno_data}
             for item in fno_data:
                 sym = item["symbol"]
-                sector = item.get("sector", "F&O")
-                company_name = item.get("company_name", sym.replace(".NS", ""))
-                stock_list.append(Stock(symbol=sym, company_name=company_name, sector=sector, is_fno=True, is_nifty50=False))
-                
+                sector = item.get("sector", "F&O" if norm_exchange == "NSE" else "BSE")
+                company_name = item.get("company_name", sym.replace(".NS", "").replace(".BO", ""))
+                stock_list.append(Stock(symbol=sym, company_name=company_name, sector=sector, is_fno=(norm_exchange == "NSE"), is_nifty50=False))
+
+            stock_list = self.deduplicate_stock_list(stock_list)
+
             score_engine = ScoreEngine()
             
             import pandas as pd
@@ -758,24 +880,50 @@ class SwingScannerService:
                     eligible, _ = intel.evaluate_trade_alert_eligibility(setup_info)
                     if eligible:
                         alert_msg = intel.format_trade_alert(setup_info)
-                        tg_token = getattr(self.config, 'telegram_bot_token', '') or os.environ.get('TELEGRAM_BOT_TOKEN', '')
-                        tg_chat = getattr(self.config, 'telegram_chat_id', '') or os.environ.get('TELEGRAM_CHAT_ID', '')
-                        if not tg_token or not tg_chat:
-                            # Read from config.json if not on config instance
-                            try:
-                                with open("config.json") as f:
-                                    c_json = json.load(f)
-                                    tg_token = tg_token or c_json.get("telegram_token", "")
-                                    tg_chat = tg_chat or c_json.get("telegram_chat_id", "")
-                            except Exception:
-                                pass
+                        from core.telegram_service import TelegramService
+                        service = TelegramService.get_instance()
+
+                        # Helper to read from injected self.config without mutation
+                        def _get_injected(k):
+                            if isinstance(self.config, dict):
+                                return self.config.get(k)
+                            elif self.config is not None:
+                                return getattr(self.config, k, None)
+                            return None
+
+                        # Resolve injected bot token (primary takes precedence over legacy if both injected)
+                        injected_token = None
+                        for cand in [_get_injected("telegram_bot_token"), _get_injected("telegram_token")]:
+                            if cand and service.is_valid_bot_token(cand):
+                                injected_token = str(cand).strip()
+                                break
+
+                        # Resolve injected chat ID (primary takes precedence over legacy if both injected)
+                        injected_chat_id = None
+                        for cand in [_get_injected("telegram_authorized_chat_id"), _get_injected("telegram_chat_id")]:
+                            if cand is not None and service.is_valid_chat_id(cand):
+                                injected_chat_id = str(cand).strip()
+                                break
+
+                        # Fallback to central TelegramService configuration (config.json & os.environ)
+                        # if either token or chat ID was not provided or was invalid in self.config
+                        if injected_token is None or injected_chat_id is None:
+                            central_creds = service.resolve_credentials()
+                        else:
+                            central_creds = {}
+
+                        tg_token = injected_token if injected_token is not None else central_creds.get("bot_token")
+                        tg_chat = injected_chat_id if injected_chat_id is not None else central_creds.get("chat_id")
+
                         if tg_token and tg_chat:
                             from telegram_controller import send_message
                             send_message(str(tg_token), str(tg_chat), alert_msg)
-                            intel._increment_trade_alert_count()
+                            if hasattr(intel, "_increment_trade_alert_count"):
+                                intel._increment_trade_alert_count()
                             logger.info(f"Dispatched high-quality Telegram trade alert for {symbol} ({decision_str}).")
                 except Exception as tg_err:
-                    logger.warning(f"Telegram trade alert evaluation error for {symbol}: {tg_err}")
+                    clean_err = TelegramService.sanitize_text(str(tg_err))
+                    logger.warning(f"Telegram trade alert evaluation error for {symbol}: {clean_err}")
 
                 return {
                     "Symbol": symbol,
@@ -851,6 +999,8 @@ class SwingScannerService:
             # --- QUALITY GATE, TRANSPARENCY & DECISION TRACE ENGINE (SPRINT-159) ---
             qualified_results = []
             symbol_decision_traces = []
+            actual_filter_rejected_count = 0
+            actual_wait_count = 0
             
             rejection_analytics = {
                 "Low Confidence": 0,
@@ -941,6 +1091,7 @@ class SwingScannerService:
                 if s_score < 50.0: rejection_analytics["Structure Unaligned"] += 1
 
                 if item.get("status") == "REJECTED":
+                    actual_filter_rejected_count += 1
                     # FIX #3: Extract actual terminal rejection reason rather than the first technical indicator
                     rej_reason = None
 
@@ -1103,7 +1254,12 @@ class SwingScannerService:
                 item["_why_selected"] = dee_result["Top Reasons"]
                 item["Trade Grade"] = dee_result["Trade Grade"]
                 item["Risk Grade"] = dee_result["Risk Grade"]
-                qualified_results.append(item)
+
+                norm_sig_upper = str(item.get("Signal", "")).strip().upper()
+                if norm_sig_upper == "WAIT":
+                    actual_wait_count += 1
+                else:
+                    qualified_results.append(item)
 
                 # Symbol Inspector & Trace payload
                 is_accepted = item["Signal"] in ["BUY", "STRONG_BUY", "SELL", "STRONG_SELL", "READY"]
@@ -1166,7 +1322,11 @@ class SwingScannerService:
             # --- SORTING & RANKING via Trade Priority Engine (MASTER-28) ---
             from core.trade_priority_engine import TradePriorityEngine
             tpe = TradePriorityEngine()
+            pre_ranking_candidates = list(qualified_results)
             qualified_results = tpe.rank_trades(qualified_results)
+            selected_candidate_ids = {id(x) for x in qualified_results}
+            rank_limited_candidates = [x for x in pre_ranking_candidates if id(x) not in selected_candidate_ids]
+            rank_limited_count = len(rank_limited_candidates)
             best_trades = []
             best_buy = next((item for item in qualified_results if "BUY" in item.get("Signal", "")), None)
             best_sell = next((item for item in qualified_results if "SELL" in item.get("Signal", "")), None)
@@ -1182,23 +1342,26 @@ class SwingScannerService:
             
             self.last_results = qualified_results
             exec_time = time.time() - start_time
-            logger.info(f"Scan Completed. Scanned: {len(processed_results)}. Qualified: {num_qualified}. Market Quality: {market_quality}")
+            logger.info(f"Scan Completed. Scanned: {len(processed_results)}. Qualified: {num_qualified}. Rank-Limited: {rank_limited_count}. Market Quality: {market_quality}")
             
             if progress_callback: progress_callback(100)
                 
             scan_stats = getattr(scanner, "last_scan_stats", {})
             no_data_count = safe_int(scan_stats.get("no_data", 0), 0) if isinstance(scan_stats, dict) else 0
             error_count = safe_int(scan_stats.get("errors", 0), 0) if isinstance(scan_stats, dict) else 0
-            wait_count = len(processed_results) - num_qualified
+            wait_count = actual_wait_count
 
             if no_data_count > 0:
                 rejection_analytics["Missing Data"] += no_data_count
 
             buy_count = sum(1 for x in qualified_results if str(x.get("Signal", x.get("signal", ""))).strip().upper() in ("BUY", "STRONG_BUY", "INSTITUTIONAL_BUY"))
             sell_count = sum(1 for x in qualified_results if str(x.get("Signal", x.get("signal", ""))).strip().upper() in ("SELL", "STRONG_SELL", "INSTITUTIONAL_SELL", "EARLY SELL"))
-            watch_count = sum(1 for x in qualified_results if str(x.get("Signal", x.get("signal", ""))).strip().upper() in ("WATCH", "READY"))
+            ready_count = sum(1 for x in qualified_results if str(x.get("Signal", x.get("signal", ""))).strip().upper() == "READY")
+            watch_only_count = sum(1 for x in qualified_results if str(x.get("Signal", x.get("signal", ""))).strip().upper() == "WATCH")
+            watch_ready_count = ready_count + watch_only_count
+            watch_count = watch_ready_count
             qualified_count = len(qualified_results)
-            rejected_count = len(stock_list) - qualified_count
+            rejected_count = actual_filter_rejected_count + no_data_count
 
             # --- SPRINT-160 UNIVERSE AUDIT & DATA INTEGRITY ENGINE ---
             raw_symbols = [s.symbol for s in stock_list]
@@ -1282,7 +1445,7 @@ class SwingScannerService:
 
             final_symbols_processed = downloaded_successfully
             qualified_cnt = len(qualified_results)
-            rejected_cnt = final_symbols_processed - qualified_cnt
+            rejected_cnt = actual_filter_rejected_count
 
             universe_audit = {
                 "configured_universe": configured_universe,
@@ -1298,8 +1461,13 @@ class SwingScannerService:
                 "rate_limited": 0,
                 "final_symbols_processed": final_symbols_processed,
                 "qualified": qualified_cnt,
+                "rank_limited_count": rank_limited_count,
+                "actual_wait_count": actual_wait_count,
                 "rejected": rejected_cnt,
                 "buy_count": buy_count,
+                "ready_count": ready_count,
+                "watch_only_count": watch_only_count,
+                "watch_ready_count": watch_ready_count,
                 "sell_count": sell_count,
                 "watch_count": watch_count,
                 "wait_count": wait_count,
@@ -1493,16 +1661,17 @@ class SwingScannerService:
                 "cpu_usage_pct": cpu_pct
             }
 
-            # STEP 152 SCANNER METRICS RECONCILIATION:
-            # 1. qualified_count = buy_count + sell_count + watch_count
-            # 2. filter_rejected_count = max(0, total_scanned - qualified_count)
-            # 3. total_scanned = qualified_count + filter_rejected_count
+            # Reconciled Swing Accounting:
+            # 1. qualified_count = buy_count + ready_count + watch_only_count + sell_count
+            #    (and watch_count = watch_ready_count = ready_count + watch_only_count for backward compatibility)
+            # 2. filter_rejected_count = actual pipeline rejections only (excludes ranking overflow)
+            # 3. total_scanned = qualified_count + rank_limited_count + actual_wait_count + filter_rejected_count
             # 4. total_universe = total_scanned + no_data_count + error_count
             total_universe_val = len(stock_list)
             total_scanned_val = len(processed_results)
             qualified_cnt_val = qualified_count
             
-            filter_rejected_cnt = max(0, total_scanned_val - qualified_cnt_val)
+            filter_rejected_cnt = actual_filter_rejected_count
 
             # Inspect actual scan_stats object from ScannerEngine for authoritative counts
             scan_stats = getattr(scanner, "last_scan_stats", None)
@@ -1522,9 +1691,14 @@ class SwingScannerService:
                 "total_universe": total_universe_val,
                 "total_scanned": total_scanned_val,
                 "qualified_count": qualified_cnt_val,
+                "rank_limited_count": rank_limited_count,
+                "actual_wait_count": actual_wait_count,
                 "filter_rejected_count": filter_rejected_cnt,
                 "no_data_count": no_data_cnt_val,
                 "buy_count": buy_count,
+                "ready_count": ready_count,
+                "watch_only_count": watch_only_count,
+                "watch_ready_count": watch_ready_count,
                 "watch_count": watch_count,
                 "sell_count": sell_count,
                 "rejected_count": rejected_cnt_val,

@@ -268,3 +268,152 @@ def get_nifty200_symbols() -> List[Dict]:
 def get_all_symbols() -> List[Dict]:
     """Returns default NIFTY 200 universe for general queries."""
     return NIFTY200_UNIVERSE if NIFTY200_UNIVERSE else DEFAULT_UNIVERSE
+
+
+# SENSEX (BSE 30) Static Constituent Snapshot (Effective Date: 2026-11-13).
+# Note: This is a fixed reference snapshot for zero-cost swing scanning, not an automatically updating index.
+BSE_SENSEX_UNIVERSE: List[str] = [
+    "RELIANCE.BO",
+    "BHARTIARTL.BO",
+    "HDFCBANK.BO",
+    "ICICIBANK.BO",
+    "SBIN.BO",
+    "TCS.BO",
+    "BAJFINANCE.BO",
+    "LT.BO",
+    "KOTAKBANK.BO",
+    "HINDUNILVR.BO",
+    "INFY.BO",
+    "SUNPHARMA.BO",
+    "ADANIPORTS.BO",
+    "TITAN.BO",
+    "AXISBANK.BO",
+    "MARUTI.BO",
+    "M&M.BO",
+    "HCLTECH.BO",
+    "ITC.BO",
+    "ULTRACEMCO.BO",
+    "ETERNAL.BO",
+    "NTPC.BO",
+    "BAJAJFINSV.BO",
+    "NESTLEIND.BO",
+    "ASIANPAINT.BO",
+    "POWERGRID.BO",
+    "TATASTEEL.BO",
+    "INDUSINDBK.BO",
+    "TECHM.BO",
+    "TMPV.BO",
+]
+
+
+def get_bse_symbols() -> List[str]:
+    """Returns dedicated BSE SENSEX 30 constituents (snapshot: 2026-11-13)."""
+    return list(BSE_SENSEX_UNIVERSE)
+
+
+# Official NIFTY 50 Constituent Snapshot (50 constituents, Reference Date: 26-Nov-2026)
+# Source: https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv
+NIFTY50_UNIVERSE: List[Dict] = [
+    {"symbol": "ADANIENT.NS", "sector": "Diversified", "mcap": "Large Cap"},
+    {"symbol": "ADANIPORTS.NS", "sector": "Infrastructure", "mcap": "Large Cap"},
+    {"symbol": "APOLLOHOSP.NS", "sector": "Healthcare", "mcap": "Large Cap"},
+    {"symbol": "ASIANPAINT.NS", "sector": "Consumer Durables", "mcap": "Large Cap"},
+    {"symbol": "AXISBANK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "BSE.NS", "sector": "Financial", "mcap": "Large Cap"},
+    {"symbol": "BAJAJ-AUTO.NS", "sector": "Auto", "mcap": "Large Cap"},
+    {"symbol": "BAJFINANCE.NS", "sector": "Financial", "mcap": "Large Cap"},
+    {"symbol": "BAJAJFINSV.NS", "sector": "Financial", "mcap": "Large Cap"},
+    {"symbol": "BEL.NS", "sector": "Capital Goods", "mcap": "Large Cap"},
+    {"symbol": "BHARTIARTL.NS", "sector": "Telecom", "mcap": "Large Cap"},
+    {"symbol": "CIPLA.NS", "sector": "Pharma", "mcap": "Large Cap"},
+    {"symbol": "COALINDIA.NS", "sector": "Energy", "mcap": "Large Cap"},
+    {"symbol": "DRREDDY.NS", "sector": "Pharma", "mcap": "Large Cap"},
+    {"symbol": "EICHERMOT.NS", "sector": "Auto", "mcap": "Large Cap"},
+    {"symbol": "ETERNAL.NS", "sector": "Retail", "mcap": "Large Cap"},
+    {"symbol": "GRASIM.NS", "sector": "Diversified", "mcap": "Large Cap"},
+    {"symbol": "HCLTECH.NS", "sector": "IT", "mcap": "Large Cap"},
+    {"symbol": "HDFCBANK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "HDFCLIFE.NS", "sector": "Financial", "mcap": "Large Cap"},
+    {"symbol": "HINDALCO.NS", "sector": "Metal", "mcap": "Large Cap"},
+    {"symbol": "HINDUNILVR.NS", "sector": "FMCG", "mcap": "Large Cap"},
+    {"symbol": "ICICIBANK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "ITC.NS", "sector": "FMCG", "mcap": "Large Cap"},
+    {"symbol": "INFY.NS", "sector": "IT", "mcap": "Large Cap"},
+    {"symbol": "INDIGO.NS", "sector": "Aviation", "mcap": "Large Cap"},
+    {"symbol": "JSWSTEEL.NS", "sector": "Metal", "mcap": "Large Cap"},
+    {"symbol": "JIOFIN.NS", "sector": "Financial", "mcap": "Large Cap"},
+    {"symbol": "KOTAKBANK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "LT.NS", "sector": "Infrastructure", "mcap": "Large Cap"},
+    {"symbol": "M&M.NS", "sector": "Auto", "mcap": "Large Cap"},
+    {"symbol": "MARUTI.NS", "sector": "Auto", "mcap": "Large Cap"},
+    {"symbol": "MAXHEALTH.NS", "sector": "Healthcare", "mcap": "Large Cap"},
+    {"symbol": "NTPC.NS", "sector": "Energy", "mcap": "Large Cap"},
+    {"symbol": "NESTLEIND.NS", "sector": "FMCG", "mcap": "Large Cap"},
+    {"symbol": "ONGC.NS", "sector": "Energy", "mcap": "Large Cap"},
+    {"symbol": "POWERGRID.NS", "sector": "Energy", "mcap": "Large Cap"},
+    {"symbol": "RELIANCE.NS", "sector": "Energy", "mcap": "Large Cap"},
+    {"symbol": "SBILIFE.NS", "sector": "Financial", "mcap": "Large Cap"},
+    {"symbol": "SHRIRAMFIN.NS", "sector": "Financial", "mcap": "Large Cap"},
+    {"symbol": "SBIN.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "SUNPHARMA.NS", "sector": "Pharma", "mcap": "Large Cap"},
+    {"symbol": "TCS.NS", "sector": "IT", "mcap": "Large Cap"},
+    {"symbol": "TATACONSUM.NS", "sector": "FMCG", "mcap": "Large Cap"},
+    {"symbol": "TMPV.NS", "sector": "Auto", "mcap": "Large Cap"},
+    {"symbol": "TATASTEEL.NS", "sector": "Metal", "mcap": "Large Cap"},
+    {"symbol": "TECHM.NS", "sector": "IT", "mcap": "Large Cap"},
+    {"symbol": "TITAN.NS", "sector": "Consumer Durables", "mcap": "Large Cap"},
+    {"symbol": "TRENT.NS", "sector": "Retail", "mcap": "Large Cap"},
+    {"symbol": "ULTRACEMCO.NS", "sector": "Cement", "mcap": "Large Cap"},
+]
+
+
+# Official NIFTY Bank Constituent Snapshot (14 constituents, Reference Date: 26-Nov-2026)
+# Source: https://www.niftyindices.com/IndexConstituent/ind_niftybanklist.csv
+NIFTY_BANK_UNIVERSE: List[Dict] = [
+    {"symbol": "AUBANK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "AXISBANK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "BANKBARODA.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "CANBK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "FEDERALBNK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "HDFCBANK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "ICICIBANK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "IDFCFIRSTB.NS", "sector": "Banking", "mcap": "Mid Cap"},
+    {"symbol": "INDUSINDBK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "KOTAKBANK.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "PNB.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "SBIN.NS", "sector": "Banking", "mcap": "Large Cap"},
+    {"symbol": "UNIONBANK.NS", "sector": "Financial", "mcap": "Large Cap"},
+    {"symbol": "YESBANK.NS", "sector": "Banking", "mcap": "Mid Cap"},
+]
+
+
+def _normalize_universe_entries(universe: List[Dict]) -> List[Dict]:
+    """Return deduplicated dict copies with safe sector/mcap fallbacks."""
+    seen = set()
+    normalized: List[Dict] = []
+    for item in universe:
+        sym = item.get("symbol", "")
+        if not sym or sym in seen:
+            continue
+        seen.add(sym)
+        normalized.append(
+            {
+                "symbol": sym,
+                "sector": item.get("sector") or "General",
+                "mcap": item.get("mcap") or "Unknown",
+            }
+        )
+    return normalized
+
+
+def get_nifty50_symbols() -> List[Dict]:
+    """Returns official NIFTY 50 constituents (50 stocks, snapshot: 26-Nov-2026)."""
+    entries = _normalize_universe_entries(NIFTY50_UNIVERSE)
+    return entries if entries else [dict(item) for item in DEFAULT_UNIVERSE]
+
+
+def get_nifty_bank_symbols() -> List[Dict]:
+    """Returns official NIFTY Bank constituents (14 stocks, snapshot: 26-Nov-2026)."""
+    entries = _normalize_universe_entries(NIFTY_BANK_UNIVERSE)
+    return entries if entries else [dict(item) for item in DEFAULT_UNIVERSE]
+
