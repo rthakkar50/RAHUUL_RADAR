@@ -1482,6 +1482,44 @@ def _run_enterprise_orchestration():
 
 def _run_background_scan():
     _run_enterprise_orchestration()
+def _orchestrate_single_engine_signals(engine_name: str, signals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Run SignalOrchestrator single-engine enrichment without fabricating opposite-engine signals."""
+    if not signals:
+        return []
+    try:
+        from core.signal_orchestrator import SignalOrchestrator
+        orchestrator = SignalOrchestrator()
+        merged = orchestrator.merge_and_resolve({engine_name: signals})
+        return [s for s in merged if s.get("source_engine") == engine_name]
+    except Exception as orch_err:
+        logger.error(f"Single-engine orchestration failed for {engine_name}, preserving raw signals: {orch_err}", exc_info=True)
+        return list(signals)
+
+
+def _reconcile_orchestrated_payload(
+    payload: Dict[str, Any],
+    display_signals: List[Dict[str, Any]],
+    raw_count: int,
+    now_ts: float,
+) -> Dict[str, Any]:
+    """Apply consistent post-orchestration counts and timestamp metadata to a scanner payload."""
+    payload["qualified_results"] = json.loads(json.dumps(display_signals, default=str))
+    payload["cache_timestamp"] = now_ts
+    payload["pre_orchestration_qualified_count"] = payload.get("qualified_count", raw_count)
+    payload["qualified_count"] = len(display_signals)
+    (
+        payload["buy_count"],
+        payload["sell_count"],
+        payload["watch_count"],
+    ) = _compute_scanner_breakdown_counts(display_signals)
+    tot_scanned = payload.get("total_scanned", len(display_signals))
+    if isinstance(tot_scanned, int) and tot_scanned > 0:
+        payload["filter_rejected_count"] = max(0, tot_scanned - len(display_signals))
+        no_data = payload.get("no_data_count", 0)
+        payload["rejected_count"] = payload["filter_rejected_count"] + (no_data if isinstance(no_data, int) else 0)
+    return payload
+
+
 
 def _run_background_intraday_scan():
     _run_enterprise_orchestration()
