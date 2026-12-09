@@ -49,6 +49,9 @@ _OPT_WINDOWS = [
 # Volume surge multiplier — stock volume must be N× its 20-bar average
 VOL_SURGE_MULTIPLIER = 2.0
 
+# Minimum required daily candles for swing scanning (MomentumEngine warm-up threshold)
+MIN_SWING_CANDLES = 30
+
 
 def _fetch_india_vix() -> Optional[float]:
     """Fetch live India VIX from Yahoo Finance. Returns None on failure."""
@@ -441,6 +444,22 @@ class ScannerEngine:
                         total_score=0.0, price=0.0, volume=0.0, signal=SignalStrength.WATCH, timestamp=datetime.now(),
                         status="NO_DATA"
                     )
+
+                # ── SWING: Minimum Daily Historical Data Depth Validation ──────
+                if mode not in ["OPTIONS", "INTRADAY"] and len(ohlcv_list) < MIN_SWING_CANDLES:
+                    logger.warning(
+                        f"Skipping {stock.symbol}: Insufficient historical data "
+                        f"({len(ohlcv_list)}/{MIN_SWING_CANDLES} daily candles)."
+                    )
+                    latest_price = float(ohlcv_list[-1].close) if hasattr(ohlcv_list[-1], 'close') else float(ohlcv_list[-1].get('close', ohlcv_list[-1].get('Close', 0.0)) if isinstance(ohlcv_list[-1], dict) else 0.0)
+                    latest_volume = float(ohlcv_list[-1].volume) if hasattr(ohlcv_list[-1], 'volume') else float(ohlcv_list[-1].get('volume', ohlcv_list[-1].get('Volume', 0.0)) if isinstance(ohlcv_list[-1], dict) else 0.0)
+                    return ScanResult(
+                        symbol=stock.symbol, company_name=stock.company_name, sector=stock.sector,
+                        trend_direction="N/A", trend_score=0.0, momentum_score=0.0, structure_score=0.0,
+                        volume_score=0.0, volatility_score=0.0, relative_strength_score=0.0, risk_score=0.0, mtf_score=0.0,
+                        total_score=0.0, price=latest_price, volume=latest_volume, signal=SignalStrength.WATCH, timestamp=datetime.now(),
+                        status="INSUFFICIENT_DATA"
+                    )
                 
                 # ── OPTIONS: Volume Surge per-stock check ──────────────────────
                 if mode == "OPTIONS":
@@ -711,8 +730,11 @@ class ScannerEngine:
                 # Append upstream reasons safely inside ScanResult instance dynamically if needed
                 setattr(scan_result, "reasons", decision_result.reasons)
                 setattr(scan_result, "raw_score", getattr(decision_result, "raw_score", 0))
-                # Attach F&O data if available
-                if mode in ["INTRADAY", "OPTIONS"] and self.paytm_provider:
+                # Attach F&O data only for eligible non-BSE symbols
+                is_bse_symbol = str(getattr(stock, "symbol", "") or "").strip().upper().endswith(".BO")
+                is_fno_flag = getattr(stock, "is_fno", None)
+                should_fetch_fno = (not is_bse_symbol) and (is_fno_flag is not False)
+                if mode in ["INTRADAY", "OPTIONS"] and self.paytm_provider and should_fetch_fno:
                     try:
                         fno_data = self.paytm_provider.get_fno_summary(stock.symbol.replace(".NS", ""))
                         if fno_data and fno_data.get("total_oi", 0) > 0:
@@ -767,6 +789,7 @@ class ScannerEngine:
         ranked_pool = [r for r in results if r.status == "RANKED"]
         excluded_pool = [r for r in results if r.status == "EXCLUDED"]
         nodata_pool = [r for r in results if r.status == "NO_DATA"]
+        insufficient_pool = [r for r in results if r.status == "INSUFFICIENT_DATA"]
         error_pool = [r for r in results if r.status == "ERROR"]
 
         # 7. Run RankingEngine securely to apply tie-breaker rules
@@ -782,7 +805,7 @@ class ScannerEngine:
         logger.info(
             f"--- SCANNER METRICS ---\n"
             f"Start Time: {start_dt.strftime('%H:%M:%S')} | End Time: {end_dt.strftime('%H:%M:%S')} | Elapsed: {elapsed_time:.2f}s\n"
-            f"Universe: {total_stocks} | Ranked: {len(ranked_pool)} | Excluded: {len(excluded_pool)} | No Data: {len(nodata_pool)} | Errors: {len(error_pool)}\n"
+            f"Universe: {total_stocks} | Ranked: {len(ranked_pool)} | Excluded: {len(excluded_pool)} | No Data: {len(nodata_pool)} | Insufficient: {len(insufficient_pool)} | Errors: {len(error_pool)}\n"
             f"Memory: {mem_mb:.1f} MB | CPU: {cpu_pct}%\n"
             f"-----------------------"
         )
@@ -793,9 +816,10 @@ class ScannerEngine:
         self.last_scan_stats = {
             "universe": total_stocks,
             "engine_success": len(ranked_results),
-            "no_data": len(nodata_pool),
+            "no_data": len(nodata_pool) + len(insufficient_pool),
             "errors": len(error_pool),
             "excluded": len(excluded_pool),
+            "insufficient_data": len(insufficient_pool),
         }
         
         return ranked_results

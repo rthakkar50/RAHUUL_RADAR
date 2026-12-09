@@ -1,11 +1,26 @@
 import unittest
 from unittest.mock import MagicMock, patch
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Dict, Any
 
 from application.intraday_scanner_service import IntradayScannerService, IntradayScanResultList
 from core.models.domain_models import ScanResult, SignalStrength
+from market.data_provider import OHLCV
 from api.main import _normalize_scanner_response
+
+
+def _make_bullish_intraday_ohlcv(base_price: float = 900.0) -> List[OHLCV]:
+    """Build 35 rising 5m OHLCV candles ending with a high-volume Donchian breakout."""
+    start = datetime(2026, 10, 30, 9, 15)
+    candles: List[OHLCV] = []
+    for i in range(35):
+        o = base_price + i * 2.0
+        c = o + (30.0 if i == 34 else 2.0)
+        h = c + 1.0 + i * 0.5
+        l = base_price + i * 1.5 - 1.0
+        vol = 300000 if i == 34 else 100000
+        candles.append(OHLCV(timestamp=start + timedelta(minutes=5 * i), open=o, high=h, low=l, close=c, volume=vol))
+    return candles
 
 
 class TestStep88IntradayUniverseCounts(unittest.TestCase):
@@ -65,7 +80,7 @@ class TestStep88IntradayUniverseCounts(unittest.TestCase):
         mock_manager.is_connected.return_value = True
         mock_manager.get_live_price.return_value = 1000.0
         mock_manager.get_live_quote.return_value = {"volume": 50000}
-        mock_manager.get_history.return_value = []
+        mock_manager.get_history.return_value = _make_bullish_intraday_ohlcv()
         mock_manager.last_ohlcv_status = {}
         mock_mdm_cls.return_value = mock_manager
 
@@ -104,7 +119,7 @@ class TestStep88IntradayUniverseCounts(unittest.TestCase):
         mock_manager.is_connected.return_value = True
         mock_manager.get_live_price.return_value = 1000.0
         mock_manager.get_live_quote.return_value = {"volume": 50000}
-        mock_manager.get_history.return_value = []
+        mock_manager.get_history.return_value = _make_bullish_intraday_ohlcv()
         mock_manager.last_ohlcv_status = {}
         mock_mdm_cls.return_value = mock_manager
 
@@ -178,7 +193,7 @@ class TestStep88IntradayUniverseCounts(unittest.TestCase):
         mock_manager.is_connected.return_value = True
         mock_manager.get_live_price.return_value = 1000.0
         mock_manager.get_live_quote.return_value = {"volume": 50000}
-        mock_manager.get_history.return_value = []
+        mock_manager.get_history.return_value = _make_bullish_intraday_ohlcv()
         mock_manager.last_ohlcv_status = {}
         mock_mdm_cls.return_value = mock_manager
 
@@ -212,7 +227,7 @@ class TestStep88IntradayUniverseCounts(unittest.TestCase):
         mock_manager.is_connected.return_value = True
         mock_manager.get_live_price.return_value = 1000.0
         mock_manager.get_live_quote.return_value = {"volume": 50000}
-        mock_manager.get_history.return_value = []
+        mock_manager.get_history.return_value = _make_bullish_intraday_ohlcv()
         mock_manager.last_ohlcv_status = {}
         mock_mdm_cls.return_value = mock_manager
 
@@ -270,7 +285,7 @@ class TestStep88IntradayUniverseCounts(unittest.TestCase):
         mock_manager.is_connected.return_value = True
         mock_manager.get_live_price.return_value = 500.0
         mock_manager.get_live_quote.return_value = {"volume": 20000}
-        mock_manager.get_history.return_value = []
+        mock_manager.get_history.return_value = _make_bullish_intraday_ohlcv()
         mock_manager.last_ohlcv_status = {}
         mock_mdm_cls.return_value = mock_manager
 

@@ -1,6 +1,6 @@
 import pandas as pd
 import numpy as np
-from typing import Dict, List
+from typing import Dict, List, Optional
 from market.data_provider import OHLCV
 from datetime import datetime
 import os
@@ -11,6 +11,24 @@ from ai.option_ai import OptionAI
 from core.relative_strength_engine import RelativeStrengthEngine
 
 logger = get_logger(__name__)
+
+_TREND_DIRECTION_MAP = {
+    "STRONG_BULL": "BULLISH",
+    "BULL": "BULLISH",
+    "BULLISH": "BULLISH",
+    "STRONG_BEAR": "BEARISH",
+    "BEAR": "BEARISH",
+    "BEARISH": "BEARISH",
+    "NEUTRAL": "NEUTRAL",
+    "SIDEWAYS": "NEUTRAL",
+}
+
+
+def normalize_market_trend(market_trend: Optional[str]) -> Optional[str]:
+    """Normalize upstream trend labels to IntradayEngine HTF polarity, or None if unknown."""
+    if not isinstance(market_trend, str):
+        return None
+    return _TREND_DIRECTION_MAP.get(market_trend.strip().upper())
 
 os.makedirs("logs", exist_ok=True)
 debug_logger = logging.getLogger("IntradayStrictDebug")
@@ -121,7 +139,10 @@ class IntradayEngine:
             return self._empty_result(symbol, "Weak Trend (Mixed HTF)")
             
         # 2. Market Direction Confirmation
-        if market_trend != "NEUTRAL" and market_trend != htf_trend:
+        normalized_market_trend = normalize_market_trend(market_trend)
+        if normalized_market_trend is None or (
+            normalized_market_trend != "NEUTRAL" and normalized_market_trend != htf_trend
+        ):
             return self._empty_result(symbol, f"Market Direction Opposing")
             
         # Intraday Indicators
@@ -246,11 +267,10 @@ class IntradayEngine:
         if latest['Volume'] >= (3.0 * latest['Vol_MA']): conf_score += 10 # Institutional Participation
         if latest['ADX'] > 35: conf_score += 5 # Very strong trend
         if (signal == "BUY" and rs_score > 70) or (signal == "SELL" and rs_score < 30): conf_score += 5
-        is_trend_aligned = False
-        if market_trend in ["BULL", "STRONG_BULL", "BULLISH"] and htf_trend == "BULLISH":
-            is_trend_aligned = True
-        elif market_trend in ["BEAR", "STRONG_BEAR", "BEARISH"] and htf_trend == "BEARISH":
-            is_trend_aligned = True
+        is_trend_aligned = (
+            normalized_market_trend in ("BULLISH", "BEARISH")
+            and normalized_market_trend == htf_trend
+        )
             
         if is_trend_aligned: conf_score += 5
         

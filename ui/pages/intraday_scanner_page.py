@@ -22,15 +22,22 @@ class IntradayScanWorkerObject(QObject):
     scan_completed = Signal(object)
     scan_error = Signal(str)
     
-    def __init__(self, service, timeframe="5m"):
+    def __init__(self, service, timeframe="5m", index="All", exchange="NSE"):
         super().__init__()
         self.service = service
         self.timeframe = timeframe
+        self.index = index
+        self.exchange = exchange
         
     @Slot()
     def run(self):
         try:
-            results = self.service.execute_intraday_scan(self.timeframe, self.progress_updated.emit)
+            results = self.service.execute_intraday_scan(
+                self.timeframe,
+                self.progress_updated.emit,
+                index=self.index,
+                exchange=self.exchange,
+            )
             self.scan_completed.emit(results)
         except Exception as e:
             import traceback
@@ -38,7 +45,6 @@ class IntradayScanWorkerObject(QObject):
             logger.error(f"Error in IntradayScanWorkerObject: {err_msg}")
             logger.error(traceback.format_exc())
             self.scan_error.emit(err_msg)
-            self.scan_completed.emit([])
 
 IntradayScanWorker = IntradayScanWorkerObject
 
@@ -248,8 +254,19 @@ class IntradayScannerPage(QWidget):
             except:
                 self.lbl_placeholder.setGeometry(self.rect())
             
+    def _is_scan_running(self) -> bool:
+        thread = getattr(self, "scan_thread", None)
+        if thread is None:
+            return False
+        try:
+            return bool(thread.isRunning())
+        except RuntimeError:
+            self.scan_thread = None
+            self.scan_worker = None
+            return False
+
     def run_scan(self):
-        if hasattr(self, 'scan_thread') and self.scan_thread and self.scan_thread.isRunning():
+        if self._is_scan_running():
             return
             
         self.btn_scan.setEnabled(False)
@@ -262,29 +279,52 @@ class IntradayScannerPage(QWidget):
         self.table.setRowCount(0)
         self.start_time = time.time()
         
+        thread = None
         try:
-            self.scan_thread = QThread()
-            self.scan_worker = IntradayScanWorkerObject(self.service, "5m")
-            self.scan_worker.moveToThread(self.scan_thread)
+            selected_index = "All"
+            if hasattr(self, "combo_index") and self.combo_index is not None:
+                selected_index = str(self.combo_index.currentText() or "All").strip()
+            selected_exchange = "NSE"
+            if hasattr(self, "combo_exchange") and self.combo_exchange is not None:
+                selected_exchange = str(self.combo_exchange.currentText() or "NSE").strip().upper()
+
+            thread = QThread()
+            worker = IntradayScanWorkerObject(
+                self.service,
+                "5m",
+                index=selected_index,
+                exchange=selected_exchange,
+            )
+            self.scan_thread = thread
+            self.scan_worker = worker
+            worker.moveToThread(thread)
             
             # Connect signals:
             # thread.started -> worker.run
             # worker.progress_updated -> UI progress bar
             # worker.scan_completed -> UI results display
             # worker.scan_error -> error handler
-            self.scan_thread.started.connect(self.scan_worker.run)
-            self.scan_worker.progress_updated.connect(self.progress_bar.setValue)
-            self.scan_worker.scan_completed.connect(self._on_intraday_completed)
-            self.scan_worker.scan_error.connect(self._on_intraday_error)
+            thread.started.connect(worker.run)
+            worker.progress_updated.connect(self.progress_bar.setValue)
+            worker.scan_completed.connect(self._on_intraday_completed)
+            worker.scan_error.connect(self._on_intraday_error)
             
-            # Clean thread teardown to prevent memory leaks:
-            self.scan_worker.scan_completed.connect(self.scan_thread.quit)
-            self.scan_worker.scan_completed.connect(self.scan_worker.deleteLater)
-            self.scan_thread.finished.connect(self.scan_thread.deleteLater)
-            self.scan_thread.finished.connect(self._on_intraday_worker_finished)
+            # Clean thread teardown to prevent memory leaks and stale wrapper access:
+            worker.scan_completed.connect(thread.quit)
+            worker.scan_completed.connect(worker.deleteLater)
+            worker.scan_error.connect(thread.quit)
+            worker.scan_error.connect(worker.deleteLater)
+            thread.finished.connect(self._on_intraday_worker_finished)
             
-            self.scan_thread.start()
+            thread.start()
         except Exception as e:
+            self.scan_thread = None
+            self.scan_worker = None
+            if thread is not None:
+                try:
+                    thread.deleteLater()
+                except RuntimeError:
+                    pass
             self.btn_scan.setEnabled(True)
             self.btn_scan.setText("Scan")
             raise
@@ -296,20 +336,65 @@ class IntradayScannerPage(QWidget):
         self.on_scan_completed([], error_msg)
 
     def _on_intraday_worker_finished(self):
+        thread = getattr(self, "scan_thread", None)
+        self.scan_thread = None
+        self.scan_worker = None
+        if thread is not None:
+            try:
+                thread.deleteLater()
+            except RuntimeError:
+                pass
         self.btn_scan.setEnabled(True)
         self.btn_scan.setText("Scan")
         
+    def _reset_stat_labels(self):
+        self.lbl_stat_total.setText("Total Symbols: --")
+        self.lbl_stat_buy.setText("BUY: --")
+        self.lbl_stat_watch.setText("WATCH: --")
+        self.lbl_stat_sell.setText("SELL: --")
+        self.lbl_stat_avg_score.setText("Avg Score: --")
+        self.lbl_stat_exec_time.setText("Exec Time: --")
+
     def on_scan_completed(self, results, error_msg):
-        self.scan_results = results
+        self.scan_results = results if results is not None else []
         self.btn_scan.setEnabled(True)
         self.btn_scan.setText("Scan")
         self.progress_bar.hide()
-        
-        if not self.scan_results:
+
+        if error_msg or results is None:
+            self.table.setRowCount(0)
+            self._reset_stat_labels()
             if error_msg:
                 self.lbl_placeholder.setText(f"No Scan Performed\n\nReason: {error_msg}")
             else:
-                self.lbl_placeholder.setText("No Scan Performed (0 results found)")
+                self.lbl_placeholder.setText("No Scan Performed")
+            self.lbl_placeholder.show()
+            self.btn_export_csv.setEnabled(False)
+            self.btn_export_excel.setEnabled(False)
+            self.btn_export_json.setEnabled(False)
+            return
+
+        if not self.scan_results:
+            payload = getattr(results, "payload", None)
+            if not isinstance(payload, dict):
+                payload = results if isinstance(results, dict) else {}
+
+            total_scanned = int(payload.get("total_scanned", 0) or 0)
+            buys = int(payload.get("elite_buy_count", payload.get("buy_count", 0)) or 0)
+            watches = int(payload.get("elite_watch_count", payload.get("watch_count", 0)) or 0)
+            sells = int(payload.get("elite_sell_count", payload.get("sell_count", 0)) or 0)
+            exec_t = payload.get("exec_time")
+            if exec_t is None:
+                exec_t = time.time() - self.start_time if hasattr(self, "start_time") else 0.0
+
+            self.table.setRowCount(0)
+            self.lbl_stat_total.setText(f"Total Symbols: {total_scanned}")
+            self.lbl_stat_buy.setText(f"BUY: {buys}")
+            self.lbl_stat_watch.setText(f"WATCH: {watches}")
+            self.lbl_stat_sell.setText(f"SELL: {sells}")
+            self.lbl_stat_avg_score.setText("Avg Score: 0.0")
+            self.lbl_stat_exec_time.setText(f"Exec Time: {float(exec_t):.2f}s")
+            self.lbl_placeholder.setText("Scan Completed — 0 Qualified Signals Found")
             self.lbl_placeholder.show()
             self.btn_export_csv.setEnabled(False)
             self.btn_export_excel.setEnabled(False)

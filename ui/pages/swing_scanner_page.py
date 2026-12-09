@@ -23,17 +23,18 @@ class SwingScannerWorkerObject(QObject):
     scan_completed = Signal(object)
     scan_error = Signal(str)
     
-    def __init__(self, service):
+    def __init__(self, service, exchange: str = "NSE"):
         super().__init__()
         self.service = service
+        self.exchange = str(exchange or "NSE").strip().upper()
         
     @Slot()
     def run(self):
         try:
             if hasattr(self.service, "scan_all"):
-                results = self.service.scan_all(progress_callback=self.progress_updated.emit)
+                results = self.service.scan_all(progress_callback=self.progress_updated.emit, exchange=self.exchange)
             else:
-                results = self.service.execute_swing_scan(progress_callback=self.progress_updated.emit)
+                results = self.service.execute_swing_scan(progress_callback=self.progress_updated.emit, exchange=self.exchange)
             self.scan_completed.emit(results)
         except Exception as e:
             import traceback
@@ -276,7 +277,10 @@ class SwingScannerPage(QWidget):
         try:
             logger.info("Setting up QThread and SwingScannerWorkerObject...")
             self.scan_thread = QThread()
-            self.scan_worker = SwingScannerWorkerObject(self.service)
+            selected_exchange = "NSE"
+            if hasattr(self, "combo_exchange") and self.combo_exchange is not None:
+                selected_exchange = str(self.combo_exchange.currentText() or "NSE").strip().upper()
+            self.scan_worker = SwingScannerWorkerObject(self.service, exchange=selected_exchange)
             self.scan_worker.moveToThread(self.scan_thread)
             
             # Connect signals:
