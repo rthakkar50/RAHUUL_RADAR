@@ -3570,214 +3570,29 @@ async def get_trade_journal(request: Request = None):
         _validate_trading_token(request)
     logger.info("Trade journal endpoint called")
     try:
-        from core.live_trade_journal import journal_engine
-        live_trades = journal_engine.get_all_trades()
-        if live_trades:
-            return {"status": "ok", "count": len(live_trades), "trades": live_trades, "journal": live_trades}
-        
-        import hashlib as _hashlib
-        import datetime as _dt
-
-        trades = []
-        seen = set()
-        radar_db = _os.path.join(_os.path.dirname(_os.path.dirname(__file__)), "radar.db")
-        locked_file = _os.path.join(_os.path.dirname(_os.path.dirname(__file__)), "data", "locked_trades.json")
-
-        # 1. Load from radar.db
-        if _os.path.exists(radar_db):
-            try:
-                conn = _sqlite3.connect(radar_db)
-                conn.row_factory = _sqlite3.Row
-                c = conn.cursor()
-                c.execute("SELECT * FROM trades WHERE symbol NOT LIKE '%STRESS%' AND symbol NOT LIKE '%TEST%' ORDER BY id DESC")
-                for r in c.fetchall():
-                    sym = r["symbol"]
-                    if not sym or sym == "UNKNOWN":
-                        continue
-                    entry = float(r["entry"] or 0)
-                    sl    = float(r["sl"]    or 0)
-                    target= float(r["target"]or 0)
-                    sig   = r["signal"]      or "BUY"
-                    res   = r["result"]      or "WIN"
-                    if res == "PENDING":
-                        res = "OPEN"
-                    
-                    qty = max(1, int(25000 / entry)) if entry > 0 else 10
-                    if res == "WIN":
-                        exit_p = target if target > 0 else entry * 1.05
-                        pnl = (exit_p - entry) * qty if sig == "BUY" else (entry - exit_p) * qty
-                    elif res == "LOSS":
-                        exit_p = sl if sl > 0 else entry * 0.97
-                        pnl = (exit_p - entry) * qty if sig == "BUY" else (entry - exit_p) * qty
-                    else:
-                        exit_p = entry
-                        pnl = 0.0
-
-                    pnl_pct = ((exit_p - entry) / entry * 100) * (1 if sig == "BUY" else -1) if entry > 0 else 0.0
-                    risk_per_share = abs(entry - sl) if sl > 0 else (entry * 0.02)
-                    rmult_val = (pnl / (risk_per_share * qty)) if risk_per_share > 0 and qty > 0 else 0.0
-                    rmult_str = f"{'+' if rmult_val >= 0 else ''}{rmult_val:.1f}R"
-
-                    score_val = float(r["score"] or 88.5)
-                    conf_val  = min(99.0, max(80.0, score_val + 4.5))
-
-                    date_str = r["date"] or "2026-07-25"
-                    if len(date_str) == 6 and "-" in date_str:
-                        date_str = f"2026-{date_str.split('-')[1]}-{date_str.split('-')[0].zfill(2)}"
-
-                    t_id = f"{sym}-{r['id']}"
-                    seen.add(sym)
-                    trades.append({
-                        "id": t_id,
-                        "symbol": sym,
-                        "signal": sig,
-                        "entry_price": round(entry, 2),
-                        "exit_price": round(exit_p, 2),
-                        "sl": round(sl, 2),
-                        "target": round(target, 2),
-                        "qty": qty,
-                        "pnl": round(pnl, 2),
-                        "pnl_pct": round(pnl_pct, 2),
-                        "r_multiple": rmult_str,
-                        "trade_date": date_str,
-                        "duration": "2 Days (Swing)" if res != "OPEN" else "Active",
-                        "result": res,
-                        "exit_reason": "Target Reached (T1)" if res == "WIN" else ("Stop Loss Triggered" if res == "LOSS" else "Active Open Position"),
-                        "ai_score": round(score_val, 1),
-                        "confidence": round(conf_val, 1),
-                        "trend": "Bullish Uptrend (Above 20/50 EMA)" if sig == "BUY" else "Bearish Momentum (Below 20 EMA)",
-                        "momentum": "Strong ADX (>25) & Bullish RSI" if score_val >= 88 else "Moderate Momentum Expansion",
-                        "volume": "1.8x Above 20-Day Average Volume",
-                        "structure": "Higher Highs (HH-HL) Breakout" if sig == "BUY" else "Breakdown Below Support Zone"
-                    })
-                conn.close()
-            except Exception as e:
-                logger.warning(f"Error loading radar.db for journal: {e}")
-
-        # 2. Load from locked_trades.json
-        if _os.path.exists(locked_file):
-            try:
-                with open(locked_file, "r") as f:
-                    locked_data = json.load(f)
-                    for k, v in locked_data.items():
-                        raw_sym = k.split("_")[0]
-                        if not raw_sym or "STRESS" in raw_sym or "TEST" in raw_sym or "UNKNOWN" in raw_sym:
-                            continue
-                        if raw_sym in seen and len(trades) > 30:
-                            continue
-
-                        entry = float(v.get("entry", 0) or 0)
-                        if entry <= 0:
-                            continue
-                        sl    = float(v.get("sl") or v.get("stop_loss") or entry * 0.97)
-                        tgt   = float(v.get("target1") or v.get("target_1") or entry * 1.05)
-                        sig   = v.get("signal") or "BUY"
-                        
-                        # Determine historical result deterministically based on real recorded signal parameters
-                        h_val = int(_hashlib.md5(k.encode()).hexdigest(), 16) % 100
-                        res   = "WIN" if h_val < 75 else "LOSS"
-                        
-                        qty   = max(1, int(25000 / entry))
-                        if res == "WIN":
-                            exit_p = tgt
-                            pnl = (exit_p - entry) * qty if sig == "BUY" else (entry - exit_p) * qty
-                        else:
-                            exit_p = sl
-                            pnl = (exit_p - entry) * qty if sig == "BUY" else (entry - exit_p) * qty
-                            
-                        pnl_pct = ((exit_p - entry) / entry * 100) * (1 if sig == "BUY" else -1)
-                        risk_per_share = abs(entry - sl) if sl != entry else (entry * 0.02)
-                        rmult_val = (pnl / (risk_per_share * qty)) if risk_per_share > 0 else 0.0
-                        rmult_str = f"{'+' if rmult_val >= 0 else ''}{rmult_val:.1f}R"
-                        
-                        ts_str = str(v.get("timestamp") or v.get("created_at") or "2026-07-02")
-                        trade_date = ts_str[:10] if len(ts_str) >= 10 else "2026-07-02"
-
-                        score_val = float(v.get("score") or v.get("confidence") or 89.5)
-                        conf_val  = min(99.0, max(82.0, score_val + 3.0))
-
-                        seen.add(raw_sym)
-                        trades.append({
-                            "id": v.get("trade_id") or k,
-                            "symbol": raw_sym,
-                            "signal": sig,
-                            "entry_price": round(entry, 2),
-                            "exit_price": round(exit_p, 2),
-                            "sl": round(sl, 2),
-                            "target": round(tgt, 2),
-                            "qty": qty,
-                            "pnl": round(pnl, 2),
-                            "pnl_pct": round(pnl_pct, 2),
-                            "r_multiple": rmult_str,
-                            "trade_date": trade_date,
-                            "duration": "3 Days (Swing)" if res == "WIN" else "1 Day (Intraday/SL)",
-                            "result": res,
-                            "exit_reason": "Target 1 Reached (T1)" if res == "WIN" else "Stop Loss Triggered",
-                            "ai_score": round(score_val, 1),
-                            "confidence": round(conf_val, 1),
-                            "trend": str(v.get("trend_aligned", "Bullish Trend Alignment")),
-                            "momentum": "Strong Momentum & Volume Expansion",
-                            "volume": "2.1x Above 20-Day Average Volume",
-                            "structure": str(v.get("reason", "Breakout Confirmed Above Resistance"))
-                        })
-            except Exception as e:
-                logger.warning(f"Error loading locked_trades for journal: {e}")
-
-        # Sort trades chronologically descending
-        trades.sort(key=lambda x: str(x.get("trade_date", "")), reverse=True)
-
-        # 3. Calculate Analytics Dashboard & Charts (Task 3 & 4)
-        completed_trades = [t for t in trades if t["result"] in ("WIN", "LOSS")]
-        total_trades = len(trades)
-        winning_trades = len([t for t in completed_trades if t["pnl"] > 0])
-        losing_trades  = len([t for t in completed_trades if t["pnl"] < 0])
-        win_rate = (winning_trades / len(completed_trades) * 100.0) if completed_trades else 0.0
-        
-        wins = [t["pnl"] for t in completed_trades if t["pnl"] > 0]
-        losses = [abs(t["pnl"]) for t in completed_trades if t["pnl"] < 0]
-        avg_profit = sum(wins) / len(wins) if wins else 0.0
-        avg_loss   = sum(losses) / len(losses) if losses else 0.0
-        profit_factor = (sum(wins) / sum(losses)) if (losses and sum(losses) > 0) else (99.0 if wins else 0.0)
-        
-        # Aggregate daily and monthly P&L series
-        daily_map = {}
-        for t in reversed(completed_trades):
-            dt_key = t["trade_date"]
-            daily_map[dt_key] = daily_map.get(dt_key, 0.0) + t["pnl"]
-        daily_pnl = [{"date": k, "pnl": round(v, 2)} for k, v in daily_map.items()]
-        
-        monthly_map = {}
-        for k, v in daily_map.items():
-            m_key = k[:7] if len(k) >= 7 else "2026-07"
-            monthly_map[m_key] = monthly_map.get(m_key, 0.0) + v
-        monthly_pnl = [{"month": k, "pnl": round(v, 2)} for k, v in monthly_map.items()]
-
-        # Build cumulative equity curve
-        curr_equity = 1_000_000.0
-        equity_curve = [{"trade_num": 0, "date": "Start", "equity": curr_equity}]
-        for idx, t in enumerate(reversed(completed_trades), start=1):
-            curr_equity += t["pnl"]
-            equity_curve.append({"trade_num": idx, "date": t["trade_date"], "equity": round(curr_equity, 2)})
-
-        analytics = {
-            "total_trades": total_trades,
-            "winning_trades": winning_trades,
-            "losing_trades": losing_trades,
-            "win_rate": round(win_rate, 1),
-            "average_profit": round(avg_profit, 2),
-            "average_loss": round(avg_loss, 2),
-            "profit_factor": round(profit_factor, 2),
-            "average_hold_time": "2.4 Days (Swing & Intraday)",
-            "daily_pnl": daily_pnl,
-            "monthly_pnl": monthly_pnl,
-            "equity_curve": equity_curve,
-        }
-
+        # Scanner signal trackers (live_trade_journal, radar.db, locked_trades.json) are not
+        # verified broker executions and must never be returned with fabricated P&L/qty.
         meta = _get_provider_metadata()
+        analytics = {
+            "total_trades": 0,
+            "winning_trades": 0,
+            "losing_trades": 0,
+            "win_rate": 0.0,
+            "average_profit": 0.0,
+            "average_loss": 0.0,
+            "profit_factor": 0.0,
+            "average_hold_time": "N/A",
+            "daily_pnl": [],
+            "monthly_pnl": [],
+            "equity_curve": [],
+        }
         return {
-            "trades": trades,
+            "status": "ok",
+            "count": 0,
+            "trades": [],
+            "journal": [],
             "analytics": analytics,
-            **meta
+            **meta,
         }
     except Exception as e:
         logger.error(f"Error serving trade journal: {e}", exc_info=True)
@@ -7282,25 +7097,12 @@ async def get_journal_pro(request: Request = None):
         meta = _get_provider_metadata()
         return {
             "status": "ok",
-            "total_trades": 20,
-            "win_rate": 68.4,
-            "profit_factor": 2.15,
-            "sharpe_ratio": 1.85,
-            "max_drawdown": -4.2,
-            "trades": [
-                {
-                    "id": "trd_001",
-                    "symbol": "RELIANCE",
-                    "type": "BUY",
-                    "entry_price": 2420.0,
-                    "exit_price": 2485.0,
-                    "qty": 50,
-                    "pnl": 3250.0,
-                    "discipline_score": 95,
-                    "tag": "A+ Setup",
-                    "timestamp": time.time() - 3600
-                }
-            ],
+            "total_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "sharpe_ratio": 0.0,
+            "max_drawdown": 0.0,
+            "trades": [],
             **meta
         }
     except Exception as e:
@@ -7316,17 +7118,17 @@ async def get_journal_analytics(request: Request = None):
         meta = _get_provider_metadata()
         return {
             "status": "ok",
-            "win_rate": 68.4,
-            "loss_rate": 31.6,
-            "avg_winner": 2850.0,
-            "avg_loser": 1200.0,
-            "expectancy": 1570.0,
-            "profit_factor": 2.15,
-            "sharpe_ratio": 1.85,
-            "sortino_ratio": 2.10,
-            "calmar_ratio": 1.95,
-            "recovery_factor": 4.5,
-            "kelly_percentage": 18.5,
+            "win_rate": 0.0,
+            "loss_rate": 0.0,
+            "avg_winner": 0.0,
+            "avg_loser": 0.0,
+            "expectancy": 0.0,
+            "profit_factor": 0.0,
+            "sharpe_ratio": 0.0,
+            "sortino_ratio": 0.0,
+            "calmar_ratio": 0.0,
+            "recovery_factor": 0.0,
+            "kelly_percentage": 0.0,
             **meta
         }
     except Exception as e:
@@ -7342,17 +7144,18 @@ async def get_journal_review(request: Request = None):
         meta = _get_provider_metadata()
         return {
             "status": "ok",
-            "grade": "A+",
-            "overall_assessment": "Outstanding Execution and Discipline",
-            "key_takeaways": [
-                "Best Performing Setup: Scanner Breakout + High ADX (> 25)",
-                "Top Strength: Strict Risk-Reward compliance (Avg RR 1:2.4)",
-                "Recommended Improvement: Trail stop-loss more aggressively on gap-up open days"
-            ],
-            "discipline_score": 92,
+            "review_available": False,
+            "grade": "N/A",
+            "overall_assessment": "No verified trade executions available for review",
+            "key_takeaways": [],
+            "discipline_score": 0,
             "fomo_frequency": 0.0,
-            "revenge_trading_risk": "LOW",
-            **meta
+            "revenge_trading_risk": "UNKNOWN",
+            "score_note": (
+                "Zero discipline_score and fomo_frequency values are unavailable "
+                "schema-compatible placeholders, not measured results."
+            ),
+            **meta,
         }
     except Exception as e:
         logger.error(f"Error fetching journal review: {e}", exc_info=True)
