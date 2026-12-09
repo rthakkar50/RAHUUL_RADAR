@@ -3,14 +3,37 @@ import 'package:http/http.dart' as http;
 import '../../core/network/api_config.dart';
 import '../../core/network/network_manager.dart';
 import '../models/dashboard_data_model.dart';
+import '../models/paper_trading_api_models.dart';
 import '../models/scan_result_model.dart';
+import 'paper_trading_repository.dart';
 import 'scanner_repository.dart';
+
+class DashboardPaperAccountLabels {
+  final String paperEquityLabel;
+  final String paperAvailableCashLabel;
+  final String paperUsedMarginLabel;
+  final String paperPnlLabel;
+  final String paperOpenPositionsLabel;
+
+  const DashboardPaperAccountLabels({
+    this.paperEquityLabel = 'UNAVAILABLE',
+    this.paperAvailableCashLabel = 'UNAVAILABLE',
+    this.paperUsedMarginLabel = 'UNAVAILABLE',
+    this.paperPnlLabel = 'UNAVAILABLE',
+    this.paperOpenPositionsLabel = 'UNAVAILABLE',
+  });
+}
 
 class DashboardRepository {
   final ScannerRepository _scannerRepository;
+  final PaperTradingRepository _paperTradingRepository;
 
-  DashboardRepository({ScannerRepository? scannerRepository})
-    : _scannerRepository = scannerRepository ?? ScannerRepository();
+  DashboardRepository({
+    ScannerRepository? scannerRepository,
+    PaperTradingRepository? paperTradingRepository,
+  }) : _scannerRepository = scannerRepository ?? ScannerRepository(),
+       _paperTradingRepository =
+           paperTradingRepository ?? PaperTradingRepository();
 
   Future<String> checkServerHealth() async {
     final isHealthy = await NetworkManager.instance.checkServerHealth();
@@ -107,7 +130,8 @@ class DashboardRepository {
         providerHealth = scanResponse.providerHealth;
         fallbackUsed = scanResponse.fallbackUsed;
         paytmAuthenticated = scanResponse.paytmAuthenticated;
-        if (scanResponse.marketStatus.isNotEmpty && scanResponse.marketStatus != 'UNKNOWN') {
+        if (scanResponse.marketStatus.isNotEmpty &&
+            scanResponse.marketStatus != 'UNKNOWN') {
           marketStatus = scanResponse.marketStatus;
         }
         brokerStatusLabel = paytmAuthenticated
@@ -119,9 +143,10 @@ class DashboardRepository {
 
         final buyCandidates = qualifiedResults.where((r) {
           final sig = r.signal.toUpperCase();
-          return sig == 'BUY' || sig == 'STRONG_BUY' || sig == 'INSTITUTIONAL_BUY';
-        }).toList()
-          ..sort((a, b) => b.score.compareTo(a.score));
+          return sig == 'BUY' ||
+              sig == 'STRONG_BUY' ||
+              sig == 'INSTITUTIONAL_BUY';
+        }).toList()..sort((a, b) => b.score.compareTo(a.score));
         if (buyCandidates.isNotEmpty) {
           topPick = buyCandidates.first;
         }
@@ -149,32 +174,12 @@ class DashboardRepository {
       } catch (_) {}
 
       // Fetch Paper Trading Account separately from Actual Broker Funds
-      try {
-        final paperResp = await http
-            .get(
-              Uri.parse('${NetworkManager.instance.baseUrl}/paper-trading/account'),
-              headers: NetworkManager.instance.defaultHeaders(),
-            )
-            .timeout(const Duration(seconds: 6));
-        if (paperResp.statusCode == 200) {
-          final pData = json.decode(paperResp.body) as Map<String, dynamic>;
-          final eq = (pData['current_portfolio_value'] as num?)?.toDouble();
-          final avail = (pData['available_balance'] as num?)?.toDouble();
-          final inv = (pData['invested_amount'] as num?)?.toDouble();
-          final pnl = (pData['total_pnl'] as num?)?.toDouble();
-          final retPct = (pData['return_pct'] as num?)?.toDouble();
-          final openCnt = (pData['open_positions_count'] as num?)?.toInt();
-
-          if (eq != null) paperEquityLabel = '₹${eq.toStringAsFixed(2)} (Paper)';
-          if (avail != null) paperAvailableCashLabel = '₹${avail.toStringAsFixed(2)}';
-          if (inv != null) paperUsedMarginLabel = '₹${inv.toStringAsFixed(2)}';
-          if (pnl != null && retPct != null) {
-            final sign = pnl >= 0 ? '+' : '';
-            paperPnlLabel = '$sign₹${pnl.toStringAsFixed(2)} ($sign${retPct.toStringAsFixed(2)}%)';
-          }
-          if (openCnt != null) paperOpenPositionsLabel = '$openCnt Paper';
-        }
-      } catch (_) {}
+      final paperLabels = await fetchPaperAccountLabels();
+      paperEquityLabel = paperLabels.paperEquityLabel;
+      paperAvailableCashLabel = paperLabels.paperAvailableCashLabel;
+      paperUsedMarginLabel = paperLabels.paperUsedMarginLabel;
+      paperPnlLabel = paperLabels.paperPnlLabel;
+      paperOpenPositionsLabel = paperLabels.paperOpenPositionsLabel;
     } else {
       lastScanTime = 'Server Unreachable';
       marketQuality = 'OFFLINE';
@@ -204,6 +209,57 @@ class DashboardRepository {
       isOnline: isOnline,
       qualifiedResults: qualifiedResults,
       topPick: topPick,
+    );
+  }
+
+  Future<DashboardPaperAccountLabels> fetchPaperAccountLabels() async {
+    try {
+      final account = await _paperTradingRepository.getAccount();
+      return mapPaperAccountToLabels(account);
+    } catch (_) {
+      return const DashboardPaperAccountLabels();
+    }
+  }
+
+  static DashboardPaperAccountLabels mapPaperAccountToLabels(
+    PaperAccountModel account,
+  ) {
+    if (account.isPaperTrading != true) {
+      return const DashboardPaperAccountLabels();
+    }
+
+    final eq = account.totalEquity;
+    final avail = account.availableCash;
+    final margin = account.usedMargin;
+    final pnl = account.dailyPnl;
+    final retPct = account.overallReturnPct;
+    final openCnt = account.openPositionsCount;
+
+    String pnlLabel = 'UNAVAILABLE';
+    if (pnl != null && retPct != null) {
+      final pnlSign = pnl < 0 ? '-' : '+';
+      final retSign = retPct < 0 ? '-' : '+';
+      pnlLabel =
+          '$pnlSign₹${pnl.abs().toStringAsFixed(2)} ($retSign${retPct.abs().toStringAsFixed(2)}%)';
+    } else if (pnl != null) {
+      final pnlSign = pnl < 0 ? '-' : '+';
+      pnlLabel = '$pnlSign₹${pnl.abs().toStringAsFixed(2)}';
+    }
+
+    return DashboardPaperAccountLabels(
+      paperEquityLabel: eq != null
+          ? '₹${eq.toStringAsFixed(2)} (Paper)'
+          : 'UNAVAILABLE',
+      paperAvailableCashLabel: avail != null
+          ? '₹${avail.toStringAsFixed(2)}'
+          : 'UNAVAILABLE',
+      paperUsedMarginLabel: margin != null
+          ? '₹${margin.toStringAsFixed(2)}'
+          : 'UNAVAILABLE',
+      paperPnlLabel: pnlLabel,
+      paperOpenPositionsLabel: openCnt != null
+          ? '$openCnt Paper'
+          : 'UNAVAILABLE',
     );
   }
 }
