@@ -2,7 +2,7 @@ import unittest
 import time
 from unittest.mock import patch, MagicMock, call
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from application.intraday_scanner_service import (
     IntradayScannerService,
@@ -165,11 +165,11 @@ class TestStep136IntradayBulkPrecacheIntegration(unittest.TestCase):
         call_5m = mock_mgr.pre_cache.call_args_list[0]
         call_15m = mock_mgr.pre_cache.call_args_list[1]
 
-        # Check that all 184 symbols are in the symbols parameter
+        # Check that all 218 symbols are in the symbols parameter
         symbols_5m = call_5m[0][0]
         symbols_15m = call_15m[0][0]
-        self.assertEqual(len(symbols_5m), 184)
-        self.assertEqual(len(symbols_15m), 184)
+        self.assertEqual(len(symbols_5m), 218)
+        self.assertEqual(len(symbols_15m), 218)
         self.assertEqual(call_5m[1], {'interval': '5m', 'period': '5d'})
         self.assertEqual(call_15m[1], {'interval': '15m', 'period': '5d'})
 
@@ -310,7 +310,18 @@ class TestStep136IntradayBulkPrecacheIntegration(unittest.TestCase):
         mock_mgr = MagicMock()
         mock_mgr.get_live_price.return_value = 2500.0
         mock_mgr.get_live_quote.return_value = {'volume': 200000}
-        mock_mgr.get_history.return_value = []
+        start_ts = datetime(2026, 10, 30, 9, 15)
+        mock_mgr.get_history.return_value = [
+            OHLCV(
+                timestamp=start_ts + timedelta(minutes=5 * i),
+                open=2400.0 + i * 2.0,
+                high=2400.0 + i * 2.0 + (30.0 if i == 34 else 2.0) + 1.0 + i * 0.5,
+                low=2400.0 + i * 1.5 - 1.0,
+                close=2400.0 + i * 2.0 + (30.0 if i == 34 else 2.0),
+                volume=500000 if i == 34 else 100000,
+            )
+            for i in range(35)
+        ]
         MockMDM.return_value = mock_mgr
 
         cand = MockScanResult(symbol="RELIANCE", score=85.0, signal="BUY", price=2500.0, volume=200000)

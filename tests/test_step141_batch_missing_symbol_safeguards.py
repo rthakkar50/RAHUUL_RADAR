@@ -23,7 +23,7 @@ from unittest.mock import patch, MagicMock
 import pandas as pd
 import numpy as np
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from market.yahoo_provider import (
     YahooFinanceProvider,
@@ -73,7 +73,7 @@ class TestStep141BatchMissingSymbolSafeguards(unittest.TestCase):
 
     def test_01_symbol_present_with_valid_data(self):
         """1. Symbol present with valid data in batch download is properly cached."""
-        sym_df = _create_synthetic_candles_df(5)
+        sym_df = _create_synthetic_candles_df(30)
         multi_df = pd.concat({"RELIANCE.NS": sym_df}, axis=1)
 
         with patch("yfinance.download", return_value=multi_df):
@@ -81,7 +81,7 @@ class TestStep141BatchMissingSymbolSafeguards(unittest.TestCase):
 
         cache_key = "RELIANCE.NS_1d_3mo"
         self.assertIn(cache_key, self.provider._cache)
-        self.assertEqual(len(self.provider._cache[cache_key]["data"]), 5)
+        self.assertEqual(len(self.provider._cache[cache_key]["data"]), 30)
         self.assertNotIn(cache_key, self.provider._negative_cache)
         self.assertNotIn(cache_key, self.provider._batch_misses)
 
@@ -89,8 +89,8 @@ class TestStep141BatchMissingSymbolSafeguards(unittest.TestCase):
         with patch("yfinance.Ticker") as mock_ticker:
             candles = self.provider.get_ohlcv("RELIANCE", interval="1d", period="3mo")
             mock_ticker.assert_not_called()
-            self.assertEqual(len(candles), 5)
-            self.assertEqual(candles[-1].close, 106.0)
+            self.assertEqual(len(candles), 30)
+            self.assertEqual(candles[-1].close, 131.0)
 
     def test_02_symbol_omitted_from_batch_response_allows_individual_fallback(self):
         """2. Symbol omitted from batch response records a batch miss and allows individual fallback."""
@@ -107,14 +107,14 @@ class TestStep141BatchMissingSymbolSafeguards(unittest.TestCase):
         self.assertEqual(self.provider.stats["batch_misses"], 1)
 
         # Individual fallback is permitted and succeeds
-        fallback_df = _create_synthetic_candles_df(3)
+        fallback_df = _create_synthetic_candles_df(30)
         mock_ticker_inst = MagicMock()
         mock_ticker_inst.history.return_value = fallback_df
 
         with patch("yfinance.Ticker", return_value=mock_ticker_inst):
             candles = self.provider.get_ohlcv("TCS", interval="1d", period="3mo")
             mock_ticker_inst.history.assert_called_once()
-            self.assertEqual(len(candles), 3)
+            self.assertEqual(len(candles), 30)
 
         # Successfully fetched data is now cached and cleared from misses
         self.assertIn(cache_key, self.provider._cache)
@@ -135,20 +135,20 @@ class TestStep141BatchMissingSymbolSafeguards(unittest.TestCase):
         self.assertNotIn(cache_key, self.provider._negative_cache)
 
         # Individual fallback works when Ticker returns real data
-        valid_df = _create_synthetic_candles_df(4)
+        valid_df = _create_synthetic_candles_df(30)
         mock_ticker_inst = MagicMock()
         mock_ticker_inst.history.return_value = valid_df
 
         with patch("yfinance.Ticker", return_value=mock_ticker_inst):
             candles = self.provider.get_ohlcv("INFY", interval="1d", period="3mo")
-            self.assertEqual(len(candles), 4)
+            self.assertEqual(len(candles), 30)
 
         self.assertIn(cache_key, self.provider._cache)
         self.assertNotIn(cache_key, self.provider._batch_misses)
 
     def test_04_partial_batch_success_preserves_valid_symbols(self):
         """4. Partial batch success preserves valid symbols while flagging missing ones."""
-        valid_df = _create_synthetic_candles_df(5)
+        valid_df = _create_synthetic_candles_df(30)
         # MultiIndex containing RELIANCE.NS, but omitting DELISTED.NS
         multi_df = pd.concat({"RELIANCE.NS": valid_df}, axis=1)
 
@@ -195,13 +195,13 @@ class TestStep141BatchMissingSymbolSafeguards(unittest.TestCase):
 
     def test_06_legitimate_individual_fallback_remains_safe(self):
         """6. Legitimate individual fallback without pre-caching remains functional and safe."""
-        valid_df = _create_synthetic_candles_df(6)
+        valid_df = _create_synthetic_candles_df(30)
         mock_ticker_inst = MagicMock()
         mock_ticker_inst.history.return_value = valid_df
 
         with patch("yfinance.Ticker", return_value=mock_ticker_inst):
             candles = self.provider.get_ohlcv("SBIN", interval="1d", period="3mo")
-            self.assertEqual(len(candles), 6)
+            self.assertEqual(len(candles), 30)
 
         cache_key = "SBIN.NS_1d_3mo"
         self.assertIn(cache_key, self.provider._cache)
@@ -231,14 +231,14 @@ class TestStep141BatchMissingSymbolSafeguards(unittest.TestCase):
         time.sleep(0.06)
 
         # Call after expiration clears negative cache and attempts new network request
-        valid_df = _create_synthetic_candles_df(3)
+        valid_df = _create_synthetic_candles_df(30)
         mock_recovery_ticker = MagicMock()
         mock_recovery_ticker.history.return_value = valid_df
 
         with patch("yfinance.Ticker", return_value=mock_recovery_ticker):
             candles = self.provider.get_ohlcv("TEMP_FAIL", interval="1d", period="3mo")
             mock_recovery_ticker.history.assert_called_once()
-            self.assertEqual(len(candles), 3)
+            self.assertEqual(len(candles), 30)
 
         self.assertIn(cache_key, self.provider._cache)
         self.assertNotIn(cache_key, self.provider._negative_cache)
@@ -247,12 +247,15 @@ class TestStep141BatchMissingSymbolSafeguards(unittest.TestCase):
         """8. Stale cache is preserved on failed refresh and served on negative-cache hits."""
         cache_key = "TATAMOTORS.NS_1d_3mo"
         stale_candles = [
-            OHLCV(datetime(2026, 1, 1), 500.0, 510.0, 495.0, 505.0, 10000)
+            OHLCV(datetime(2026, 1, 1) + timedelta(days=i), 500.0, 510.0, 495.0, 505.0, 10000)
+            for i in range(30)
         ]
         # Populate expired entry
         self.provider._cache[cache_key] = {
             "timestamp": time.time() - 2000.0,  # Expired
-            "data": stale_candles
+            "data": stale_candles,
+            "interval": "1d",
+            "period": "3mo",
         }
 
         mock_ticker_inst = MagicMock()
@@ -261,7 +264,7 @@ class TestStep141BatchMissingSymbolSafeguards(unittest.TestCase):
         # 1st call: Refresh fails, but stale data is preserved and served (STEP 137)
         with patch("yfinance.Ticker", return_value=mock_ticker_inst):
             candles = self.provider.get_ohlcv("TATAMOTORS", interval="1d", period="3mo")
-            self.assertEqual(len(candles), 1)
+            self.assertEqual(len(candles), 30)
             self.assertEqual(candles[0].close, 505.0)
 
         # Negative cache is now active for this key
@@ -271,7 +274,7 @@ class TestStep141BatchMissingSymbolSafeguards(unittest.TestCase):
         with patch("yfinance.Ticker") as mock_ticker_cls:
             candles_2 = self.provider.get_ohlcv("TATAMOTORS", interval="1d", period="3mo")
             mock_ticker_cls.assert_not_called()
-            self.assertEqual(len(candles_2), 1)
+            self.assertEqual(len(candles_2), 30)
             self.assertEqual(candles_2[0].close, 505.0)
 
         self.assertEqual(self.provider.stats["negative_cache_hits"], 1)

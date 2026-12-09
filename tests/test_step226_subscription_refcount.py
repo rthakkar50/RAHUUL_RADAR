@@ -653,6 +653,10 @@ class TestStep226SubscriptionRefCount(unittest.IsolatedAsyncioTestCase):
                 )
                 self._assert_invariants()
                 self.assertEqual(self.broadcaster._upstream_ref_counts, {"2885": 1})
+                # Deterministically wait (bounded) for at least one broker tick to reach c_main
+                deadline = time.monotonic() + 2.0
+                while q_main.qsize() == 0 and time.monotonic() < deadline:
+                    await asyncio.sleep(0.002)
                 await self.broadcaster.unregister_client("c_main")
         finally:
             stop_thread.set()

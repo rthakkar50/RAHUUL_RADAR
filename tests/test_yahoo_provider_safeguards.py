@@ -2,10 +2,24 @@ import unittest
 import time
 from unittest.mock import patch, MagicMock
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from market.yahoo_provider import YahooFinanceProvider
 from market.data_provider import OHLCV
+
+
+def _make_candles(count: int, close_price: float, start_dt: datetime = datetime(2026, 8, 1, 9, 15)):
+    return [
+        OHLCV(
+            timestamp=start_dt + timedelta(days=i),
+            open=close_price - 4.0,
+            high=close_price + 1.0,
+            low=close_price - 5.0,
+            close=close_price,
+            volume=1000,
+        )
+        for i in range(count)
+    ]
 
 class TestYahooProviderSafeguards(unittest.TestCase):
     
@@ -16,41 +30,39 @@ class TestYahooProviderSafeguards(unittest.TestCase):
         
     def test_cache_hit_within_ttl(self):
         """Valid unexpired cache should be returned as a cache hit."""
-        sample_candle = OHLCV(
-            timestamp=datetime(2026, 9, 24, 9, 15),
-            open=100.0, high=105.0, low=99.0, close=104.0, volume=1000
-        )
         cache_key = "RELIANCE.NS_1d_3mo"
         self.provider._cache[cache_key] = {
             'timestamp': time.time(),
-            'data': [sample_candle]
+            'data': _make_candles(30, 104.0, datetime(2026, 8, 25, 9, 15)),
+            'interval': '1d',
+            'period': '3mo',
         }
         
         # Call get_ohlcv - should return cached data without calling yfinance
         with patch("yfinance.Ticker") as mock_ticker:
             result = self.provider.get_ohlcv("RELIANCE.NS", interval="1d", period="3mo")
             mock_ticker.assert_not_called()
-            self.assertEqual(len(result), 1)
+            self.assertEqual(len(result), 30)
             self.assertEqual(result[0].close, 104.0)
             self.assertEqual(self.provider.stats["cache_hits"], 1)
 
     def test_expired_cache_evicted_and_refetched(self):
         """Expired cache entry must be evicted, not returned."""
-        stale_candle = OHLCV(
-            timestamp=datetime(2026, 8, 1, 9, 15),
-            open=50.0, high=55.0, low=49.0, close=54.0, volume=500
-        )
         cache_key = "RELIANCE.NS_1d_3mo"
         # Set cache timestamp to 2000 seconds ago (> 900s TTL)
         self.provider._cache[cache_key] = {
             'timestamp': time.time() - 2000,
-            'data': [stale_candle]
+            'data': _make_candles(30, 54.0, datetime(2026, 7, 1, 9, 15)),
+            'interval': '1d',
+            'period': '3mo',
         }
         
-        # Mock yfinance to return fresh data
+        # Mock yfinance to return fresh sufficient data (30 candles for 1d/3mo)
+        dates = pd.date_range('2026-08-25', periods=30, freq='1D')
         df = pd.DataFrame({
-            'Open': [110.0], 'High': [115.0], 'Low': [109.0], 'Close': [114.0], 'Volume': [2000]
-        }, index=[pd.Timestamp('2026-09-24')])
+            'Open': [110.0] * 30, 'High': [115.0] * 30, 'Low': [109.0] * 30,
+            'Close': [114.0] * 30, 'Volume': [2000] * 30
+        }, index=dates)
         
         with patch("yfinance.Ticker") as mock_ticker:
             mock_inst = MagicMock()
@@ -58,7 +70,7 @@ class TestYahooProviderSafeguards(unittest.TestCase):
             mock_ticker.return_value = mock_inst
             
             result = self.provider.get_ohlcv("RELIANCE.NS", interval="1d", period="3mo")
-            self.assertEqual(len(result), 1)
+            self.assertEqual(len(result), 30)
             self.assertEqual(result[0].close, 114.0)
             # The stale candle must not be returned
             self.assertNotEqual(result[0].close, 54.0)
@@ -71,7 +83,9 @@ class TestYahooProviderSafeguards(unittest.TestCase):
         # Stale cache present from 5000 seconds ago
         self.provider._cache[cache_key] = {
             'timestamp': time.time() - 5000,
-            'data': [OHLCV(timestamp=datetime(2026, 7, 1), open=10.0, high=10.0, low=10.0, close=10.0, volume=10)]
+            'data': _make_candles(30, 10.0, datetime(2026, 7, 1)),
+            'interval': '1d',
+            'period': '3mo',
         }
         
         with patch("yfinance.Ticker") as mock_ticker:
@@ -81,7 +95,7 @@ class TestYahooProviderSafeguards(unittest.TestCase):
             
             result = self.provider.get_ohlcv("FAILING.NS", interval="1d", period="3mo")
             # Under STEP 137, stale cached data is preserved and returned as fallback
-            self.assertEqual(len(result), 1)
+            self.assertEqual(len(result), 30)
             self.assertEqual(result[0].close, 10.0)
             # Stale cache is retained in _cache
             self.assertIn(cache_key, self.provider._cache)

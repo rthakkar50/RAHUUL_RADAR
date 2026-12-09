@@ -15,8 +15,11 @@ Features:
 
 import json
 import logging
+import math
+import struct
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Any
 try:
     import websocket
@@ -61,6 +64,7 @@ class PaytmLiveBroadcast:
 
         self.tick_cache: Dict[str, float] = {}
         self.vol_cache: Dict[str, int] = {}
+        self.tick_metadata_cache: Dict[str, Dict[str, Any]] = {}
         self.callbacks: List[Callable[[Dict[str, Any]], None]] = []
         self.subscribed_instruments: set = set()
 
@@ -131,6 +135,9 @@ class PaytmLiveBroadcast:
             self._should_reconnect = False
             self._connected = False
             self._is_connecting = False
+            self.tick_metadata_cache.clear()
+            self.tick_cache.clear()
+            self.vol_cache.clear()
             if self.ws:
                 try:
                     self.ws.close()
@@ -177,6 +184,9 @@ class PaytmLiveBroadcast:
             with self._lock:
                 self._connected = False
                 self._is_connecting = False
+                self.tick_metadata_cache.clear()
+                self.tick_cache.clear()
+                self.vol_cache.clear()
 
             if not self._should_reconnect:
                 break
@@ -272,58 +282,395 @@ class PaytmLiveBroadcast:
             self.last_ping_latency_ms = (now - self.last_ping_time) * 1000.0
             logger.debug(f"WebSocket Pong received. Latency: {self.last_ping_latency_ms:.1f}ms")
 
+    # Official Paytm Money / NSE 1980-01-01T00:00:00Z epoch offset (pyPMClient epochConverterUtil)
+    PAYTM_EPOCH_OFFSET: int = 315532800
+
+    # Official packet byte sizes: 1 byte mode + payload bytes
+    PACKET_SIZES: Dict[int, int] = {
+        61: 23,   # Equity LTP: 1 + 22
+        64: 23,   # Index LTP: 1 + 22
+        62: 67,   # Equity QUOTE: 1 + 66
+        63: 175,  # Equity FULL: 1 + 174
+        65: 43,   # Index QUOTE: 1 + 42
+        66: 39,   # Index FULL: 1 + 38
+    }
+
+    @classmethod
+    def _extract_exchange_timestamp(cls, item: Dict[str, Any]) -> Optional[Any]:
+        """
+        Extracts and validates an authentic exchange timestamp from a raw tick item.
+        Returns the genuine timestamp value if verified, or None if missing/malformed.
+        Never invents or substitutes local observation times.
+        """
+        if not isinstance(item, dict):
+            return None
+
+        # Priority of authentic exchange timestamp fields
+        raw = (
+            item.get("last_trade_time")
+            if item.get("last_trade_time") is not None
+            else item.get("last_update_time")
+            if item.get("last_update_time") is not None
+            else item.get("exchange_timestamp")
+            if item.get("exchange_timestamp") is not None
+            else item.get("timestamp")
+        )
+
+        if raw is None or raw == "" or isinstance(raw, bool):
+            return None
+
+        # 1. Numeric timestamp (seconds or milliseconds)
+        if isinstance(raw, (int, float)):
+            if not math.isfinite(raw) or raw <= 0:
+                return None
+            # Disallow uninitialized Paytm offset epoch (raw_ts == 0 -> 315532800)
+            if raw == cls.PAYTM_EPOCH_OFFSET:
+                return None
+            return raw
+
+        # 2. String representation (ISO 8601 or numeric string)
+        if isinstance(raw, str):
+            clean = raw.strip()
+            if not clean:
+                return None
+            # Check numeric string
+            try:
+                val_float = float(clean)
+                if math.isfinite(val_float) and val_float > 0:
+                    if val_float == cls.PAYTM_EPOCH_OFFSET:
+                        return None
+                    return int(val_float) if val_float.is_integer() else val_float
+            except (ValueError, TypeError, OverflowError):
+                pass
+
+            # Check ISO 8601 string
+            try:
+                iso_clean = clean.replace("Z", "+00:00")
+                datetime.fromisoformat(iso_clean)
+                return clean
+            except (ValueError, TypeError):
+                return None
+
+        return None
+
+    @classmethod
+    def _to_datetime_utc(cls, ts: Any) -> Optional[datetime]:
+        """Converts valid timestamp representation to UTC datetime for ordering comparisons."""
+        if ts is None or isinstance(ts, bool):
+            return None
+        if isinstance(ts, datetime):
+            return ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+        if isinstance(ts, (int, float)):
+            try:
+                val = float(ts)
+                if math.isfinite(val) and val > 0:
+                    if val >= 1e12:
+                        val /= 1000.0
+                    return datetime.fromtimestamp(val, tz=timezone.utc)
+            except (ValueError, TypeError, OverflowError, OSError):
+                return None
+        if isinstance(ts, str):
+            clean = ts.strip()
+            if not clean:
+                return None
+            try:
+                val = float(clean)
+                if math.isfinite(val) and val > 0:
+                    if val >= 1e12:
+                        val /= 1000.0
+                    return datetime.fromtimestamp(val, tz=timezone.utc)
+            except (ValueError, TypeError, OverflowError):
+                pass
+            try:
+                dt = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+                return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+            except (ValueError, TypeError):
+                return None
+        return None
+
+    @classmethod
+    def _is_timestamp_older(cls, ts1: Any, ts2: Any) -> bool:
+        """Returns True if ts1 is strictly older than ts2."""
+        if isinstance(ts1, (int, float)) and isinstance(ts2, (int, float)):
+            return ts1 < ts2
+        dt1 = cls._to_datetime_utc(ts1)
+        dt2 = cls._to_datetime_utc(ts2)
+        if dt1 is not None and dt2 is not None:
+            return dt1 < dt2
+        return False
+
+    @classmethod
+    def parse_binary_packets(cls, raw_data: Any) -> List[Dict[str, Any]]:
+        """
+        Parses official Paytm Money binary WebSocket broadcast frames.
+        Decodes Equity LTP (mode 61) and Index LTP (mode 64) packets (23 bytes each).
+        Safely skips recognized Quote/Full packets (modes 62, 63, 65, 66) to preserve frame alignment.
+        Returns a list of decoded normalized tick dictionaries.
+        """
+        if not raw_data:
+            return []
+
+        try:
+            buf = memoryview(raw_data) if isinstance(raw_data, (bytes, bytearray, memoryview)) else memoryview(bytes(raw_data))
+        except Exception:
+            return []
+
+        total_len = len(buf)
+        offset = 0
+        ticks: List[Dict[str, Any]] = []
+
+        while offset < total_len:
+            mode_byte = buf[offset]
+            if mode_byte not in cls.PACKET_SIZES:
+                logger.debug(f"Stopping binary parse: unrecognized packet mode {mode_byte} at offset {offset}/{total_len}")
+                break
+
+            pkt_len = cls.PACKET_SIZES[mode_byte]
+            if offset + pkt_len > total_len:
+                logger.debug(f"Stopping binary parse: truncated packet mode {mode_byte} (need {pkt_len}, remaining {total_len - offset})")
+                break
+
+            if mode_byte in (61, 64):
+                try:
+                    p_mode, ltp, raw_ts, sec_id, tradable, m_val, chg_abs, chg_pct = struct.unpack_from("<BfIIBBff", buf, offset)
+                    if math.isfinite(ltp) and ltp > 0.0 and sec_id > 0 and tradable in (0, 1):
+                        chg_a = round(float(chg_abs), 2) if math.isfinite(chg_abs) else 0.0
+                        chg_p = round(float(chg_pct), 2) if math.isfinite(chg_pct) else 0.0
+                        time_field = "last_trade_time" if p_mode == 61 else "last_update_time"
+                        tick = {
+                            "security_id": str(sec_id),
+                            "last_price": round(float(ltp), 2),
+                            time_field: int(raw_ts + cls.PAYTM_EPOCH_OFFSET),
+                            "tradable": int(tradable),
+                            "mode": int(m_val),
+                            "change_absolute": chg_a,
+                            "change_percent": chg_p,
+                        }
+                        ticks.append(tick)
+                except Exception as unpack_err:
+                    logger.debug(f"Failed unpacking binary LTP packet at offset {offset}: {unpack_err}")
+
+            offset += pkt_len
+
+        return ticks
+
     def _on_message(self, ws, message):
         self.last_msg_time = time.time()
         try:
-            if isinstance(message, bytes):
-                message = message.decode("utf-8")
+            data: Optional[Dict[str, Any]] = None
+            items: List[Dict[str, Any]] = []
 
-            data = json.loads(message)
-            items = data.get("data", [])
-            for item in items:
-                sec_id = item.get("security_id")
-                ltp = item.get("last_price", item.get("lastPrice", item.get("ltp")))
-                vol = item.get("volume", item.get("traded_volume"))
+            # 1. Text message
+            if isinstance(message, str):
+                try:
+                    parsed = json.loads(message)
+                    if isinstance(parsed, dict):
+                        data = parsed
+                        items = parsed.get("data", [])
+                    elif isinstance(parsed, list):
+                        data = {"data": parsed}
+                        items = parsed
+                except json.JSONDecodeError:
+                    return
 
-                if sec_id:
-                    if ltp is not None:
-                        self.tick_cache[str(sec_id)] = float(ltp)
-                    if vol is not None:
-                        self.vol_cache[str(sec_id)] = int(vol)
+            # 2. Binary message: bytes / bytearray / memoryview
+            elif isinstance(message, (bytes, bytearray, memoryview)):
+                raw_bytes = bytes(message)
+                stripped = raw_bytes.lstrip(b" \t\r\n")
 
-            for cb in self.callbacks:
+                # Explicitly recognizable UTF-8 JSON object or array
+                if stripped.startswith(b"{") or stripped.startswith(b"["):
+                    try:
+                        text = raw_bytes.decode("utf-8")
+                        parsed = json.loads(text)
+                        if isinstance(parsed, dict):
+                            data = parsed
+                            items = parsed.get("data", [])
+                        elif isinstance(parsed, list):
+                            data = {"data": parsed}
+                            items = parsed
+                    except Exception:
+                        return
+                else:
+                    # Official Paytm binary market broadcast frame
+                    decoded_ticks = self.parse_binary_packets(raw_bytes)
+                    if not decoded_ticks:
+                        return
+                    items = decoded_ticks
+                    data = {"data": decoded_ticks}
+
+            if not data or not isinstance(data, dict):
+                return
+
+            if isinstance(items, list):
+                recv_utc = datetime.now(timezone.utc).isoformat()
+                recv_mono = time.monotonic()
+
+                with self._lock:
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        sec_id = item.get("security_id")
+                        if sec_id is None:
+                            continue
+                        sec_str = str(sec_id).strip()
+                        if not sec_str:
+                            continue
+
+                        # Extract and validate price (must be positive finite number)
+                        ltp = item.get("last_price", item.get("lastPrice", item.get("ltp")))
+                        valid_price: Optional[float] = None
+                        if ltp is not None and not isinstance(ltp, bool):
+                            try:
+                                p_float = float(ltp)
+                                if math.isfinite(p_float) and p_float > 0.0:
+                                    valid_price = round(p_float, 2)
+                            except (ValueError, TypeError, OverflowError):
+                                valid_price = None
+
+                        # Extract and validate volume
+                        vol = item.get("volume", item.get("traded_volume"))
+                        if vol is not None and not isinstance(vol, bool):
+                            try:
+                                v_int = int(vol)
+                                if v_int >= 0:
+                                    self.vol_cache[sec_str] = v_int
+                            except (ValueError, TypeError, OverflowError):
+                                pass
+
+                        # Invalid price ticks must never overwrite a previously valid price
+                        if valid_price is None:
+                            continue
+
+                        # Extract authentic exchange timestamp (or None)
+                        exchange_ts = self._extract_exchange_timestamp(item)
+
+                        # Out-of-order & duplicate tick detection
+                        existing_meta = self.tick_metadata_cache.get(sec_str)
+                        if existing_meta is not None:
+                            existing_ts = existing_meta.get("exchange_timestamp")
+                            # Detect out-of-order tick
+                            if (
+                                existing_ts is not None
+                                and exchange_ts is not None
+                                and self._is_timestamp_older(exchange_ts, existing_ts)
+                            ):
+                                logger.debug(
+                                    f"Dropping out-of-order tick for {sec_str}: "
+                                    f"incoming={exchange_ts} < cached={existing_ts}"
+                                )
+                                continue
+
+                            # Detect duplicate tick (same timestamp and same price)
+                            if (
+                                existing_ts is not None
+                                and exchange_ts is not None
+                                and exchange_ts == existing_ts
+                                and valid_price == existing_meta.get("price")
+                            ):
+                                continue
+
+                        # Update legacy tick cache (float)
+                        self.tick_cache[sec_str] = valid_price
+
+                        # Update observation metadata cache
+                        meta_record = {
+                            "security_id": sec_str,
+                            "price": valid_price,
+                            "source": "PAYTM_WEBSOCKET",
+                            "exchange_timestamp": exchange_ts,
+                            "received_at_utc": recv_utc,
+                            "received_monotonic": recv_mono,
+                        }
+                        if sec_str in self.vol_cache:
+                            meta_record["volume"] = self.vol_cache[sec_str]
+
+                        self.tick_metadata_cache[sec_str] = meta_record
+
+                    callbacks_snapshot = list(self.callbacks)
+
+            for cb in callbacks_snapshot:
                 try:
                     cb(data)
                 except Exception as e:
                     logger.error(f"Error in WebSocket callback: {e}")
 
-        except json.JSONDecodeError:
-            pass
         except Exception as e:
             logger.error(f"Error processing WebSocket message: {e}")
 
     def _on_error(self, ws, error):
-        self._connected = False
-        self._is_connecting = False
+        with self._lock:
+            self._connected = False
+            self._is_connecting = False
+            self.tick_metadata_cache.clear()
+            self.tick_cache.clear()
+            self.vol_cache.clear()
         self.last_disconnect_reason = f"Socket Error: {error}"
         logger.error(f"WebSocket Error: {error}")
 
     def _on_close(self, ws, close_status_code, close_msg):
-        self._connected = False
-        self._is_connecting = False
+        with self._lock:
+            self._connected = False
+            self._is_connecting = False
+            self.tick_metadata_cache.clear()
+            self.tick_cache.clear()
+            self.vol_cache.clear()
         self.last_disconnect_reason = f"Socket Closed (code={close_status_code}, msg={close_msg})"
         logger.warning(f"WebSocket Closed: code={close_status_code}, msg={close_msg}")
 
     # ── Task 5: Subscription Management ──────────────────────────────────────
 
+    # Verified NSE Index Security IDs (Paytm Money OpenAPI / pyPMClient / dhanhq index scrips)
+    # 13: NIFTY 50 / ^NSEI, 25: BANKNIFTY / ^NSEBANK, 27: FINNIFTY, 442: MIDCPNIFTY
+    NSE_INDEX_SECURITY_IDS = {"13", "25", "27", "442"}
+
+    @classmethod
+    def _format_preference(cls, sid: Any, action_type: str = "ADD") -> Optional[Dict[str, str]]:
+        """
+        Formats a security ID into the official Paytm Money structured preference dictionary:
+        {
+            "actionType": "ADD" or "REMOVE",
+            "modeType": "LTP",
+            "scripType": "INDEX" or "EQUITY",
+            "exchangeType": "NSE",
+            "scripId": str(sid),
+        }
+        Returns None for empty, whitespace, BSE-qualified, or invalid identifiers.
+        """
+        if sid is None:
+            return None
+        clean = str(sid).strip()
+        if not clean or any(c.isspace() for c in clean):
+            return None
+        if clean.upper().startswith("BSE:"):
+            return None
+        scrip_type = "INDEX" if clean in cls.NSE_INDEX_SECURITY_IDS else "EQUITY"
+        return {
+            "actionType": action_type,
+            "modeType": "LTP",
+            "scripType": scrip_type,
+            "exchangeType": "NSE",
+            "scripId": clean,
+        }
+
     def subscribe(self, security_ids: List[str]):
         """Subscribe to a list of security IDs"""
         with self._lock:
-            new_ids = [str(sid) for sid in security_ids if str(sid) not in self.subscribed_instruments]
+            new_ids: List[str] = []
+            for sid in security_ids:
+                if sid is None:
+                    continue
+                clean = str(sid).strip()
+                if not clean or any(c.isspace() for c in clean):
+                    continue
+                if clean.upper().startswith("BSE:"):
+                    continue
+                if clean not in self.subscribed_instruments and clean not in new_ids:
+                    new_ids.append(clean)
+                    self.subscribed_instruments.add(clean)
+
             if not new_ids:
                 return
-            for sid in new_ids:
-                self.subscribed_instruments.add(sid)
 
         if self._connected:
             self._send_subscription(new_ids, "SUBSCRIBE")
@@ -331,44 +678,86 @@ class PaytmLiveBroadcast:
     def unsubscribe(self, security_ids: List[str]):
         """Unsubscribe from a list of security IDs"""
         with self._lock:
-            remove_ids = [str(sid) for sid in security_ids if str(sid) in self.subscribed_instruments]
+            remove_ids: List[str] = []
+            for sid in security_ids:
+                if sid is None:
+                    continue
+                clean = str(sid).strip()
+                if not clean:
+                    continue
+                if clean in self.subscribed_instruments and clean not in remove_ids:
+                    remove_ids.append(clean)
+                    self.subscribed_instruments.discard(clean)
+
             if not remove_ids:
                 return
-            for sid in remove_ids:
-                self.subscribed_instruments.discard(sid)
 
         if self._connected:
             self._send_subscription(remove_ids, "UNSUBSCRIBE")
 
     def _send_subscription(self, security_ids: List[str], action: str):
-        """Send subscription payload. Action = 'SUBSCRIBE' or 'UNSUBSCRIBE'"""
+        """Send subscription payload. Action = 'SUBSCRIBE'/'ADD' or 'UNSUBSCRIBE'/'REMOVE'"""
         if not self.ws or not self._connected:
             return
 
-        prefs = [f"NSE:{sid}:EQUITY" for sid in security_ids]
-        payload = {
-            "action": action,
-            "mode": "LTP",
-            "preferences": prefs,
-        }
+        action_type = "REMOVE" if str(action).strip().upper() in ("UNSUBSCRIBE", "REMOVE") else "ADD"
+
+        prefs: List[Dict[str, str]] = []
+        seen_scrip_ids: set = set()
+        for sid in security_ids:
+            pref = self._format_preference(sid, action_type=action_type)
+            if pref and pref["scripId"] not in seen_scrip_ids:
+                seen_scrip_ids.add(pref["scripId"])
+                prefs.append(pref)
+
+        if not prefs:
+            return
+
         try:
-            self.ws.send(json.dumps(payload))
-            logger.debug(f"Sent {action} for {len(security_ids)} instruments.")
+            self.ws.send(json.dumps(prefs))
+            logger.debug(f"Sent {action_type} for {len(prefs)} instruments.")
         except Exception as e:
-            logger.error(f"Failed to send {action} command: {e}")
+            logger.error(f"Failed to send {action_type} command: {e}")
 
     # ── Cache Accessors ──────────────────────────────────────────────────────
 
     def get_cached_ltp(self, security_id: str) -> float:
-        val = self.tick_cache.get(str(security_id), 0.0)
-        if val > 0:
-            self.cache_hits += 1
-        else:
-            self.cache_misses += 1
-        return val
+        with self._lock:
+            val = self.tick_cache.get(str(security_id), 0.0)
+            if val > 0:
+                self.cache_hits += 1
+            else:
+                self.cache_misses += 1
+            return val
 
     def get_cached_vol(self, security_id: str) -> int:
-        return self.vol_cache.get(str(security_id), 0)
+        with self._lock:
+            return self.vol_cache.get(str(security_id), 0)
+
+    def get_cached_tick_metadata(self, security_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Retrieves observation metadata for a cached tick.
+        Returns a defensive copy of the metadata dictionary, or None if no tick metadata exists.
+        Thread-safe and guaranteed consistent with tick_cache.
+        """
+        if security_id is None:
+            return None
+        sec_str = str(security_id).strip()
+        with self._lock:
+            meta = self.tick_metadata_cache.get(sec_str)
+            if meta is None:
+                return None
+            return dict(meta)
+
+    def clear_caches(self):
+        """
+        Safely invalidates WebSocket tick, volume, and tick metadata caches.
+        Guarantees thread-safe purging of all pre-disconnect market observations.
+        """
+        with self._lock:
+            self.tick_metadata_cache.clear()
+            self.tick_cache.clear()
+            self.vol_cache.clear()
 
     # ── Task 7: Memory & Thread Teardown Helpers ──────────────────────────────
 

@@ -5,7 +5,7 @@ Implements robust, production-ready market data fetching using the yfinance libr
 import time
 import yfinance as yf
 import pandas as pd
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime
 import threading
 import requests
@@ -30,6 +30,57 @@ DEFAULT_PRECACHE_CHUNK_DELAY = 0.35  # Controlled 350ms pacing between completed
 DEFAULT_PRECACHE_MAX_RETRIES = 2     # Maximum 2 retries after initial attempt (3 total attempts)
 DEFAULT_PRECACHE_BACKOFF_DELAYS = [2.0, 4.0]  # Exponential backoff: 2s for 1st retry, 4s for 2nd retry
 DEFAULT_NEGATIVE_CACHE_TTL = 300  # 5 minutes bounded negative cache TTL for failed/missing fetches
+
+# Cache sufficiency thresholds (STEP 240-B)
+MIN_CANDLES_DAILY_3MO = 30
+MIN_CANDLES_WEEKLY_1Y = 20
+MIN_CANDLES_INTRADAY = 20
+
+RECOGNIZED_INTRADAY_INTERVALS = {"1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h"}
+
+
+def get_minimum_candles(interval: Optional[str], period: Optional[str]) -> int:
+    """
+    Returns the minimum required OHLCV candle count for cache qualification.
+    - Daily (1d, 3mo): 30 candles
+    - Weekly (1wk, 1y): 20 candles
+    - Recognized Intraday intervals: 20 candles
+    - Other interval/period: 1 candle (preserves existing behaviour for single-day queries)
+    """
+    norm_interval = str(interval or "").strip().lower()
+    norm_period = str(period or "").strip().lower()
+
+    if norm_interval == "1d" and norm_period == "3mo":
+        return MIN_CANDLES_DAILY_3MO
+    if norm_interval == "1wk" and norm_period == "1y":
+        return MIN_CANDLES_WEEKLY_1Y
+    if norm_interval in RECOGNIZED_INTRADAY_INTERVALS:
+        return MIN_CANDLES_INTRADAY
+    return 1
+
+
+def is_cache_entry_sufficient(
+    data: Any,
+    interval: Optional[str] = None,
+    period: Optional[str] = None,
+    cache_key: Optional[str] = None,
+) -> bool:
+    """
+    Validates whether an OHLCV dataset meets the minimum candle depth threshold.
+    Resolves interval and period from explicit arguments, entry metadata, or cache_key.
+    """
+    if not isinstance(data, (list, tuple)) or not data:
+        return False
+
+    if not interval or not period:
+        if cache_key:
+            parts = cache_key.rsplit("_", 2)
+            if len(parts) == 3:
+                interval = interval or parts[1]
+                period = period or parts[2]
+
+    min_required = get_minimum_candles(interval, period)
+    return len(data) >= min_required
 
 
 def is_transient_error(e: Exception) -> bool:
@@ -138,7 +189,12 @@ class YahooFinanceProvider(MarketDataProvider):
         # Disk Cache Initialization
         import os
         import pickle
-        self._disk_cache_dir = os.path.expanduser("~/.cache/rahuul_radar")
+        configured_cache_dir = os.environ.get("RAHUUL_YAHOO_CACHE_DIR", "").strip()
+        self._disk_cache_dir = (
+            os.path.expanduser(configured_cache_dir)
+            if configured_cache_dir
+            else os.path.expanduser("~/.cache/rahuul_radar")
+        )
         os.makedirs(self._disk_cache_dir, exist_ok=True)
         self._disk_cache_file = os.path.join(self._disk_cache_dir, "yahoo_cache.pkl")
         
@@ -151,10 +207,17 @@ class YahooFinanceProvider(MarketDataProvider):
                     with open(self._disk_cache_file, "rb") as f:
                         loaded_cache = pickle.load(f)
                     if isinstance(loaded_cache, dict):
-                        # Filter to only retain items that are strictly within _cache_ttl
+                        # Filter to only retain items that are strictly within _cache_ttl and meet sufficiency thresholds
                         valid_cache = {
                             k: v for k, v in loaded_cache.items()
-                            if isinstance(v, dict) and (now - v.get('timestamp', 0) < self._cache_ttl) and bool(v.get('data'))
+                            if isinstance(v, dict)
+                            and (now - v.get('timestamp', 0) < self._cache_ttl)
+                            and is_cache_entry_sufficient(
+                                v.get('data'),
+                                interval=v.get('interval'),
+                                period=v.get('period'),
+                                cache_key=k,
+                            )
                         }
                         self._cache = valid_cache
                         logger.info(f"Loaded {len(self._cache)} valid items from disk cache.")
@@ -181,7 +244,14 @@ class YahooFinanceProvider(MarketDataProvider):
                 with self._cache_lock:
                     cache_copy = {
                         k: v for k, v in self._cache.items()
-                        if isinstance(v, dict) and (now - v.get('timestamp', 0) < self._cache_ttl) and bool(v.get('data'))
+                        if isinstance(v, dict)
+                        and (now - v.get('timestamp', 0) < self._cache_ttl)
+                        and is_cache_entry_sufficient(
+                            v.get('data'),
+                            interval=v.get('interval'),
+                            period=v.get('period'),
+                            cache_key=k,
+                        )
                     }
                 with open(self._disk_cache_file, "wb") as f:
                     import pickle
@@ -306,7 +376,11 @@ class YahooFinanceProvider(MarketDataProvider):
                 f_sym = self._format_symbol(s)
                 cache_key = f"{f_sym}_{interval}_{period}"
                 if cache_key in self._cache and (time.time() - self._cache[cache_key]['timestamp'] < self._cache_ttl):
-                    continue
+                    cached_data = self._cache[cache_key].get('data')
+                    if is_cache_entry_sufficient(cached_data, interval=interval, period=period, cache_key=cache_key):
+                        continue
+                    else:
+                        del self._cache[cache_key]
                 if cache_key in self._negative_cache and (time.time() - self._negative_cache[cache_key] < self._negative_cache_ttl):
                     continue
                 missing_symbols.append(s)
@@ -361,12 +435,12 @@ class YahooFinanceProvider(MarketDataProvider):
                             sym_df = pd.DataFrame()
                             req_cols = ['Open', 'High', 'Low', 'Close', 'Volume']
 
-                            if isinstance(df.columns, pd.MultiIndex):
+                            if df is not None and isinstance(df.columns, pd.MultiIndex):
                                 if f_sym in df.columns or (hasattr(df.columns, 'levels') and f_sym in df.columns.levels[0]):
                                     raw_sym_df = df[f_sym]
                                     if all(col in raw_sym_df.columns for col in req_cols):
                                         sym_df = raw_sym_df.dropna(subset=req_cols)
-                            elif not df.empty and len(chunk_missing) == 1:
+                            elif df is not None and not df.empty and len(chunk_missing) == 1:
                                 if all(col in df.columns for col in req_cols):
                                     sym_df = df.dropna(subset=req_cols)
 
@@ -383,13 +457,26 @@ class YahooFinanceProvider(MarketDataProvider):
                                             volume=int(row['Volume'])
                                         )
                                     )
-                                self._cache[cache_key] = {
-                                    'timestamp': time.time(),
-                                    'data': ohlcv_list
-                                }
-                                self._negative_cache.pop(cache_key, None)
-                                self._batch_misses.pop(cache_key, None)
-                                parsed_symbols.append(f_sym)
+                                if is_cache_entry_sufficient(ohlcv_list, interval=interval, period=period, cache_key=cache_key):
+                                    self._cache[cache_key] = {
+                                        'timestamp': time.time(),
+                                        'data': ohlcv_list,
+                                        'interval': interval,
+                                        'period': period
+                                    }
+                                    self._negative_cache.pop(cache_key, None)
+                                    self._batch_misses.pop(cache_key, None)
+                                    parsed_symbols.append(f_sym)
+                                else:
+                                    logger.warning(
+                                        f"Pre-cache: Insufficient candles for {f_sym} ({interval}, {period}): "
+                                        f"got {len(ohlcv_list)}, required {get_minimum_candles(interval, period)}. "
+                                        f"Not caching as successful entry."
+                                    )
+                                    missing_or_empty.append(f_sym)
+                                    self._batch_misses[cache_key] = time.time()
+                                    self.stats["batch_misses"] += 1
+                                # Never delete previously valid cached data on empty or missing symbol response
                             else:
                                 missing_or_empty.append(f_sym)
                                 self._batch_misses[cache_key] = time.time()
@@ -491,14 +578,18 @@ class YahooFinanceProvider(MarketDataProvider):
                     lat = (time.time() - t0) * 1000
                     self.stats["total_latency_ms"] += lat
                     self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
-                    # Serve stale cache entry if available
+                    # Serve stale cache entry if available and sufficient
                     if cache_key in self._cache:
                         entry = self._cache[cache_key]
                         if isinstance(entry, dict) and bool(entry.get('data')):
-                            logger.warning(
-                                f"Serving stale cached OHLCV data for {cache_key} under negative cache guard"
-                            )
-                            return entry['data']
+                            data = entry.get('data')
+                            if is_cache_entry_sufficient(data, interval=interval, period=period, cache_key=cache_key):
+                                logger.warning(
+                                    f"Serving stale cached OHLCV data for {cache_key} under negative cache guard"
+                                )
+                                return data
+                            else:
+                                del self._cache[cache_key]
                     return []
                 else:
                     del self._negative_cache[cache_key]
@@ -506,19 +597,28 @@ class YahooFinanceProvider(MarketDataProvider):
             if cache_key in self._cache:
                 entry = self._cache[cache_key]
                 if isinstance(entry, dict) and bool(entry.get('data')):
-                    entry_ts = entry.get('timestamp', 0.0)
-                    if time.time() - entry_ts < self._cache_ttl:
-                        logger.debug(f"Returning CACHED OHLCV data for {cache_key}")
-                        self.stats["cache_hits"] += 1
-                        self.stats["success"] += 1
-                        lat = (time.time() - t0) * 1000
-                        self.stats["total_latency_ms"] += lat
-                        self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
-                        return entry['data']
+                    data = entry.get('data')
+                    if is_cache_entry_sufficient(data, interval=interval, period=period, cache_key=cache_key):
+                        entry_ts = entry.get('timestamp', 0.0)
+                        if time.time() - entry_ts < self._cache_ttl:
+                            logger.debug(f"Returning CACHED OHLCV data for {cache_key}")
+                            self.stats["cache_hits"] += 1
+                            self.stats["success"] += 1
+                            lat = (time.time() - t0) * 1000
+                            self.stats["total_latency_ms"] += lat
+                            self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
+                            return data
+                        else:
+                            # Expired entry: retain as fallback; do NOT eagerly delete
+                            stale_fallback_data = data
+                            stale_timestamp = entry_ts
                     else:
-                        # Expired entry: retain as fallback; do NOT eagerly delete
-                        stale_fallback_data = entry['data']
-                        stale_timestamp = entry_ts
+                        # Insufficient data in cache: remove invalid entry
+                        logger.warning(
+                            f"Purging insufficient cached data for {cache_key} "
+                            f"({len(data)} candles, required {get_minimum_candles(interval, period)})"
+                        )
+                        del self._cache[cache_key]
                 else:
                     # Corrupted or empty entry: remove safely
                     del self._cache[cache_key]
@@ -544,15 +644,17 @@ class YahooFinanceProvider(MarketDataProvider):
                 if cache_key in self._cache:
                     entry = self._cache[cache_key]
                     if isinstance(entry, dict) and bool(entry.get('data')):
-                        entry_ts = entry.get('timestamp', 0.0)
-                        if time.time() - entry_ts < self._cache_ttl:
-                            logger.debug(f"Returning freshly cached OHLCV data for {cache_key} to waiting thread")
-                            self.stats["cache_hits"] += 1
-                            self.stats["success"] += 1
-                            lat = (time.time() - t0) * 1000
-                            self.stats["total_latency_ms"] += lat
-                            self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
-                            return entry['data']
+                        data = entry.get('data')
+                        if is_cache_entry_sufficient(data, interval=interval, period=period, cache_key=cache_key):
+                            entry_ts = entry.get('timestamp', 0.0)
+                            if time.time() - entry_ts < self._cache_ttl:
+                                logger.debug(f"Returning freshly cached OHLCV data for {cache_key} to waiting thread")
+                                self.stats["cache_hits"] += 1
+                                self.stats["success"] += 1
+                                lat = (time.time() - t0) * 1000
+                                self.stats["total_latency_ms"] += lat
+                                self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
+                                return data
 
                 # 2. Negative cache check
                 if cache_key in self._negative_cache:
@@ -566,8 +668,10 @@ class YahooFinanceProvider(MarketDataProvider):
                         if cache_key in self._cache:
                             entry = self._cache[cache_key]
                             if isinstance(entry, dict) and bool(entry.get('data')):
-                                return entry['data']
-                        elif stale_fallback_data:
+                                data = entry.get('data')
+                                if is_cache_entry_sufficient(data, interval=interval, period=period, cache_key=cache_key):
+                                    return data
+                        elif stale_fallback_data and is_cache_entry_sufficient(stale_fallback_data, interval=interval, period=period, cache_key=cache_key):
                             return stale_fallback_data
                         return []
 
@@ -575,10 +679,12 @@ class YahooFinanceProvider(MarketDataProvider):
                 if cache_key in self._cache:
                     entry = self._cache[cache_key]
                     if isinstance(entry, dict) and bool(entry.get('data')):
-                        return entry['data']
+                        data = entry.get('data')
+                        if is_cache_entry_sufficient(data, interval=interval, period=period, cache_key=cache_key):
+                            return data
 
                 # 4. Captured stale fallback data
-                if stale_fallback_data:
+                if stale_fallback_data and is_cache_entry_sufficient(stale_fallback_data, interval=interval, period=period, cache_key=cache_key):
                     return stale_fallback_data
 
                 return []
@@ -623,21 +729,34 @@ class YahooFinanceProvider(MarketDataProvider):
 
             if fetch_success:
                 now_ts = time.time()
-                with self._cache_lock:
-                    self._cache[cache_key] = {
-                        'timestamp': now_ts,
-                        'data': ohlcv_list
-                    }
-                    self._negative_cache.pop(cache_key, None)
-                    self._batch_misses.pop(cache_key, None)
-                    self.stats["success"] += 1
-                    self.stats["successful_downloads"] += 1
-                    lat = (now_ts - t0) * 1000
-                    self.stats["total_latency_ms"] += lat
-                    self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
-                return ohlcv_list
+                lat = (now_ts - t0) * 1000
+                if is_cache_entry_sufficient(ohlcv_list, interval=interval, period=period, cache_key=cache_key):
+                    with self._cache_lock:
+                        self._cache[cache_key] = {
+                            'timestamp': now_ts,
+                            'data': ohlcv_list,
+                            'interval': interval,
+                            'period': period
+                        }
+                        self._negative_cache.pop(cache_key, None)
+                        self._batch_misses.pop(cache_key, None)
+                        self.stats["success"] += 1
+                        self.stats["successful_downloads"] += 1
+                        self.stats["total_latency_ms"] += lat
+                        self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
+                    return ohlcv_list
+                else:
+                    logger.warning(
+                        f"Fetch for {formatted_symbol} ({interval}, {period}) returned only "
+                        f"{len(ohlcv_list)} candles (minimum required: {get_minimum_candles(interval, period)}). "
+                        f"Not caching as successful full-TTL entry."
+                    )
+                    with self._cache_lock:
+                        self.stats["total_latency_ms"] += lat
+                        self.stats["average_latency_ms"] = round(self.stats["total_latency_ms"] / max(1, self.stats["total_requests"]), 1)
+                    return ohlcv_list
 
-            # Failed refresh handling: record negative cache, preserve failure statistics, and serve stale cached data if available
+            # Failed refresh handling: record negative cache, preserve failure statistics, and serve stale cached data if available and sufficient
             with self._cache_lock:
                 self._negative_cache[cache_key] = time.time()
                 self.stats["failed_symbols"] += 1
@@ -645,22 +764,28 @@ class YahooFinanceProvider(MarketDataProvider):
 
                 current_entry = self._cache.get(cache_key)
                 if isinstance(current_entry, dict) and bool(current_entry.get('data')):
-                    # Check if another thread completed a successful refresh in the meantime
-                    if current_entry.get('timestamp', 0.0) > stale_timestamp:
-                        logger.info(f"Serving newer cache entry for {cache_key} updated by concurrent request")
-                        return current_entry['data']
+                    data = current_entry.get('data')
+                    if is_cache_entry_sufficient(data, interval=interval, period=period, cache_key=cache_key):
+                        # Check if another thread completed a successful refresh in the meantime
+                        if current_entry.get('timestamp', 0.0) > stale_timestamp:
+                            logger.info(f"Serving newer cache entry for {cache_key} updated by concurrent request")
+                            return data
+                        else:
+                            # Serve the retained stale entry without modifying its original timestamp
+                            age_sec = round(time.time() - current_entry.get('timestamp', 0.0), 1)
+                            logger.warning(
+                                f"Serving stale cached OHLCV data for {cache_key} (age: {age_sec}s) because refresh failed"
+                            )
+                            return data
                     else:
-                        # Serve the retained stale entry without modifying its original timestamp
-                        age_sec = round(time.time() - current_entry.get('timestamp', 0.0), 1)
-                        logger.warning(
-                            f"Serving stale cached OHLCV data for {cache_key} (age: {age_sec}s) because refresh failed"
-                        )
-                        return current_entry['data']
-                elif stale_fallback_data:
+                        del self._cache[cache_key]
+                elif stale_fallback_data and is_cache_entry_sufficient(stale_fallback_data, interval=interval, period=period, cache_key=cache_key):
                     # If current_entry was purged externally, restore our captured fallback data with original timestamp
                     self._cache[cache_key] = {
                         'timestamp': stale_timestamp,
-                        'data': stale_fallback_data
+                        'data': stale_fallback_data,
+                        'interval': interval,
+                        'period': period
                     }
                     logger.warning(
                         f"Restoring and serving stale cached OHLCV data for {cache_key} because refresh failed"
@@ -688,7 +813,7 @@ class YahooFinanceProvider(MarketDataProvider):
         with self._cache_lock:
             if cache_key in self._cache and (time.time() - self._cache[cache_key]['timestamp'] < self._cache_ttl):
                 cached_data = self._cache[cache_key]['data']
-                if cached_data:
+                if cached_data and is_cache_entry_sufficient(cached_data, interval="1d", period="3mo", cache_key=cache_key):
                     return cached_data[-1].volume
                 else:
                     return 0

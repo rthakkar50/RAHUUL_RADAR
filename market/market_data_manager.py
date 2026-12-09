@@ -1,11 +1,14 @@
 import logging
+import os
+import threading
 import time
-from typing import Dict, Any, List, Optional
+import uuid
+from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime
 
 from market.data_provider import MarketDataProvider, OHLCV, MarketStatus
 from market.yahoo_provider import YahooFinanceProvider
-from market.paytm_provider import PaytmMoneyProvider
+from market.paytm_provider import PaytmMoneyProvider, ProvenanceOHLCVList, _canonical_symbol_key
 from market.provider_health_manager import ProviderHealthManager
 
 logger = logging.getLogger(__name__)
@@ -20,7 +23,14 @@ class MarketDataManager(MarketDataProvider):
     - Paper Trading / Broker Preview -> Paytm ONLY
     """
     
-    def __init__(self, yahoo_provider=None, paytm_provider=None, dhan_provider=None):
+    def __init__(
+        self,
+        yahoo_provider=None,
+        paytm_provider=None,
+        dhan_provider=None,
+        config=None
+    ):
+        self.logger = logging.getLogger(self.__class__.__name__)
         self.yahoo = yahoo_provider or YahooFinanceProvider()
         if paytm_provider is None:
             self.paytm = PaytmMoneyProvider()
@@ -28,11 +38,34 @@ class MarketDataManager(MarketDataProvider):
         else:
             self.paytm = paytm_provider
         self.dhan = dhan_provider
-        self.logger = logging.getLogger(self.__class__.__name__)
+
+        # Resolve configuration and active market provider
+        if config is not None:
+            self.config = config
+        else:
+            try:
+                from config.config import AppConfig
+                self.config = AppConfig()
+                self.config.load()
+            except Exception as e:
+                self.logger.debug(f"Could not load AppConfig: {e}")
+                self.config = None
+
+        env_provider = os.environ.get("MARKET_PROVIDER")
+        if env_provider and env_provider.strip():
+            self.market_provider = env_provider.strip().lower()
+        elif self.config and hasattr(self.config, "market_provider") and self.config.market_provider:
+            self.market_provider = str(self.config.market_provider).strip().lower()
+        else:
+            self.market_provider = "paytm"
+
         self.rest_fallback_count = 0
         self.health_manager = ProviderHealthManager.get_instance()
+        self._prov_lock = threading.RLock()
+        self._manager_ohlcv_provenance: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
     def connect(self) -> bool:
+        # Default / Paytm mode: Preserve existing connection lifecycle exactly
         c1 = self.yahoo.connect() if self.yahoo else True
         c2 = self.paytm.connect() if self.paytm else True
         return c1 and c2
@@ -40,7 +73,8 @@ class MarketDataManager(MarketDataProvider):
     def disconnect(self) -> bool:
         d1 = self.yahoo.disconnect() if self.yahoo else True
         d2 = self.paytm.disconnect() if self.paytm else True
-        return d1 and d2
+        d3 = True
+        return d1 and d2 and d3
 
     def is_connected(self) -> bool:
         return (self.yahoo is not None and self.yahoo.is_connected()) or (self.paytm is not None and self.paytm.is_connected())
@@ -48,9 +82,20 @@ class MarketDataManager(MarketDataProvider):
     def get_historical(self, symbol: str, interval: str = "1d", period: str = "3mo") -> Any:
         """
         Historical OHLCV routing:
+        - BSE symbols (*.BO) -> Yahoo ONLY directly
         - Daily ('1d') -> Paytm Money primary (with transparent Yahoo fallback)
         - Weekly / Monthly ('1wk', '1mo') -> Yahoo ONLY
         """
+        norm_sym = str(symbol or "").strip().upper()
+        if norm_sym.endswith(".BO"):
+            if interval == "1d" and period == "3mo":
+                return self.get_ohlcv(symbol, interval=interval, period=period)
+            self.logger.debug(f"MarketDataManager: BSE OHLCV ({interval}) for {symbol} routed directly to Yahoo Finance")
+            if self.yahoo:
+                candles = self.yahoo.get_ohlcv(symbol, interval=interval, period=period)
+                return self._wrap_ohlcv_result(symbol, interval, candles, "YahooFinance", verified_open=True)
+            raise NotImplementedError("Yahoo Provider is not initialized for historical data.")
+
         if interval == "1d":
             self.logger.debug(f"MarketDataManager: Daily OHLCV ('1d') for {symbol} routed to Paytm Money")
             if self.paytm:
@@ -69,10 +114,77 @@ class MarketDataManager(MarketDataProvider):
         """Expose underlying provider OHLCV fallback and source metadata."""
         return getattr(self.paytm, "last_ohlcv_status", {})
 
+    @property
+    def ohlcv_provenance_by_key(self) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        """Thread-safe snapshot of (canonical_symbol, interval) OHLCV provenance."""
+        merged: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        paytm_prov = getattr(self.paytm, "ohlcv_provenance_by_key", None)
+        paytm_lock = getattr(self.paytm, "_meta_lock", None)
+        if isinstance(paytm_prov, dict):
+            if paytm_lock is not None:
+                with paytm_lock:
+                    for k, v in paytm_prov.items():
+                        if isinstance(v, dict):
+                            merged[k] = dict(v)
+            else:
+                for k, v in paytm_prov.items():
+                    if isinstance(v, dict):
+                        merged[k] = dict(v)
+        with self._prov_lock:
+            for k, v in self._manager_ohlcv_provenance.items():
+                if isinstance(v, dict):
+                    merged[k] = dict(v)
+        return merged
+
+    def _wrap_ohlcv_result(
+        self,
+        symbol: str,
+        interval: str,
+        candles: Any,
+        provider_name: str,
+        *,
+        fallback_used: bool = False,
+        verified_open: bool = False,
+    ) -> ProvenanceOHLCVList:
+        if isinstance(candles, ProvenanceOHLCVList):
+            return candles
+        candle_list = list(candles) if isinstance(candles, (list, tuple)) else []
+        canon_sym = _canonical_symbol_key(symbol)
+        norm_interval = str(interval or "").strip().lower()
+        newest_ts = None
+        if candle_list and hasattr(candle_list[-1], "timestamp"):
+            ts_obj = candle_list[-1].timestamp
+            newest_ts = ts_obj.isoformat() if hasattr(ts_obj, "isoformat") else str(ts_obj)
+        ts_type = "open" if (verified_open and candle_list and norm_interval in ("5m", "15m")) else None
+        record = {
+            "request_id": uuid.uuid4().hex,
+            "symbol": symbol,
+            "canonical_symbol": canon_sym,
+            "interval": norm_interval,
+            "provider": provider_name,
+            "fallback_used": fallback_used,
+            "candle_count": len(candle_list),
+            "newest_candle_timestamp": newest_ts,
+            "candle_timestamp_type": ts_type,
+        }
+        if canon_sym and norm_interval:
+            with self._prov_lock:
+                self._manager_ohlcv_provenance[(canon_sym, norm_interval)] = dict(record)
+        return ProvenanceOHLCVList(candle_list, provenance=record)
+
     def get_intraday(self, symbol: str, interval: str = "15m", period: str = "5d") -> Any:
         """
         Live Intraday routing -> Paytm ONLY (TASK-4). NO FALLBACK TO YAHOO (TASK-7).
+        BSE symbols (*.BO) -> Yahoo ONLY directly.
         """
+        norm_sym = str(symbol or "").strip().upper()
+        if norm_sym.endswith(".BO"):
+            self.logger.debug(f"MarketDataManager: BSE Intraday ({interval}) for {symbol} routed directly to Yahoo Finance")
+            if self.yahoo:
+                candles = self.yahoo.get_ohlcv(symbol, interval=interval, period=period)
+                return self._wrap_ohlcv_result(symbol, interval, candles, "YahooFinance", verified_open=True)
+            raise NotImplementedError("Yahoo Provider is not initialized for historical data.")
+
         self.logger.debug(f"MarketDataManager: Live Intraday for {symbol} routed to Paytm Money")
         if self.paytm:
             return self.paytm.get_intraday(symbol, interval=interval, period=period)
@@ -82,10 +194,62 @@ class MarketDataManager(MarketDataProvider):
     def get_ohlcv(self, symbol: str, interval: str = "1d", period: str = "3mo") -> Any:
         """
         Unified get_ohlcv routing based on interval/period:
+        - BSE symbols (*.BO) -> Yahoo ONLY directly for all intervals
         - Daily ('1d') -> Paytm primary (with transparent Yahoo fallback)
         - Weekly / Monthly -> Yahoo ONLY
         - Intraday (1m, 5m, 15m, 1h) -> Paytm ONLY
         """
+        norm_sym = str(symbol or "").strip().upper()
+        if norm_sym.endswith(".BO"):
+            if interval == "1d" and period == "3mo":
+                # BSE Daily 3mo: Yahoo Primary -> Dhan Secondary Fallback (STEP 244-B)
+                yahoo_candles = []
+                if self.yahoo:
+                    try:
+                        res = self.yahoo.get_ohlcv(symbol, interval=interval, period=period)
+                        yahoo_candles = res if isinstance(res, (list, tuple)) else []
+                    except Exception as e:
+                        self.logger.warning(f"MarketDataManager: Yahoo fetch error for BSE symbol {symbol}: {e}")
+                        yahoo_candles = []
+                else:
+                    raise NotImplementedError("Yahoo Provider is not initialized for historical data.")
+
+                if len(yahoo_candles) >= 30:
+                    return yahoo_candles
+
+                # Dhan Secondary Fallback
+                dhan_candles = []
+                if self.dhan is not None and hasattr(self.dhan, "get_daily_candles") and callable(self.dhan.get_daily_candles):
+                    try:
+                        self.logger.debug(
+                            f"MarketDataManager: Yahoo returned insufficient candles ({len(yahoo_candles)}) "
+                            f"for BSE symbol {symbol}. Trying Dhan fallback."
+                        )
+                        res = self.dhan.get_daily_candles(symbol=symbol, interval="1d", period="3mo")
+                        dhan_candles = res if isinstance(res, (list, tuple)) else []
+                    except Exception as e:
+                        self.logger.warning(f"MarketDataManager: Dhan fallback exception for BSE symbol {symbol}: {e}")
+                        dhan_candles = []
+
+                if len(dhan_candles) >= 30:
+                    self.logger.info(
+                        f"MarketDataManager: Dhan fallback provided sufficient BSE candles ({len(dhan_candles)}) for {symbol}"
+                    )
+                    return dhan_candles
+
+                # Partial Data Compatibility: prefer more informative non-empty result
+                if len(dhan_candles) > len(yahoo_candles):
+                    return dhan_candles
+                elif len(yahoo_candles) > 0:
+                    return yahoo_candles
+                return []
+
+            self.logger.debug(f"MarketDataManager: BSE OHLCV ({interval}) for {symbol} routed directly to Yahoo Finance")
+            if self.yahoo:
+                candles = self.yahoo.get_ohlcv(symbol, interval=interval, period=period)
+                return self._wrap_ohlcv_result(symbol, interval, candles, "YahooFinance", verified_open=True)
+            raise NotImplementedError("Yahoo Provider is not initialized for historical data.")
+
         if interval in ["1d", "1wk", "1mo"] or period in ["1mo", "3mo", "6mo", "1y", "2y", "5y", "max"]:
             return self.get_historical(symbol, interval=interval, period=period)
         else:
@@ -94,6 +258,7 @@ class MarketDataManager(MarketDataProvider):
     def pre_cache(self, symbols: List[str], interval: str = "1d", period: str = "3mo") -> bool:
         """
         Unified pre-cache routing:
+        - BSE symbols (*.BO) -> Yahoo Finance ONLY directly
         - Intraday ('5m', '15m') -> Paytm Money primary (transparently populating Paytm fallback cache)
         - Historical / MTF ('1h', '1wk', '1mo') -> Yahoo Finance ONLY
         - Daily ('1d') -> Paytm Money primary (with transparent Yahoo fallback)
@@ -102,49 +267,69 @@ class MarketDataManager(MarketDataProvider):
         if not symbols:
             return True
 
+        # Partition into BSE (*.BO) and non-BSE symbols
+        bse_symbols = [s for s in symbols if str(s or "").strip().upper().endswith(".BO")]
+        non_bse_symbols = [s for s in symbols if not str(s or "").strip().upper().endswith(".BO")]
+
+        bse_success = True
+        if bse_symbols:
+            if self.yahoo and hasattr(self.yahoo, "pre_cache"):
+                res = self.yahoo.pre_cache(bse_symbols, interval=interval, period=period)
+                bse_success = True if res is None else bool(res)
+
+        if not non_bse_symbols:
+            return bse_success
+
         norm_interval = str(interval).lower().strip()
 
         if norm_interval in ["5m", "15m"]:
             if self.paytm and hasattr(self.paytm, "pre_cache"):
-                res = self.paytm.pre_cache(symbols, interval=interval, period=period)
+                res = self.paytm.pre_cache(non_bse_symbols, interval=interval, period=period)
                 return True if res is None else bool(res)
             elif self.paytm and hasattr(getattr(self.paytm, "fallback", None), "pre_cache"):
-                res = self.paytm.fallback.pre_cache(symbols, interval=interval, period=period)
+                res = self.paytm.fallback.pre_cache(non_bse_symbols, interval=interval, period=period)
                 return True if res is None else bool(res)
             elif self.yahoo and hasattr(self.yahoo, "pre_cache"):
-                res = self.yahoo.pre_cache(symbols, interval=interval, period=period)
+                res = self.yahoo.pre_cache(non_bse_symbols, interval=interval, period=period)
                 return True if res is None else bool(res)
 
         elif norm_interval in ["1h", "1wk", "1mo"]:
             if self.yahoo and hasattr(self.yahoo, "pre_cache"):
-                res = self.yahoo.pre_cache(symbols, interval=interval, period=period)
+                res = self.yahoo.pre_cache(non_bse_symbols, interval=interval, period=period)
                 return True if res is None else bool(res)
 
         elif norm_interval in ["1d", "daily"]:
             dispatched = False
             if self.paytm and hasattr(self.paytm, "pre_cache"):
-                self.paytm.pre_cache(symbols, interval=interval, period=period)
+                self.paytm.pre_cache(non_bse_symbols, interval=interval, period=period)
                 dispatched = True
             elif self.paytm and hasattr(getattr(self.paytm, "fallback", None), "pre_cache"):
-                self.paytm.fallback.pre_cache(symbols, interval=interval, period=period)
+                self.paytm.fallback.pre_cache(non_bse_symbols, interval=interval, period=period)
                 dispatched = True
 
             if self.yahoo and hasattr(self.yahoo, "pre_cache"):
                 paytm_fb = getattr(self.paytm, "fallback", None)
                 if paytm_fb is not self.yahoo or not dispatched:
-                    self.yahoo.pre_cache(symbols, interval=interval, period=period)
+                    self.yahoo.pre_cache(non_bse_symbols, interval=interval, period=period)
                     dispatched = True
             return True if dispatched else True
 
         else:
-            return bool(self.subscribe(symbols))
+            return bool(self.subscribe(non_bse_symbols))
 
         return True
 
     def get_last_price(self, symbol: str) -> float:
         """
         LTP routing -> Paytm ONLY for Live (TASK-4).
+        BSE symbols (*.BO) -> Yahoo ONLY directly.
         """
+        norm_sym = str(symbol or "").strip().upper()
+        if norm_sym.endswith(".BO"):
+            if self.yahoo:
+                return self.yahoo.get_last_price(symbol)
+            return 0.0
+
         if self.paytm:
             if hasattr(self.paytm, 'ws_cache') and self.paytm.ws_cache:
                 sec_id = symbol.replace('.NS', '')
@@ -157,6 +342,12 @@ class MarketDataManager(MarketDataProvider):
         return 0.0
 
     def get_volume(self, symbol: str) -> int:
+        norm_sym = str(symbol or "").strip().upper()
+        if norm_sym.endswith(".BO"):
+            if self.yahoo:
+                return self.yahoo.get_volume(symbol)
+            return 0
+
         if self.paytm:
             return self.paytm.get_volume(symbol)
         if self.yahoo:
@@ -167,6 +358,10 @@ class MarketDataManager(MarketDataProvider):
         return self.get_last_price(symbol)
 
     def get_live_quote(self, symbol: str) -> Dict[str, Any]:
+        norm_sym = str(symbol or "").strip().upper()
+        if norm_sym.endswith(".BO"):
+            return {"ltp": self.get_last_price(symbol), "volume": self.get_volume(symbol)}
+
         if self.paytm:
             return self.paytm.get_quote(symbol)
         return {"ltp": self.get_last_price(symbol), "volume": self.get_volume(symbol)}
@@ -189,15 +384,21 @@ class MarketDataManager(MarketDataProvider):
         return {}
 
     def subscribe(self, symbols: List[str]) -> bool:
+        non_bse = [s for s in symbols if not str(s or "").strip().upper().endswith(".BO")]
+        if not non_bse:
+            return True
         if self.paytm and hasattr(self.paytm, 'ws_cache') and self.paytm.ws_cache:
-            sec_ids = [s.replace('.NS', '') for s in symbols]
+            sec_ids = [s.replace('.NS', '') for s in non_bse]
             self.paytm.ws_cache.subscribe(sec_ids)
             return True
         return False
 
     def unsubscribe(self, symbols: List[str]) -> bool:
+        non_bse = [s for s in symbols if not str(s or "").strip().upper().endswith(".BO")]
+        if not non_bse:
+            return True
         if self.paytm and hasattr(self.paytm, 'ws_cache') and self.paytm.ws_cache:
-            sec_ids = [s.replace('.NS', '') for s in symbols]
+            sec_ids = [s.replace('.NS', '') for s in non_bse]
             self.paytm.ws_cache.unsubscribe(sec_ids)
             return True
         return False

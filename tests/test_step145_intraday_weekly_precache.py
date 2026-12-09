@@ -226,11 +226,24 @@ class TestStep145IntradayWeeklyPrecache(unittest.TestCase):
         provider.connect()
         provider._cache.clear()
 
-        # Prime cache with fresh entry
+        # Prime cache with fresh sufficient weekly entry (>= 20 candles for 1wk/1y)
         cache_key = "TATAMOTORS.NS_1wk_1y"
+        base_ts = datetime.now() - timedelta(weeks=25)
         provider._cache[cache_key] = {
             'timestamp': time.time(),
-            'data': [OHLCV(timestamp=datetime.now(), open=800, high=810, low=790, close=805, volume=5000)]
+            'data': [
+                OHLCV(
+                    timestamp=base_ts + timedelta(weeks=i),
+                    open=800 + i,
+                    high=810 + i,
+                    low=790 + i,
+                    close=805 + i,
+                    volume=5000 + i * 10,
+                )
+                for i in range(25)
+            ],
+            'interval': '1wk',
+            'period': '1y',
         }
 
         with patch("yfinance.download") as mock_dl:
@@ -475,6 +488,123 @@ class TestStep145IntradayWeeklyPrecache(unittest.TestCase):
         self.assertEqual(res.symbol, "RELIANCE.NS")
         self.assertGreater(res.total_score, 0)
         self.assertIn("BUY", str(res.signal))
+
+    # -------------------------------------------------------------------------
+    # 14. Insufficient weekly cache is rejected & all-NaN batch records miss
+    # -------------------------------------------------------------------------
+    def test_14_insufficient_weekly_cache_and_all_nan_batch_miss(self):
+        """Verify <20 weekly candles does not skip download, and all-NaN symbol records a batch miss."""
+        provider = YahooFinanceProvider()
+        provider.connect()
+        provider._cache.clear()
+        provider._negative_cache.clear()
+        provider._batch_misses.clear()
+
+        # 1. Insufficient weekly cache (only 5 candles < MIN_CANDLES_WEEKLY_1Y=20)
+        cache_key = "TATAMOTORS.NS_1wk_1y"
+        provider._cache[cache_key] = {
+            "timestamp": time.time(),
+            "data": [
+                OHLCV(
+                    timestamp=datetime.now() - timedelta(weeks=5 - i),
+                    open=800 + i,
+                    high=810 + i,
+                    low=790 + i,
+                    close=805 + i,
+                    volume=5000,
+                )
+                for i in range(5)
+            ],
+            "interval": "1wk",
+            "period": "1y",
+        }
+
+        # Batch returns all-NaN DataFrame for TATAMOTORS.NS
+        dates = pd.date_range("2025-01-01", periods=5, freq="W")
+        all_nan_df = pd.DataFrame(
+            {
+                "Open": [float("nan")] * 5,
+                "High": [float("nan")] * 5,
+                "Low": [float("nan")] * 5,
+                "Close": [float("nan")] * 5,
+                "Volume": [float("nan")] * 5,
+            },
+            index=dates,
+        )
+
+        with patch("yfinance.download", return_value=all_nan_df) as mock_dl:
+            provider.pre_cache(["TATAMOTORS"], interval="1wk", period="1y")
+            mock_dl.assert_called_once()
+
+        # Insufficient entry must not masquerade as valid, and all-NaN must record batch miss
+        self.assertNotIn(cache_key, provider._cache)
+        self.assertNotIn(cache_key, provider._negative_cache)
+        self.assertIn(cache_key, provider._batch_misses)
+        self.assertGreaterEqual(provider.stats["batch_misses"], 1)
+
+        # Individual fallback remains available
+        valid_df = _create_synthetic_weekly_df("TATAMOTORS.NS", 52, 800.0)
+        mock_ticker = MagicMock()
+        mock_ticker.history.return_value = valid_df
+        with patch("yfinance.Ticker", return_value=mock_ticker):
+            candles = provider.get_ohlcv("TATAMOTORS", interval="1wk", period="1y")
+            self.assertEqual(len(candles), 52)
+            self.assertIn(cache_key, provider._cache)
+            self.assertNotIn(cache_key, provider._batch_misses)
+
+        provider.disconnect()
+
+    def test_15_precache_chunk_partitioning_and_exchange_identity_matrix(self):
+        """Verify chunk partitioning for empty, small, 184-symbol, and mixed NSE/BSE batches."""
+        provider = YahooFinanceProvider()
+        provider.connect()
+        provider._cache.clear()
+        provider._negative_cache.clear()
+
+        # 1. Empty input -> 0 download calls
+        with patch("yfinance.download") as mock_dl:
+            provider.pre_cache([], interval="1wk", period="1y")
+            mock_dl.assert_not_called()
+
+        # 2. Small input (< 25) + NSE/BSE exchange separation
+        small_syms = ["RELIANCE.NS", "RELIANCE.BO", "TCS.NS"]
+        small_calls = []
+
+        def _mock_small(tickers, *args, **kwargs):
+            t_list = tickers.split()
+            small_calls.append(t_list)
+            return _create_synthetic_weekly_df(t_list, 52, 100.0)
+
+        with patch("yfinance.download", side_effect=_mock_small), patch("time.sleep"):
+            provider.pre_cache(small_syms, interval="1wk", period="1y")
+
+        self.assertEqual(len(small_calls), 1)
+        self.assertEqual(small_calls[0], ["RELIANCE.NS", "RELIANCE.BO", "TCS.NS"])
+        self.assertIn("RELIANCE.NS_1wk_1y", provider._cache)
+        self.assertIn("RELIANCE.BO_1wk_1y", provider._cache)
+        self.assertIn("TCS.NS_1wk_1y", provider._cache)
+
+        # 3. 184 unique symbols -> 8 chunks (7 x 25 + 1 x 9), exact flattened set preserved
+        provider._cache.clear()
+        provider._negative_cache.clear()
+        symbols_184 = [f"BATCHSYM_{i}" for i in range(184)]
+        expected_formatted = [provider._format_symbol(s) for s in symbols_184]
+        dl_184 = []
+
+        def _mock_184(tickers, *args, **kwargs):
+            t_list = tickers.split()
+            dl_184.append(t_list)
+            return _create_synthetic_weekly_df(t_list, 52, 100.0)
+
+        with patch("yfinance.download", side_effect=_mock_184), patch("time.sleep"):
+            provider.pre_cache(symbols_184, interval="1wk", period="1y")
+
+        self.assertEqual(len(dl_184), 8)
+        self.assertEqual([len(c) for c in dl_184], [25, 25, 25, 25, 25, 25, 25, 9])
+        flattened = [sym for chunk in dl_184 for sym in chunk]
+        self.assertEqual(len(flattened), 184)
+        self.assertEqual(set(flattened), set(expected_formatted))
+        provider.disconnect()
 
 
 if __name__ == "__main__":

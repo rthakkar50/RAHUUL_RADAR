@@ -26,7 +26,7 @@ import pandas as pd
 import numpy as np
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from market.yahoo_provider import YahooFinanceProvider
 from market.data_provider import OHLCV
@@ -125,7 +125,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         entered_network = threading.Event()
         release_network = threading.Event()
 
-        valid_df = _create_synthetic_candles_df(rows=4, start_price=200.0)
+        valid_df = _create_synthetic_candles_df(rows=30, start_price=200.0)
 
         def mock_history(period, interval):
             entered_network.set()
@@ -170,15 +170,15 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         # All 4 threads received identical candle lists
         for res in results:
             self.assertIsNotNone(res)
-            self.assertEqual(len(res), 4)
-            self.assertEqual(res[-1].close, 205.0)
+            self.assertEqual(len(res), 30)
+            self.assertEqual(res[-1].close, 231.0)
 
     def test_03_concurrent_successful_requests_generate_one_network_request_and_reuse_cache(self):
         """3. Concurrent successful requests generate one network request and reuse positive cache."""
         entered_network = threading.Event()
         release_network = threading.Event()
 
-        valid_df = _create_synthetic_candles_df(rows=5, start_price=500.0)
+        valid_df = _create_synthetic_candles_df(rows=30, start_price=500.0)
 
         def mock_history(period, interval):
             entered_network.set()
@@ -221,7 +221,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
 
         cache_key = "INFY.NS_1d_3mo"
         self.assertIn(cache_key, self.provider._cache)
-        self.assertEqual(len(self.provider._cache[cache_key]["data"]), 5)
+        self.assertEqual(len(self.provider._cache[cache_key]["data"]), 30)
 
     def test_04_concurrent_failed_requests_generate_one_network_request_and_reuse_negative_cache(self):
         """4. Concurrent failed requests generate one network request and reuse negative-cache state."""
@@ -275,11 +275,14 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         """5. Concurrent requests with an existing stale cache preserve and serve stale data."""
         cache_key = "TATAMOTORS.NS_1d_3mo"
         stale_candles = [
-            OHLCV(datetime(2026, 1, 1), 700.0, 710.0, 690.0, 705.0, 50000)
+            OHLCV(datetime(2026, 1, 1) + timedelta(days=i), 700.0, 710.0, 690.0, 705.0, 50000)
+            for i in range(30)
         ]
         self.provider._cache[cache_key] = {
             "timestamp": time.time() - 2500.0,  # Expired
-            "data": stale_candles
+            "data": stale_candles,
+            "interval": "1d",
+            "period": "3mo",
         }
 
         entered_network = threading.Event()
@@ -325,7 +328,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
 
         # All 4 threads received the stale data
         for res in results:
-            self.assertEqual(len(res), 1)
+            self.assertEqual(len(res), 30)
             self.assertEqual(res[0].close, 705.0)
 
         # Stale entry is preserved in cache
@@ -338,8 +341,8 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         entered_B = threading.Event()
         release_all = threading.Event()
 
-        df_A = _create_synthetic_candles_df(3, 100.0)
-        df_B = _create_synthetic_candles_df(3, 200.0)
+        df_A = _create_synthetic_candles_df(30, 100.0)
+        df_B = _create_synthetic_candles_df(30, 200.0)
 
         def make_ticker(sym, session=None):
             inst = MagicMock()
@@ -382,8 +385,8 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         entered_15m = threading.Event()
         release_all = threading.Event()
 
-        df_5m = _create_synthetic_candles_df(10, 100.0)
-        df_15m = _create_synthetic_candles_df(5, 100.0)
+        df_5m = _create_synthetic_candles_df(20, 100.0)
+        df_15m = _create_synthetic_candles_df(20, 100.0)
 
         def mock_history(period, interval):
             if interval == "5m":
@@ -523,7 +526,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
             # 2. Launch 3 concurrent requests after expiration
             entered_network = threading.Event()
             release_network = threading.Event()
-            valid_df = _create_synthetic_candles_df(3, 300.0)
+            valid_df = _create_synthetic_candles_df(30, 300.0)
 
             def mock_recovery(period, interval):
                 entered_network.set()
@@ -562,7 +565,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
             # Total network calls must be 2 (1 initial failed + 1 recovery request across the 3 threads)
             self.assertEqual(mock_cls.call_count, 2)
             for res in results:
-                self.assertEqual(len(res), 3)
+                self.assertEqual(len(res), 30)
 
     def test_11_no_deadlock_under_repeated_concurrent_runs(self):
         """11. No deadlocks or race conditions occur under rapid, repeated concurrent execution."""

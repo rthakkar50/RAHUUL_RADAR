@@ -22,7 +22,7 @@ from unittest.mock import patch, MagicMock
 import pandas as pd
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from market.yahoo_provider import YahooFinanceProvider
 from market.data_provider import OHLCV
@@ -235,10 +235,15 @@ class TestStep143WeeklyRequestOptimization(unittest.TestCase):
     def test_06_valid_stale_weekly_cache_remains_protected(self):
         """6. Expired weekly cache entries are preserved and served on refresh failure."""
         cache_key = "TATAMOTORS.NS_1wk_1y"
-        stale_candle = [OHLCV(datetime(2025, 6, 1), 700, 720, 690, 715.0, 50000)]
+        stale_candles = [
+            OHLCV(datetime(2025, 6, 1) + timedelta(weeks=i), 700, 720, 690, 715.0, 50000)
+            for i in range(20)
+        ]
         self.provider._cache[cache_key] = {
             "timestamp": time.time() - 3000.0,  # Expired
-            "data": stale_candle
+            "data": stale_candles,
+            "interval": "1wk",
+            "period": "1y",
         }
 
         mock_ticker = MagicMock()
@@ -247,7 +252,7 @@ class TestStep143WeeklyRequestOptimization(unittest.TestCase):
         with patch("yfinance.Ticker", return_value=mock_ticker):
             candles = self.provider.get_ohlcv("TATAMOTORS", interval="1wk", period="1y")
 
-        self.assertEqual(len(candles), 1)
+        self.assertEqual(len(candles), 20)
         self.assertEqual(candles[0].close, 715.0)
         self.assertIn(cache_key, self.provider._cache)
 
@@ -257,8 +262,8 @@ class TestStep143WeeklyRequestOptimization(unittest.TestCase):
         entered_B = threading.Event()
         release_all = threading.Event()
 
-        df_A = _create_synthetic_candles_df(10, 100.0)
-        df_B = _create_synthetic_candles_df(10, 200.0)
+        df_A = _create_synthetic_candles_df(20, 100.0)
+        df_B = _create_synthetic_candles_df(20, 200.0)
 
         def make_ticker(sym, session=None):
             inst = MagicMock()
@@ -299,12 +304,17 @@ class TestStep143WeeklyRequestOptimization(unittest.TestCase):
         # If pre-cached (as in Swing mode), request count is strictly 0
         self.provider._cache["SBIN.NS_1wk_1y"] = {
             "timestamp": time.time(),
-            "data": [OHLCV(datetime.now(), 500, 510, 490, 505.0, 1000)]
+            "data": [
+                OHLCV(datetime.now() - timedelta(weeks=20 - i), 500, 510, 490, 505.0, 1000)
+                for i in range(20)
+            ],
+            "interval": "1wk",
+            "period": "1y",
         }
 
         with patch("yfinance.Ticker") as mock_cls:
             candles = self.provider.get_ohlcv("SBIN", interval="1wk", period="1y")
-            self.assertEqual(len(candles), 1)
+            self.assertEqual(len(candles), 20)
             mock_cls.assert_not_called()  # 0 network requests
 
         # When uncached, exactly 1 network request occurs and is then cached

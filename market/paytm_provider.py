@@ -1,6 +1,9 @@
 import os
 import json
+import math
+import threading
 import time
+import uuid
 import logging
 from datetime import datetime, timedelta, timezone
 import requests
@@ -10,6 +13,26 @@ from market.yahoo_provider import YahooFinanceProvider
 from market.paytm_websocket import PaytmLiveBroadcast
 
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def _canonical_symbol_key(raw_symbol: Any) -> str:
+    """Normalize symbol while preserving .NS vs .BO distinction."""
+    if raw_symbol is None:
+        return ""
+    sym = str(raw_symbol).strip().upper()
+    if not sym:
+        return ""
+    if sym.startswith("^") or sym.endswith(".NS") or sym.endswith(".BO") or "." in sym:
+        return sym
+    return f"{sym}.NS"
+
+
+class ProvenanceOHLCVList(list):
+    """List subclass carrying immutable request-level OHLCV provenance metadata."""
+
+    def __init__(self, items: Optional[List[OHLCV]] = None, provenance: Optional[Dict[str, Any]] = None):
+        super().__init__(items or [])
+        self.provenance: Dict[str, Any] = dict(provenance) if isinstance(provenance, dict) else {}
 
 class PaytmMoneyProvider(MarketDataProvider):
     """
@@ -39,9 +62,13 @@ class PaytmMoneyProvider(MarketDataProvider):
         
         self.fallback = YahooFinanceProvider()
         self.ws_cache = PaytmLiveBroadcast.get_instance()
+        self._meta_lock = threading.RLock()
+        self._ws_generation: int = 0
+        self._ws_disconnect_pending: bool = False
         self._rest_cache: Dict[str, Dict[str, Any]] = {}
         self._last_quote_meta: Dict[str, Dict[str, Any]] = {}
         self.last_ohlcv_status: Dict[str, Dict[str, Any]] = {}
+        self.ohlcv_provenance_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._option_chain_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self.stats = {
             "success": 0,
@@ -136,7 +163,10 @@ class PaytmMoneyProvider(MarketDataProvider):
             self.public_access_token = auth_mgr.public_access_token or self.public_access_token
             self.token_expiry = getattr(auth_mgr, "token_expiry", 0.0) or getattr(self, "token_expiry", 0.0)
             self.logger.info("Paytm Login Success: Using stored authenticated Paytm tokens.")
-            self._connected = True
+            with self._meta_lock:
+                self._ws_disconnect_pending = False
+                self._ws_generation += 1
+                self._connected = True
             try:
                 self.fallback.connect()
             except Exception as e:
@@ -153,7 +183,10 @@ class PaytmMoneyProvider(MarketDataProvider):
             self.public_access_token = auth_mgr.public_access_token or self.public_access_token
             self.token_expiry = getattr(auth_mgr, "token_expiry", 0.0) or getattr(self, "token_expiry", 0.0)
             self.logger.info("Paytm Login Success: Token Refreshed via PaytmAuthManager.")
-            self._connected = True
+            with self._meta_lock:
+                self._ws_disconnect_pending = False
+                self._ws_generation += 1
+                self._connected = True
             try:
                 self.fallback.connect()
             except Exception as e:
@@ -168,20 +201,119 @@ class PaytmMoneyProvider(MarketDataProvider):
     def _refresh_token(self):
         """Helper to handle expired token - marks session disconnected and requires clean re-authentication"""
         self.logger.error("Paytm Money API token expired. Session terminated.")
-        self._connected = False
+        with self._meta_lock:
+            self._connected = False
+            self._ws_generation += 1
+            self.invalidate_ws_metadata()
         from broker.utils.exceptions import TokenExpiredError
         raise TokenExpiredError("Paytm session token expired. Clean re-authentication required.")
 
     def disconnect(self) -> bool:
         self.logger.info("Disconnecting from Paytm Money API...")
-        self.access_token = None
-        self.public_access_token = None
-        self.read_access_token = None
-        self._connected = False
-        if self.ws_cache:
-            self.ws_cache.disconnect()
-        self.logger.info("Disconnected successfully.")
-        return True
+        with self._meta_lock:
+            self._ws_disconnect_pending = True
+            self._connected = False
+            self._ws_generation += 1
+            self.invalidate_ws_metadata()
+        try:
+            self.access_token = None
+            self.public_access_token = None
+            self.read_access_token = None
+            if self.ws_cache:
+                self.ws_cache.disconnect()
+            self.invalidate_ws_metadata()
+            self.logger.info("Disconnected successfully.")
+            return True
+        finally:
+            with self._meta_lock:
+                self._ws_disconnect_pending = False
+
+    def invalidate_ws_metadata(self) -> int:
+        """
+        Safely invalidates WebSocket-derived quote metadata under self._meta_lock.
+        Preserves PAYTM_REST, PAYTM_REST_CACHE, YAHOO_SECONDARY, and UNAVAILABLE.
+        Returns the count of purged entries. Thread-safe and idempotent.
+        """
+        ws_sources = {"PAYTM_WEBSOCKET", "PAYTM_SOURCE_UNKNOWN"}
+        with self._meta_lock:
+            stale_keys = [
+                k for k, v in self._last_quote_meta.items()
+                if isinstance(v, dict) and v.get("source") in ws_sources
+            ]
+            for k in stale_keys:
+                self._last_quote_meta.pop(k, None)
+            return len(stale_keys)
+
+    @staticmethod
+    def _is_matching_ws_observation(curr_meta: Any, expected_meta: Dict[str, Any]) -> bool:
+        """Verifies live ws_cache metadata matches the exact captured PAYTM_WEBSOCKET observation."""
+        return bool(
+            curr_meta is not None
+            and isinstance(curr_meta, dict)
+            and curr_meta.get("source") == "PAYTM_WEBSOCKET"
+            and curr_meta.get("price") is not None
+            and curr_meta.get("price") == expected_meta.get("price")
+            and curr_meta.get("received_monotonic") is not None
+            and curr_meta.get("received_monotonic") == expected_meta.get("received_monotonic")
+            and curr_meta.get("received_at_utc") is not None
+            and curr_meta.get("received_at_utc") == expected_meta.get("received_at_utc")
+            and curr_meta.get("exchange_timestamp") == expected_meta.get("exchange_timestamp")
+        )
+
+    def get_last_quote_metadata(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """
+        Retrieves a thread-safe snapshot copy of the quote metadata for a symbol.
+        Reconnect-aware: validates PAYTM_WEBSOCKET provenance against live ws_cache
+        and provider connection state.
+        """
+        if symbol is None:
+            return None
+        meta_key = symbol
+        with self._meta_lock:
+            gen_snap = self._ws_generation
+            prov_ready = bool(self._connected and not getattr(self, "_ws_disconnect_pending", False))
+            meta = self._last_quote_meta.get(symbol)
+            if not meta and isinstance(symbol, str):
+                stripped = symbol.strip()
+                if stripped in self._last_quote_meta:
+                    meta_key = stripped
+                    meta = self._last_quote_meta.get(stripped)
+            if not meta or not isinstance(meta, dict):
+                return None
+            meta_copy = dict(meta)
+
+        source = meta_copy.get("source")
+        if source == "PAYTM_WEBSOCKET":
+            if not prov_ready or not self.is_connected():
+                with self._meta_lock:
+                    if self._last_quote_meta.get(meta_key) == meta_copy:
+                        self._last_quote_meta.pop(meta_key, None)
+                return None
+            sec_id = self._get_security_id(symbol)
+            curr_meta = None
+            if self.ws_cache and self.ws_cache.is_connected() and hasattr(self.ws_cache, "get_cached_tick_metadata"):
+                curr_meta = self.ws_cache.get_cached_tick_metadata(sec_id)
+            if not self._is_matching_ws_observation(curr_meta, meta_copy):
+                with self._meta_lock:
+                    if self._last_quote_meta.get(meta_key) == meta_copy:
+                        self._last_quote_meta.pop(meta_key, None)
+                return None
+            with self._meta_lock:
+                if (
+                    self._ws_generation != gen_snap
+                    or not self._connected
+                    or getattr(self, "_ws_disconnect_pending", False)
+                ):
+                    if self._last_quote_meta.get(meta_key) == meta_copy:
+                        self._last_quote_meta.pop(meta_key, None)
+                    return None
+        elif source == "PAYTM_SOURCE_UNKNOWN":
+            with self._meta_lock:
+                if self._last_quote_meta.get(meta_key) == meta_copy:
+                    self._last_quote_meta.pop(meta_key, None)
+            return None
+
+        return meta_copy
 
     def is_connected(self) -> bool:
         return self._connected
@@ -295,17 +427,195 @@ class PaytmMoneyProvider(MarketDataProvider):
         self.logger.debug(f"Requesting LTP for {symbol} via Paytm Money...")
         jwt_token = self.read_access_token if self.read_access_token else self.access_token
         if not self.is_connected() or getattr(self, '_use_fallback_only', False) or not self._has_unexpired_jwt(jwt_token):
-            return self.fallback.get_last_price(symbol) if self.fallback else 0.0
+            fb_price = self.fallback.get_last_price(symbol) if self.fallback else 0.0
+            float_fb = float(fb_price) if fb_price is not None else 0.0
+            with self._meta_lock:
+                self._last_quote_meta[symbol] = {
+                    "source": "YAHOO_SECONDARY",
+                    "price": float_fb,
+                    "provider": "YahooFinance (Fallback)",
+                    "fallback_used": True,
+                    "raw_last_trade_time": None,
+                    "last_trade_time": None,
+                    "exchange_timestamp": None,
+                    "received_at_utc": None,
+                    "received_monotonic": None,
+                    "fetched_at_utc": None,
+                    "fetched_monotonic": None,
+                    "cache_age_seconds": None,
+                }
+            return float_fb
             
         security_id = self._get_security_id(symbol)
-        
-        if self.ws_cache and self.ws_cache.is_connected():
-            cached_ltp = self.ws_cache.get_cached_ltp(security_id)
-            if cached_ltp > 0:
-                return cached_ltp
-                
-        if security_id in self._rest_cache:
-            return self._rest_cache[security_id].get('price', 0.0)
+
+        ws_cache = self.ws_cache
+        prov_connected = self.is_connected()
+        with self._meta_lock:
+            can_use_ws = bool(
+                ws_cache is not None
+                and self._connected
+                and not getattr(self, "_ws_disconnect_pending", False)
+            )
+            gen = self._ws_generation if can_use_ws else None
+
+        # Execute all WebSocket cache and connection-state calls strictly outside self._meta_lock
+        if prov_connected and can_use_ws and ws_cache.is_connected():
+            meta = None
+            if hasattr(ws_cache, "get_cached_tick_metadata") and callable(ws_cache.get_cached_tick_metadata):
+                meta = ws_cache.get_cached_tick_metadata(security_id)
+            cached_ltp = ws_cache.get_cached_ltp(security_id)
+
+            valid_cached_ltp = False
+            float_cached_ltp = 0.0
+            if cached_ltp is not None and not isinstance(cached_ltp, bool):
+                try:
+                    float_cached_ltp = float(cached_ltp)
+                    if math.isfinite(float_cached_ltp) and float_cached_ltp > 0.0:
+                        valid_cached_ltp = True
+                except (ValueError, TypeError):
+                    valid_cached_ltp = False
+
+            ws_meta_payload: Optional[Dict[str, Any]] = None
+            ws_price_to_return: Optional[float] = None
+
+            if isinstance(meta, dict):
+                meta_price = meta.get("price")
+                valid_meta_price = False
+                float_meta_price = 0.0
+                if meta_price is not None and not isinstance(meta_price, bool):
+                    try:
+                        float_meta_price = float(meta_price)
+                        if math.isfinite(float_meta_price) and float_meta_price > 0.0:
+                            valid_meta_price = True
+                    except (ValueError, TypeError):
+                        valid_meta_price = False
+
+                recv_mono = meta.get("received_monotonic")
+                recv_utc = meta.get("received_at_utc")
+                has_recv_obs = (
+                    recv_mono is not None
+                    and not isinstance(recv_mono, bool)
+                    and isinstance(recv_mono, (int, float))
+                    and math.isfinite(float(recv_mono))
+                    and float(recv_mono) >= 0.0
+                    and recv_utc is not None
+                    and isinstance(recv_utc, (str, datetime))
+                    and (not isinstance(recv_utc, str) or bool(recv_utc.strip()))
+                )
+
+                # Price, provenance, and observation timestamp consistency check
+                if (
+                    valid_meta_price
+                    and valid_cached_ltp
+                    and float_meta_price == float_cached_ltp
+                    and meta.get("source") == "PAYTM_WEBSOCKET"
+                    and has_recv_obs
+                ):
+                    ws_meta_payload = {
+                        "source": "PAYTM_WEBSOCKET",
+                        "security_id": security_id,
+                        "price": float_meta_price,
+                        "raw_last_trade_time": meta.get("exchange_timestamp"),
+                        "last_trade_time": meta.get("exchange_timestamp"),
+                        "exchange_timestamp": meta.get("exchange_timestamp"),
+                        "received_at_utc": recv_utc,
+                        "received_monotonic": float(recv_mono),
+                        "fetched_at_utc": recv_utc,
+                        "fetched_monotonic": float(recv_mono),
+                        "cache_age_seconds": None,
+                        "volume": meta.get("volume"),
+                        "provider": "PaytmMoney",
+                        "fallback_used": False,
+                    }
+                    ws_price_to_return = float_meta_price
+
+            if ws_meta_payload is None and valid_cached_ltp:
+                # Legacy float-only cache or mismatched/unproven WebSocket metadata:
+                # classify as PAYTM_SOURCE_UNKNOWN and NEVER synthesize PAYTM_WEBSOCKET or timestamps
+                ws_meta_payload = {
+                    "source": "PAYTM_SOURCE_UNKNOWN",
+                    "security_id": security_id,
+                    "price": float_cached_ltp,
+                    "raw_last_trade_time": None,
+                    "last_trade_time": None,
+                    "exchange_timestamp": None,
+                    "received_at_utc": None,
+                    "received_monotonic": None,
+                    "fetched_at_utc": None,
+                    "fetched_monotonic": None,
+                    "cache_age_seconds": None,
+                    "provider": "PaytmMoney",
+                    "fallback_used": False,
+                }
+                ws_price_to_return = float_cached_ltp
+
+            if ws_meta_payload is not None and ws_price_to_return is not None:
+                ws_still_connected = bool(self.is_connected() and ws_cache.is_connected())
+                committed = False
+                if ws_still_connected:
+                    with self._meta_lock:
+                        if (
+                            self._ws_generation == gen
+                            and self._connected
+                            and not getattr(self, "_ws_disconnect_pending", False)
+                        ):
+                            self._last_quote_meta[symbol] = ws_meta_payload
+                            committed = True
+
+                if committed:
+                    if self.is_connected() and ws_cache.is_connected():
+                        return ws_price_to_return
+                    with self._meta_lock:
+                        if self._last_quote_meta.get(symbol) == ws_meta_payload:
+                            self._last_quote_meta.pop(symbol, None)
+
+        if self.is_connected() and security_id in self._rest_cache:
+            rest_item = self._rest_cache[security_id]
+            rest_price = float(rest_item.get('price', 0.0))
+            if rest_price > 0.0:
+                raw_ltt = rest_item.get("raw_last_trade_time")
+                ltt = rest_item.get("last_trade_time")
+                exchange_ts = rest_item.get("exchange_timestamp") if rest_item.get("exchange_timestamp") is not None else ltt
+                orig_recv_utc = rest_item.get("received_at_utc")
+                orig_recv_mono = rest_item.get("received_monotonic")
+                orig_fetch_utc = rest_item.get("fetched_at_utc") or orig_recv_utc
+                orig_fetch_mono = rest_item.get("fetched_monotonic") or orig_recv_mono
+
+                # Calculate cache age strictly from genuine stored timestamps
+                cache_age = None
+                now_mono = time.monotonic()
+                if orig_fetch_mono is not None:
+                    try:
+                        cache_age = max(0.0, now_mono - float(orig_fetch_mono))
+                    except (ValueError, TypeError):
+                        cache_age = None
+                elif orig_fetch_utc is not None:
+                    try:
+                        dt = datetime.fromisoformat(orig_fetch_utc.replace("Z", "+00:00"))
+                        dt_utc = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+                        cache_age = max(0.0, (datetime.now(timezone.utc) - dt_utc).total_seconds())
+                    except Exception:
+                        cache_age = None
+
+                with self._meta_lock:
+                    self._last_quote_meta[symbol] = {
+                        "source": "PAYTM_REST_CACHE",
+                        "security_id": security_id,
+                        "price": rest_price,
+                        "volume": rest_item.get("volume", 0),
+                        "raw_last_trade_time": raw_ltt,
+                        "last_trade_time": ltt,
+                        "last_trade_datetime": rest_item.get("last_trade_datetime") or (datetime.fromtimestamp(exchange_ts, tz=IST_TZ).isoformat() if exchange_ts else None),
+                        "exchange_timestamp": exchange_ts,
+                        "received_at_utc": orig_recv_utc,
+                        "received_monotonic": orig_recv_mono,
+                        "fetched_at_utc": orig_fetch_utc,
+                        "fetched_monotonic": orig_fetch_mono,
+                        "cache_age_seconds": cache_age,
+                        "provider": "PaytmMoney",
+                        "fallback_used": False,
+                    }
+                return rest_price
                 
         if security_id in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "13", "25", "27", "442"]:
             pref_string = f"NSE:{security_id}:INDEX"
@@ -320,7 +630,24 @@ class PaytmMoneyProvider(MarketDataProvider):
         
         jwt_token = self.read_access_token if self.read_access_token else self.access_token
         if not self.is_connected() or getattr(self, '_use_fallback_only', False) or not self._has_unexpired_jwt(jwt_token):
-            return self.fallback.get_last_price(symbol) if self.fallback else 0.0
+            fb_price = self.fallback.get_last_price(symbol) if self.fallback else 0.0
+            float_fb = float(fb_price) if fb_price is not None else 0.0
+            with self._meta_lock:
+                self._last_quote_meta[symbol] = {
+                    "source": "YAHOO_SECONDARY",
+                    "price": float_fb,
+                    "provider": "YahooFinance (Fallback)",
+                    "fallback_used": True,
+                    "raw_last_trade_time": None,
+                    "last_trade_time": None,
+                    "exchange_timestamp": None,
+                    "received_at_utc": None,
+                    "received_monotonic": None,
+                    "fetched_at_utc": None,
+                    "fetched_monotonic": None,
+                    "cache_age_seconds": None,
+                }
+            return float_fb
 
         headers = {
             "x-jwt-token": str(jwt_token).strip()
@@ -338,29 +665,76 @@ class PaytmMoneyProvider(MarketDataProvider):
                 response = requests.get(url, params=params, headers=headers, timeout=self.timeout)
                 
             response.raise_for_status()
+            
+            # Capture local response-acquisition time when the actual REST response is received
+            recv_utc = datetime.now(timezone.utc).isoformat()
+            recv_mono = time.monotonic()
+            
             data = response.json()
             
             items = data.get('data', [])
             if not items:
                 self.logger.warning(f"No LTP data found for {symbol} in response: {data}")
+                with self._meta_lock:
+                    self._last_quote_meta[symbol] = {
+                        "source": "UNAVAILABLE",
+                        "price": 0.0,
+                        "provider": "PaytmMoney",
+                        "fallback_used": False,
+                        "raw_last_trade_time": None,
+                        "last_trade_time": None,
+                        "exchange_timestamp": None,
+                        "received_at_utc": None,
+                        "received_monotonic": None,
+                        "fetched_at_utc": None,
+                        "fetched_monotonic": None,
+                        "cache_age_seconds": None,
+                    }
                 return 0.0
                 
             first_item = items[0]
             raw_ltt = first_item.get("last_trade_time") or first_item.get("last_update_time")
-            converted_ltt = self.convert_paytm_epoch(raw_ltt)
-            self._last_quote_meta[symbol] = {
-                "raw_last_trade_time": raw_ltt,
-                "last_trade_time": converted_ltt,
-                "last_trade_datetime": datetime.fromtimestamp(converted_ltt, tz=IST_TZ).isoformat() if converted_ltt else None,
-            }
-            # Extract LTP from the payload
+            converted_ltt = self.convert_paytm_epoch(raw_ltt) if raw_ltt is not None else None
             ltp = first_item.get('last_price', first_item.get('lastPrice', first_item.get('ltp', 0.0)))
-            return float(ltp)
+            float_ltp = float(ltp)
+            with self._meta_lock:
+                self._last_quote_meta[symbol] = {
+                    "source": "PAYTM_REST",
+                    "security_id": security_id,
+                    "price": float_ltp,
+                    "raw_last_trade_time": raw_ltt,
+                    "last_trade_time": converted_ltt,
+                    "last_trade_datetime": datetime.fromtimestamp(converted_ltt, tz=IST_TZ).isoformat() if converted_ltt else None,
+                    "exchange_timestamp": converted_ltt,
+                    "received_at_utc": recv_utc,
+                    "received_monotonic": recv_mono,
+                    "fetched_at_utc": recv_utc,
+                    "fetched_monotonic": recv_mono,
+                    "cache_age_seconds": None,
+                    "provider": "PaytmMoney",
+                    "fallback_used": False,
+                }
+            return float_ltp
             
         except Exception as e:
             self.logger.error(f"Failed to fetch LTP for {symbol}: {str(e)}")
             if hasattr(e, 'response') and e.response is not None:
                 self.logger.error(f"Response: {e.response.text}")
+            with self._meta_lock:
+                self._last_quote_meta[symbol] = {
+                    "source": "UNAVAILABLE",
+                    "price": 0.0,
+                    "provider": "PaytmMoney",
+                    "fallback_used": False,
+                    "raw_last_trade_time": None,
+                    "last_trade_time": None,
+                    "exchange_timestamp": None,
+                    "received_at_utc": None,
+                    "received_monotonic": None,
+                    "fetched_at_utc": None,
+                    "fetched_monotonic": None,
+                    "cache_age_seconds": None,
+                }
             return 0.0
 
     def test_connection(self) -> str:
@@ -565,35 +939,59 @@ class PaytmMoneyProvider(MarketDataProvider):
         return parsed, meta
 
     def get_ohlcv(self, symbol: str, interval: str = "1d", period: str = "3mo") -> List[OHLCV]:
+        request_id = uuid.uuid4().hex
+        canon_sym = _canonical_symbol_key(symbol)
+        norm_interval = str(interval or "").strip().lower()
+        verified_ts_type = "open" if norm_interval in ("5m", "15m") else None
+
         candles, meta = self._fetch_paytm_historical_ohlcv(symbol, interval=interval, period=period)
         if candles:
-            self.stats["success"] = int(self.stats.get("success", 0)) + 1
-            self.last_ohlcv_status[symbol] = {
+            newest_ts = meta.get("newest_candle_timestamp")
+            status_entry = {
+                "request_id": request_id,
+                "symbol": symbol,
+                "canonical_symbol": canon_sym,
+                "interval": norm_interval,
                 "provider": "PaytmMoney",
                 "fallback_used": False,
                 "http_status": meta.get("http_status", 200),
                 "candle_count": len(candles),
-                "newest_candle_timestamp": meta.get("newest_candle_timestamp"),
+                "newest_candle_timestamp": newest_ts,
+                "candle_timestamp_type": verified_ts_type,
             }
-            return candles
+            with self._meta_lock:
+                self.stats["success"] = int(self.stats.get("success", 0)) + 1
+                self.last_ohlcv_status[symbol] = dict(status_entry)
+                if canon_sym and norm_interval:
+                    self.ohlcv_provenance_by_key[(canon_sym, norm_interval)] = dict(status_entry)
+            return ProvenanceOHLCVList(candles, provenance=status_entry)
 
         # Explicit and truthful Yahoo Finance fallback
-        self.stats["fallback_count"] = int(self.stats.get("fallback_count", 0)) + 1
         reason = meta.get("error", "paytm_historical_unavailable")
         self.logger.info(
             f"Paytm historical OHLCV unavailable for {symbol} ({interval}, {period}) [{reason}]. Using Yahoo Finance fallback."
         )
         fb_candles = self.fallback.get_ohlcv(symbol, interval=interval, period=period) if self.fallback else []
         newest_fb_ts = fb_candles[-1].timestamp.isoformat() if fb_candles else None
-        self.last_ohlcv_status[symbol] = {
+        fb_status_entry = {
+            "request_id": request_id,
+            "symbol": symbol,
+            "canonical_symbol": canon_sym,
+            "interval": norm_interval,
             "provider": "YahooFinance (Fallback)",
             "fallback_used": True,
             "paytm_error": reason,
             "http_status": meta.get("http_status"),
             "candle_count": len(fb_candles),
             "newest_candle_timestamp": newest_fb_ts,
+            "candle_timestamp_type": verified_ts_type if fb_candles else None,
         }
-        return fb_candles
+        with self._meta_lock:
+            self.stats["fallback_count"] = int(self.stats.get("fallback_count", 0)) + 1
+            self.last_ohlcv_status[symbol] = dict(fb_status_entry)
+            if canon_sym and norm_interval:
+                self.ohlcv_provenance_by_key[(canon_sym, norm_interval)] = dict(fb_status_entry)
+        return ProvenanceOHLCVList(fb_candles, provenance=fb_status_entry)
         
     def pre_cache(self, symbols: List[str], interval: str, period: str):
         if hasattr(self.fallback, 'pre_cache'):
@@ -620,7 +1018,8 @@ class PaytmMoneyProvider(MarketDataProvider):
                 chunk = security_ids[i:i+chunk_size]
                 prefs = []
                 for sec_id in chunk:
-                    self._rest_cache[sec_id] = {'price': 0.0, 'volume': 0}
+                    if sec_id not in self._rest_cache:
+                        self._rest_cache[sec_id] = {'price': 0.0, 'volume': 0}
                     if sec_id in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "13", "25", "27", "442"]:
                         prefs.append(f"NSE:{sec_id}:INDEX")
                     else:
@@ -636,13 +1035,29 @@ class PaytmMoneyProvider(MarketDataProvider):
                     response = requests.get(url, params=params, headers=headers, timeout=self.timeout)
                     
                 if response.status_code == 200:
+                    recv_utc = datetime.now(timezone.utc).isoformat()
+                    recv_mono = time.monotonic()
                     data = response.json()
                     for item in data.get('data', []):
                         sec = str(item.get('security_id', ''))
                         if sec:
                             ltp = item.get('last_price', item.get('lastPrice', item.get('ltp', 0.0)))
                             vol = item.get('volume_traded', item.get('volume', item.get('traded_volume', 0.0)))
-                            self._rest_cache[sec] = {'price': float(ltp), 'volume': int(vol or 0)}
+                            raw_ltt = item.get("last_trade_time") or item.get("last_update_time")
+                            converted_ltt = self.convert_paytm_epoch(raw_ltt) if raw_ltt is not None else None
+                            self._rest_cache[sec] = {
+                                'price': float(ltp),
+                                'volume': int(vol or 0),
+                                'security_id': sec,
+                                'raw_last_trade_time': raw_ltt,
+                                'last_trade_time': converted_ltt,
+                                'last_trade_datetime': datetime.fromtimestamp(converted_ltt, tz=IST_TZ).isoformat() if converted_ltt else None,
+                                'exchange_timestamp': converted_ltt,
+                                'received_at_utc': recv_utc,
+                                'received_monotonic': recv_mono,
+                                'fetched_at_utc': recv_utc,
+                                'fetched_monotonic': recv_mono,
+                            }
         except Exception as e:
             self.logger.warning(f"Failed to bulk fetch from Paytm API: {e}")
 
@@ -835,21 +1250,136 @@ class PaytmMoneyProvider(MarketDataProvider):
         return self.get_ohlcv(symbol, interval=interval, period=period)
 
     def get_quote(self, symbol: str) -> Dict[str, Any]:
+        with self._meta_lock:
+            ws_gen_start = self._ws_generation
         ltp = self.get_last_price(symbol)
         vol = self.get_volume(symbol)
-        q_meta = self._last_quote_meta.get(symbol, {})
+        with self._meta_lock:
+            ws_gen_end = self._ws_generation
+            prov_ready = bool(self._connected and not getattr(self, "_ws_disconnect_pending", False))
+            raw_meta = self._last_quote_meta.get(symbol, {})
+            orig_meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+
+        q_meta = orig_meta
+        source = q_meta.get("source")
+        sec_id = self._get_security_id(symbol)
+        fail_closed_ws = False
+
+        if ws_gen_end != ws_gen_start and source in (None, "PAYTM_WEBSOCKET", "PAYTM_SOURCE_UNKNOWN"):
+            fail_closed_ws = True
+        elif source == "PAYTM_WEBSOCKET":
+            is_valid_ws = False
+            if prov_ready and self.is_connected() and self.ws_cache and self.ws_cache.is_connected():
+                curr_meta = None
+                if hasattr(self.ws_cache, "get_cached_tick_metadata") and callable(self.ws_cache.get_cached_tick_metadata):
+                    curr_meta = self.ws_cache.get_cached_tick_metadata(sec_id)
+                if self._is_matching_ws_observation(curr_meta, orig_meta):
+                    with self._meta_lock:
+                        if (
+                            self._ws_generation == ws_gen_end
+                            and self._connected
+                            and not getattr(self, "_ws_disconnect_pending", False)
+                        ):
+                            is_valid_ws = True
+
+            if not is_valid_ws:
+                # Reject stale pre-disconnect or unverified WebSocket observation; fail closed
+                with self._meta_lock:
+                    if self._last_quote_meta.get(symbol) == orig_meta:
+                        self._last_quote_meta.pop(symbol, None)
+                fail_closed_ws = True
+        elif source == "PAYTM_SOURCE_UNKNOWN":
+            # Never treat PAYTM_SOURCE_UNKNOWN as verified live WebSocket provenance
+            with self._meta_lock:
+                if self._last_quote_meta.get(symbol) == orig_meta:
+                    self._last_quote_meta.pop(symbol, None)
+            fail_closed_ws = True
+
+        if fail_closed_ws:
+            q_meta = {
+                "source": "UNAVAILABLE",
+                "price": 0.0,
+                "provider": "PaytmMoney",
+                "fallback_used": False,
+                "raw_last_trade_time": None,
+                "last_trade_time": None,
+                "exchange_timestamp": None,
+                "received_at_utc": None,
+                "received_monotonic": None,
+                "fetched_at_utc": None,
+                "fetched_monotonic": None,
+                "cache_age_seconds": None,
+            }
+            ltp = 0.0
+            source = "UNAVAILABLE"
+
         ltt = q_meta.get("last_trade_time")
+        exchange_ts = q_meta.get("exchange_timestamp")
         now_ts = int(time.time())
-        is_stale = True if (ltt is None or (now_ts - int(ltt)) > 900) else False
+
+        # Determine is_stale safely without crashing on ISO string or None
+        is_stale = True
+        ref_ts = exchange_ts if exchange_ts is not None else ltt
+        if ref_ts is not None:
+            try:
+                if isinstance(ref_ts, (int, float)):
+                    is_stale = (now_ts - int(ref_ts)) > 900
+                elif isinstance(ref_ts, str):
+                    try:
+                        ts_num = float(ref_ts)
+                        is_stale = (now_ts - int(ts_num)) > 900
+                    except (ValueError, TypeError):
+                        dt = datetime.fromisoformat(ref_ts.replace("Z", "+00:00"))
+                        dt_utc = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+                        is_stale = (datetime.now(timezone.utc) - dt_utc).total_seconds() > 900
+            except Exception:
+                is_stale = True
+
+        source = q_meta.get("source")
+        fallback_used = bool(q_meta.get("fallback_used", False))
+        if not source:
+            source = "YAHOO_SECONDARY" if fallback_used else "PAYTM_SOURCE_UNKNOWN"
+
+        provider = q_meta.get("provider")
+        if not provider:
+            provider = "YahooFinance (Fallback)" if source == "YAHOO_SECONDARY" else "PaytmMoney"
+
+        fetched_at_utc = q_meta.get("fetched_at_utc") or q_meta.get("received_at_utc")
+        fetched_monotonic = q_meta.get("fetched_monotonic") or q_meta.get("received_monotonic")
+        cache_age_seconds = q_meta.get("cache_age_seconds")
+
+        # Expose cache-age metadata only when it can be calculated from genuine stored timestamps
+        if source == "PAYTM_REST_CACHE" and cache_age_seconds is None:
+            if fetched_monotonic is not None:
+                try:
+                    cache_age_seconds = max(0.0, time.monotonic() - float(fetched_monotonic))
+                except (ValueError, TypeError):
+                    cache_age_seconds = None
+            elif fetched_at_utc is not None:
+                try:
+                    dt = datetime.fromisoformat(fetched_at_utc.replace("Z", "+00:00"))
+                    dt_utc = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+                    cache_age_seconds = max(0.0, (datetime.now(timezone.utc) - dt_utc).total_seconds())
+                except Exception:
+                    cache_age_seconds = None
+
         return {
             "symbol": symbol,
             "last_price": ltp,
-            "volume": vol,
-            "provider": "PaytmMoney" if ltt is not None else "YahooFinance (Fallback)",
-            "fallback_used": ltt is None,
+            "volume": vol if vol > 0 else q_meta.get("volume", 0),
+            "provider": provider,
+            "source": source,
+            "fallback_used": fallback_used,
             "raw_last_trade_time": q_meta.get("raw_last_trade_time"),
             "last_trade_time": ltt,
+            "timestamp": exchange_ts if exchange_ts is not None else ltt,
             "last_trade_datetime": q_meta.get("last_trade_datetime"),
+            "exchange_timestamp": exchange_ts,
+            "received_at_utc": q_meta.get("received_at_utc"),
+            "received_monotonic": q_meta.get("received_monotonic"),
+            "fetched_at_utc": fetched_at_utc,
+            "fetched_monotonic": fetched_monotonic,
+            "cache_age_seconds": cache_age_seconds,
             "is_stale": is_stale,
         }
 

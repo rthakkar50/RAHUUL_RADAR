@@ -72,7 +72,7 @@ class TestStep135YahooPrecacheBackoff(unittest.TestCase):
         """Verify that a successful batch requires no retry or backoff sleep."""
         symbols = ["RELIANCE", "TCS"]
         formatted = ["RELIANCE.NS", "TCS.NS"]
-        mock_download.return_value = make_multi_mock_df(formatted, num_candles=3)
+        mock_download.return_value = make_multi_mock_df(formatted, num_candles=30)
 
         self.provider.pre_cache(symbols, interval="1d", period="3mo")
 
@@ -83,7 +83,7 @@ class TestStep135YahooPrecacheBackoff(unittest.TestCase):
 
         self.assertIn("RELIANCE.NS_1d_3mo", self.provider._cache)
         self.assertIn("TCS.NS_1d_3mo", self.provider._cache)
-        self.assertEqual(len(self.provider._cache["RELIANCE.NS_1d_3mo"]["data"]), 3)
+        self.assertEqual(len(self.provider._cache["RELIANCE.NS_1d_3mo"]["data"]), 30)
         self.assertEqual(self.provider.stats["failure"], 0)
 
     # -------------------------------------------------------------------------
@@ -99,7 +99,7 @@ class TestStep135YahooPrecacheBackoff(unittest.TestCase):
 
         mock_download.side_effect = [
             err_429,
-            make_multi_mock_df(["INFY.NS"], num_candles=4)
+            make_multi_mock_df(["INFY.NS"], num_candles=30)
         ]
 
         self.provider.pre_cache(["INFY"], interval="1d", period="3mo")
@@ -108,7 +108,7 @@ class TestStep135YahooPrecacheBackoff(unittest.TestCase):
         mock_sleep.assert_any_call(2.0)
         self.assertGreaterEqual(self.provider.stats["http_429"], 1)
         self.assertIn("INFY.NS_1d_3mo", self.provider._cache)
-        self.assertEqual(len(self.provider._cache["INFY.NS_1d_3mo"]["data"]), 4)
+        self.assertEqual(len(self.provider._cache["INFY.NS_1d_3mo"]["data"]), 30)
 
     # -------------------------------------------------------------------------
     # 3. First retry failure triggers the second retry with the correct delay
@@ -119,7 +119,7 @@ class TestStep135YahooPrecacheBackoff(unittest.TestCase):
         """Verify that failure on retry 1 triggers retry 2 with 4.0s backoff delay."""
         err1 = Exception("429 Too Many Requests")
         err2 = requests.exceptions.ConnectionError("Connection aborted by peer")
-        success_df = make_multi_mock_df(["WIPRO.NS"], num_candles=2)
+        success_df = make_multi_mock_df(["WIPRO.NS"], num_candles=30)
 
         mock_download.side_effect = [err1, err2, success_df]
 
@@ -129,7 +129,7 @@ class TestStep135YahooPrecacheBackoff(unittest.TestCase):
         # Check backoff delays: 2.0s then 4.0s
         mock_sleep.assert_has_calls([call(2.0), call(4.0)], any_order=False)
         self.assertIn("WIPRO.NS_1d_3mo", self.provider._cache)
-        self.assertEqual(len(self.provider._cache["WIPRO.NS_1d_3mo"]["data"]), 2)
+        self.assertEqual(len(self.provider._cache["WIPRO.NS_1d_3mo"]["data"]), 30)
 
     # -------------------------------------------------------------------------
     # 4. All retries exhausted are logged safely
@@ -179,7 +179,7 @@ class TestStep135YahooPrecacheBackoff(unittest.TestCase):
         """Verify that requests.exceptions.Timeout triggers transient retry within limit."""
         mock_download.side_effect = [
             requests.exceptions.Timeout("Read timed out"),
-            make_multi_mock_df(["ICICIBANK.NS"], num_candles=3)
+            make_multi_mock_df(["ICICIBANK.NS"], num_candles=30)
         ]
 
         self.provider.pre_cache(["ICICIBANK"], interval="1d", period="3mo")
@@ -222,7 +222,7 @@ class TestStep135YahooPrecacheBackoff(unittest.TestCase):
         """Verify that a partial response caches valid symbols without discarding them or retrying."""
         symbols = ["TCS", "RELIANCE", "DELISTED_TICKER"]
         # Only TCS.NS and RELIANCE.NS are present in df
-        df = make_multi_mock_df(["TCS.NS", "RELIANCE.NS"], num_candles=2)
+        df = make_multi_mock_df(["TCS.NS", "RELIANCE.NS"], num_candles=30)
         mock_download.return_value = df
 
         self.provider.pre_cache(symbols, interval="1d", period="3mo")
@@ -267,8 +267,8 @@ class TestStep135YahooPrecacheBackoff(unittest.TestCase):
     @patch("yfinance.download")
     def test_10_5m_and_15m_timeframe_cache_isolated(self, mock_download, mock_sleep):
         """Verify that 5m and 15m cache keys for the same symbol remain completely separate."""
-        df_5m = make_multi_mock_df(["RELIANCE.NS"], num_candles=2)
-        df_15m = make_multi_mock_df(["RELIANCE.NS"], num_candles=4)
+        df_5m = make_multi_mock_df(["RELIANCE.NS"], num_candles=20)
+        df_15m = make_multi_mock_df(["RELIANCE.NS"], num_candles=25)
 
         mock_download.side_effect = [df_5m, df_15m]
 
@@ -277,8 +277,8 @@ class TestStep135YahooPrecacheBackoff(unittest.TestCase):
 
         self.assertIn("RELIANCE.NS_5m_5d", self.provider._cache)
         self.assertIn("RELIANCE.NS_15m_5d", self.provider._cache)
-        self.assertEqual(len(self.provider._cache["RELIANCE.NS_5m_5d"]["data"]), 2)
-        self.assertEqual(len(self.provider._cache["RELIANCE.NS_15m_5d"]["data"]), 4)
+        self.assertEqual(len(self.provider._cache["RELIANCE.NS_5m_5d"]["data"]), 20)
+        self.assertEqual(len(self.provider._cache["RELIANCE.NS_15m_5d"]["data"]), 25)
 
     # -------------------------------------------------------------------------
     # 11. No synthetic or incorrect-timeframe candles are created
@@ -287,13 +287,13 @@ class TestStep135YahooPrecacheBackoff(unittest.TestCase):
     @patch("yfinance.download")
     def test_11_no_synthetic_or_incorrect_candles_created(self, mock_download, mock_sleep):
         """Verify that cached data strictly matches source DataFrame without synthetic insertion."""
-        mock_df = make_multi_mock_df(["INFY.NS"], num_candles=3)
+        mock_df = make_multi_mock_df(["INFY.NS"], num_candles=20)
         mock_download.return_value = mock_df
 
         self.provider.pre_cache(["INFY"], interval="1h", period="1mo")
 
         cached_candles = self.provider._cache["INFY.NS_1h_1mo"]["data"]
-        self.assertEqual(len(cached_candles), 3)
+        self.assertEqual(len(cached_candles), 20)
 
         for i, candle in enumerate(cached_candles):
             self.assertEqual(candle.open, float(mock_df[("INFY.NS", "Open")].iloc[i]))

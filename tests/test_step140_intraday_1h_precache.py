@@ -230,11 +230,13 @@ class TestStep140Intraday1hPrecache(unittest.TestCase):
         """
         provider = YahooFinanceProvider()
         provider._cache = {}
-        stale_candle = self._make_synthetic_candles(1, base_price=2450.0)[0]
+        stale_candles = self._make_synthetic_candles(20, base_price=2450.0)
         cache_key = "RELIANCE.NS_1h_1mo"
         provider._cache[cache_key] = {
             "timestamp": time.time() - 2000,  # Expired (> 900s TTL)
-            "data": [stale_candle]
+            "data": stale_candles,
+            "interval": "1h",
+            "period": "1mo",
         }
 
         with patch("yfinance.Ticker") as mock_ticker_cls:
@@ -244,7 +246,7 @@ class TestStep140Intraday1hPrecache(unittest.TestCase):
 
             # Must return stale cached 1h data rather than empty list
             candles = provider.get_ohlcv("RELIANCE.NS", interval="1h", period="1mo")
-            self.assertEqual(len(candles), 1)
+            self.assertEqual(len(candles), 20)
             self.assertEqual(candles[0].close, 2450.0)
             self.assertIn(cache_key, provider._cache)
 
