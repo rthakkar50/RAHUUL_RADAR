@@ -3,14 +3,22 @@ import '../../../data/models/journal_model.dart';
 import '../../../data/repositories/journal_repository.dart';
 
 class JournalScreen extends StatefulWidget {
-  const JournalScreen({super.key});
+  final JournalRepository? repository;
+  final DateTime Function()? nowProvider;
+
+  const JournalScreen({
+    super.key,
+    this.repository,
+    this.nowProvider,
+  });
 
   @override
   State<JournalScreen> createState() => _JournalScreenState();
 }
 
 class _JournalScreenState extends State<JournalScreen> {
-  final JournalRepository _repository = JournalRepository();
+  late final JournalRepository _repository =
+      widget.repository ?? JournalRepository();
   JournalResponseModel? _data;
   bool _isLoading = false;
   String? _error;
@@ -37,7 +45,7 @@ class _JournalScreenState extends State<JournalScreen> {
     if (_isFetching) return;
     _isFetching = true;
 
-    debugPrint('[RUN-AUDIT] [JournalScreen] [STATE TRANSITION] -> LOADING');
+    debugPrint('[JournalScreen] fetchJournal -> loading');
     setState(() {
       _isLoading = true;
       _error = null;
@@ -46,25 +54,23 @@ class _JournalScreenState extends State<JournalScreen> {
     try {
       final data = await _repository.getJournal();
       debugPrint(
-        '[RUN-AUDIT] [JournalScreen] Repository returned SUCCESS. Trades count: ${data.trades.length}',
+        '[JournalScreen] fetchJournal -> success (count=${data.trades.length})',
       );
       if (mounted) {
-        debugPrint('[RUN-AUDIT] [JournalScreen] [STATE TRANSITION] -> SUCCESS');
         setState(() {
           _data = data;
           _isLoading = false;
           _error = null;
         });
       }
-    } catch (e, st) {
-      debugPrint('[RUN-AUDIT] [JournalScreen] Repository THREW EXCEPTION: $e');
-      debugPrint('[RUN-AUDIT] [JournalScreen] STACKTRACE:\n$st');
+    } catch (e) {
+      debugPrint('[JournalScreen] fetchJournal -> failed (${e.runtimeType})');
       if (mounted) {
-        debugPrint(
-          '[RUN-AUDIT] [JournalScreen] [STATE TRANSITION] -> ERROR (error: $e)',
-        );
+        final msg = e.toString().replaceFirst(RegExp(r'^Exception:\s*'), '').trim();
         setState(() {
-          _error = e.toString();
+          _error = msg.isNotEmpty
+              ? msg
+              : 'Unable to load trade journal. Please try again.';
           _isLoading = false;
         });
       }
@@ -73,19 +79,29 @@ class _JournalScreenState extends State<JournalScreen> {
     }
   }
 
+  static bool _isSameLocalDate(String rawDate, DateTime now) {
+    final trimmed = rawDate.trim();
+    if (trimmed.isEmpty) return false;
+    final parsed = DateTime.tryParse(trimmed);
+    if (parsed != null) {
+      final local = parsed.isUtc ? parsed.toLocal() : parsed;
+      return local.year == now.year &&
+          local.month == now.month &&
+          local.day == now.day;
+    }
+    final todayStr =
+        '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    return trimmed.startsWith(todayStr);
+  }
+
   List<JournalTradeModel> get _filteredTrades {
     if (_data == null) return [];
     final all = _data!.trades;
-    final now = DateTime.now();
+    final now = (widget.nowProvider ?? DateTime.now)();
 
     switch (_selectedFilter) {
       case 'TODAY':
-        final todayStr =
-            '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
-        final filtered = all
-            .where((t) => t.tradeDate.startsWith(todayStr))
-            .toList();
-        return filtered.isNotEmpty ? filtered : all.take(5).toList();
+        return all.where((t) => _isSameLocalDate(t.tradeDate, now)).toList();
       case 'WEEK':
         final sevenDaysAgo = now.subtract(const Duration(days: 7));
         return all.where((t) {
@@ -181,9 +197,7 @@ class _JournalScreenState extends State<JournalScreen> {
     }
 
     if (_error != null && _data == null) {
-      debugPrint(
-        '[RUN-AUDIT] [JournalScreen] RENDERING ERROR WIDGET "Failed to load journal". Current _error value: "$_error"',
-      );
+      debugPrint('[JournalScreen] rendering error state');
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24.0),
@@ -653,6 +667,9 @@ class _JournalScreenState extends State<JournalScreen> {
   }
 
   Widget _buildEmptyState() {
+    final msg = _selectedFilter == 'TODAY'
+        ? 'No trades today'
+        : 'No trades match filter "$_selectedFilter"';
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 20),
@@ -661,7 +678,7 @@ class _JournalScreenState extends State<JournalScreen> {
           const Icon(Icons.history_rounded, color: Colors.white24, size: 48),
           const SizedBox(height: 12),
           Text(
-            'No trades match filter "$_selectedFilter"',
+            msg,
             style: const TextStyle(color: Colors.white54, fontSize: 14),
           ),
         ],
