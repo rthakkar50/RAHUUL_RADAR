@@ -5550,26 +5550,11 @@ async def get_paper_account(request: Request = None):
             "broker_order_placed": False,
             **meta
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error fetching paper account: {e}", exc_info=True)
-        meta = _get_provider_metadata()
-        return {
-            "starting_capital": 100000.0,
-            "virtual_capital": 100000.0,
-            "available_cash": 100000.0,
-            "used_margin": 0.0,
-            "buying_power": 400000.0,
-            "realized_pnl": 0.0,
-            "unrealized_pnl": 0.0,
-            "daily_pnl": 0.0,
-            "total_equity": 100000.0,
-            "overall_return_pct": 0.0,
-            "open_positions_count": 0,
-            "closed_positions_count": 0,
-            "is_paper_trading": True,
-            "broker_order_placed": False,
-            **meta
-        }
+        logger.error(f"Error fetching paper account ({type(e).__name__})")
+        raise HTTPException(status_code=503, detail="Paper trading account unavailable")
 
 
 @v1_router.post("/paper-trading/orders/preview", tags=["Paper Trading"])
@@ -5724,18 +5709,11 @@ async def get_paper_positions(request: Request = None):
             "is_paper_trading": True,
             **meta
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error reading paper positions: {e}", exc_info=True)
-        meta = _get_provider_metadata()
-        return {
-            "open_positions": [],
-            "closed_positions": [],
-            "mtm": 0.0,
-            "realized_pnl": 0.0,
-            "unrealized_pnl": 0.0,
-            "is_paper_trading": True,
-            **meta
-        }
+        logger.error(f"Error reading paper positions ({type(e).__name__})")
+        raise HTTPException(status_code=503, detail="Paper trading positions unavailable")
 
 
 @v1_router.post("/paper-trading/positions/{pos_id}/close", tags=["Paper Trading"])
@@ -5800,12 +5778,12 @@ async def get_paper_journal(request: Request = None):
                 "pnl": round(pnl, 2),
                 "trade_date": str(r["entry_time"] or "")[:10],
                 "result": res,
-                "exit_reason": "Target Hit" if res == "WIN" else ("SL Hit" if res == "LOSS" else "Open Position"),
-                "strategy": "Scanner Signal Breakout",
-                "ai_score": 91.5,
-                "confidence": 95.0,
-                "scanner_score": 88.0,
-                "sector": "Equity",
+                "exit_reason": None,
+                "strategy": None,
+                "ai_score": None,
+                "confidence": None,
+                "scanner_score": None,
+                "sector": None,
                 "is_paper_trading": True
             })
             
@@ -5815,14 +5793,11 @@ async def get_paper_journal(request: Request = None):
             "total_count": len(entries),
             **meta
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error fetching paper journal: {e}", exc_info=True)
-        meta = _get_provider_metadata()
-        return {
-            "journal_entries": [],
-            "total_count": 0,
-            **meta
-        }
+        logger.error(f"Error fetching paper journal ({type(e).__name__})")
+        raise HTTPException(status_code=503, detail="Paper trading journal unavailable")
 
 
 @v1_router.get("/paper-trading/performance", tags=["Paper Trading"])
@@ -5866,23 +5841,43 @@ async def get_paper_analytics(request: Request = None):
         _validate_trading_token(request)
     logger.info("Paper analytics endpoint called")
     try:
+        from application.paper_trading_service import PaperTradingEngine
+        pte = PaperTradingEngine.get_instance()
+        stats = pte.get_statistics()
         meta = _get_provider_metadata()
         return {
-            "best_sector": "Auto & Financials",
-            "worst_sector": "IT & Telecom",
-            "best_strategy": "Scanner Breakout + High ADX",
-            "worst_strategy": "Counter-Trend Mean Reversion",
-            "best_time": "09:30 - 11:30 AM",
-            "worst_time": "02:30 - 03:30 PM",
-            "longest_winner": "5 Days (Swing)",
-            "longest_loser": "1 Day (Intraday SL)",
-            "average_holding_time": "2.4 Days",
+            "analytics_available": False,
+            "detailed_breakdown_available": False,
+            "availability_note": (
+                "Sector, time-of-day, and holding-period analytics are unavailable "
+                "until paper trade attribution tracking is implemented."
+            ),
+            "best_sector": None,
+            "worst_sector": None,
+            "best_strategy": None,
+            "worst_strategy": None,
+            "best_time": None,
+            "worst_time": None,
+            "longest_winner": None,
+            "longest_loser": None,
+            "average_holding_time": None,
+            "total_trades": stats.get("total_trades", 0),
+            "closed_trades": stats.get("closed_trades", 0),
+            "open_trades": stats.get("open_trades", 0),
+            "winning_trades": stats.get("winning_trades", 0),
+            "losing_trades": stats.get("losing_trades", 0),
+            "win_rate": stats.get("win_rate", 0.0),
+            "profit_factor": stats.get("profit_factor", 0.0),
+            "expectancy": stats.get("expectancy", 0.0),
+            "maximum_drawdown": stats.get("max_drawdown", 0.0),
             "is_paper_trading": True,
-            **meta
+            **meta,
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error fetching paper analytics: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error fetching paper analytics ({type(e).__name__})")
+        raise HTTPException(status_code=503, detail="Paper trading analytics unavailable")
 
 # Paper Trading Suite Alias Endpoints (SPRINT-256)
 @v1_router.get("/paper/portfolio", tags=["Paper Trading Suite"])

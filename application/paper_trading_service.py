@@ -1,8 +1,16 @@
 import sqlite3
 import logging
+import threading
 from datetime import datetime
 import pandas as pd
-from PySide6.QtCore import QObject, Signal
+
+try:
+    from PySide6.QtCore import QObject, Signal
+    HAS_PYSIDE6 = True
+except ImportError:
+    QObject = object  # type: ignore[misc, assignment]
+    Signal = None  # type: ignore[assignment]
+    HAS_PYSIDE6 = False
 
 from core.paper_portfolio_engine import PaperPortfolioEngine
 from core.models.paper_portfolio_models import PaperPosition
@@ -20,11 +28,48 @@ class PositionSizing:
     FIXED_QTY = "Fixed Quantity"
     FIXED_CAPITAL = "Fixed Capital"
 
-class PaperTradingSignals(QObject):
-    portfolio_updated = Signal(dict)
-    position_updated = Signal(dict)
-    order_executed = Signal(dict)
-    notification = Signal(str, str)
+if HAS_PYSIDE6:
+    class PaperTradingSignals(QObject):
+        portfolio_updated = Signal(dict)
+        position_updated = Signal(dict)
+        order_executed = Signal(dict)
+        notification = Signal(str, str)
+else:
+    class _HeadlessSignal:
+        """Pure-Python Signal replacement for headless server environments."""
+
+        def __init__(self):
+            self._lock = threading.RLock()
+            self._callbacks = []
+
+        def connect(self, callback):
+            if not callable(callback):
+                raise TypeError("Signal callback must be callable")
+            with self._lock:
+                if callback not in self._callbacks:
+                    self._callbacks.append(callback)
+
+        def disconnect(self, callback=None):
+            with self._lock:
+                if callback is None:
+                    self._callbacks.clear()
+                else:
+                    self._callbacks = [cb for cb in self._callbacks if cb != callback]
+
+        def emit(self, *args, **kwargs):
+            with self._lock:
+                callbacks = list(self._callbacks)
+            for callback in callbacks:
+                callback(*args, **kwargs)
+
+    class PaperTradingSignals:
+        """Headless signal container preserving desktop PaperTradingSignals attributes."""
+
+        def __init__(self):
+            self.portfolio_updated = _HeadlessSignal()
+            self.position_updated = _HeadlessSignal()
+            self.order_executed = _HeadlessSignal()
+            self.notification = _HeadlessSignal()
 
 class PaperTradingEngine:
     _instance = None
@@ -93,46 +138,114 @@ class PaperTradingEngine:
         conn.close()
 
     def _load_state(self):
+        self.engine.open_positions.clear()
+        self.engine.closed_positions.clear()
+        self.engine.virtual_capital = self.engine.starting_capital
+        self.engine.realized_pnl = 0.0
+
         conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        
-        # Load capital
-        c.execute("SELECT capital FROM portfolio ORDER BY id DESC LIMIT 1")
-        res = c.fetchone()
-        if res:
-            self.engine.virtual_capital = res[0]
-            self.engine.realized_pnl = res[0] - self.engine.starting_capital
-            self.engine.available_cash = res[0]
-            
-        # Load open positions
-        c.execute("SELECT * FROM positions WHERE status='OPEN'")
-        rows = c.fetchall()
-        cols = [description[0] for description in c.description]
-        
-        for r in rows:
-            pos_dict = dict(zip(cols, r))
-            pos = PaperPosition(
-                position_id=pos_dict['id'],
-                symbol=pos_dict['symbol'],
-                direction=pos_dict['direction'],
-                qty=pos_dict['qty'],
-                entry_price=pos_dict['entry_price'],
-                current_price=pos_dict['cmp'],
-                sl=pos_dict['sl'],
-                target=pos_dict['target'],
-                target_1=pos_dict.get('target_1', 0.0) or 0.0,
-                target_2=pos_dict.get('target_2', 0.0) or 0.0,
-                target_3=pos_dict.get('target_3', 0.0) or 0.0,
-                trailing_stop=pos_dict.get('trailing_stop', 0.0) or 0.0,
-                time_exit_dt=pos_dict.get('time_exit_dt', None),
-                status='OPEN',
-                used_margin=pos_dict['qty'] * pos_dict['entry_price'],
-                charges=pos_dict['charges']
-            )
-            self.engine.open_positions[pos.position_id] = pos
-            
-        conn.close()
-        
+        try:
+            c = conn.cursor()
+
+            # Load capital snapshot
+            c.execute("SELECT capital FROM portfolio ORDER BY id DESC LIMIT 1")
+            res = c.fetchone()
+            has_portfolio_snapshot = res is not None and res[0] is not None
+            if has_portfolio_snapshot:
+                self.engine.virtual_capital = float(res[0])
+                self.engine.realized_pnl = self.engine.virtual_capital - self.engine.starting_capital
+
+            # Load open positions
+            c.execute("SELECT * FROM positions WHERE status='OPEN'")
+            open_rows = c.fetchall()
+            open_cols = [description[0] for description in c.description]
+
+            for r in open_rows:
+                pos_dict = dict(zip(open_cols, r))
+                qty = int(pos_dict.get('qty') or 0)
+                entry_price = float(pos_dict.get('entry_price') or 0.0)
+                cmp_price = float(pos_dict.get('cmp') if pos_dict.get('cmp') is not None else entry_price)
+                direction = pos_dict.get('direction') or 'BUY'
+                unrealized = (
+                    (cmp_price - entry_price) * qty
+                    if direction == 'BUY'
+                    else (entry_price - cmp_price) * qty
+                )
+                pos = PaperPosition(
+                    position_id=pos_dict['id'],
+                    symbol=pos_dict['symbol'],
+                    direction=direction,
+                    qty=qty,
+                    entry_price=entry_price,
+                    current_price=cmp_price,
+                    sl=float(pos_dict.get('sl') or 0.0),
+                    target=float(pos_dict.get('target') or 0.0),
+                    target_1=float(pos_dict.get('target_1') or 0.0),
+                    target_2=float(pos_dict.get('target_2') or 0.0),
+                    target_3=float(pos_dict.get('target_3') or 0.0),
+                    trailing_stop=float(pos_dict.get('trailing_stop') or 0.0),
+                    time_exit_dt=pos_dict.get('time_exit_dt', None),
+                    unrealized_pnl=unrealized,
+                    used_margin=qty * entry_price,
+                    status='OPEN',
+                    entry_time=pos_dict.get('entry_time') or "",
+                    charges=float(pos_dict.get('charges') or 0.0),
+                )
+                self.engine.open_positions[pos.position_id] = pos
+
+            # Load closed positions
+            c.execute("SELECT * FROM positions WHERE status='CLOSED' ORDER BY exit_time ASC, entry_time ASC")
+            closed_rows = c.fetchall()
+            closed_cols = [description[0] for description in c.description]
+            seen_closed_ids = set()
+
+            for r in closed_rows:
+                pos_dict = dict(zip(closed_cols, r))
+                pid = pos_dict['id']
+                if pid in seen_closed_ids or pid in self.engine.open_positions:
+                    continue
+                seen_closed_ids.add(pid)
+
+                qty = int(pos_dict.get('qty') or 0)
+                entry_price = float(pos_dict.get('entry_price') or 0.0)
+                exit_price = float(pos_dict.get('exit_price') or 0.0)
+                cmp_price = float(pos_dict.get('cmp') if pos_dict.get('cmp') is not None else exit_price)
+                realized = (
+                    float(pos_dict['net_pnl'])
+                    if pos_dict.get('net_pnl') is not None
+                    else float(pos_dict.get('pnl') or 0.0)
+                )
+                pos = PaperPosition(
+                    position_id=pid,
+                    symbol=pos_dict['symbol'],
+                    direction=pos_dict.get('direction') or 'BUY',
+                    qty=qty,
+                    entry_price=entry_price,
+                    current_price=cmp_price,
+                    sl=float(pos_dict.get('sl') or 0.0),
+                    target=float(pos_dict.get('target') or 0.0),
+                    target_1=float(pos_dict.get('target_1') or 0.0),
+                    target_2=float(pos_dict.get('target_2') or 0.0),
+                    target_3=float(pos_dict.get('target_3') or 0.0),
+                    trailing_stop=float(pos_dict.get('trailing_stop') or 0.0),
+                    time_exit_dt=pos_dict.get('time_exit_dt', None),
+                    unrealized_pnl=0.0,
+                    used_margin=0.0,
+                    status='CLOSED',
+                    entry_time=pos_dict.get('entry_time') or "",
+                    exit_price=exit_price,
+                    exit_time=pos_dict.get('exit_time') or "",
+                    realized_pnl=realized,
+                    charges=float(pos_dict.get('charges') or 0.0),
+                )
+                self.engine.closed_positions.append(pos)
+
+            if not has_portfolio_snapshot and self.engine.closed_positions:
+                self.engine.realized_pnl = sum(p.realized_pnl for p in self.engine.closed_positions)
+                self.engine.virtual_capital = self.engine.starting_capital + self.engine.realized_pnl
+        finally:
+            conn.close()
+
         # Sync engine state
         self.engine.used_margin = sum(p.used_margin for p in self.engine.open_positions.values())
         self.engine.available_cash = max(0.0, self.engine.virtual_capital - self.engine.used_margin)
