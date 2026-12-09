@@ -360,6 +360,54 @@ class AppConfig:
         cid = self.get_paytm_client_id()
         return self._sanitize_client_id(cid) is not None
 
+    def get_angel_credentials(self) -> Dict[str, str]:
+        """
+        Retrieve Angel One credentials from environment variables with alias fallbacks.
+        Precedence:
+          - API Key: ANGEL_API_KEY
+          - Client Code: ANGEL_CLIENT_CODE, fallback ANGEL_CLIENT_ID
+          - Password / MPIN: ANGEL_PASSWORD, fallback ANGEL_MPIN, then ANGEL_PIN
+          - TOTP Secret: ANGEL_TOTP_SECRET, fallback ANGEL_TOTP_KEY
+        Returns normalized dictionary with empty strings for absent credentials.
+        Never logs or stores sensitive credentials in persistent configuration.
+        """
+        if os.environ.get("PYTHON_DOTENV_DISABLED") != "1":
+            try:
+                from dotenv import load_dotenv
+                env_file = os.path.join(str(BASE_DIR), ".env")
+                if os.path.exists(env_file):
+                    load_dotenv(env_file)
+            except Exception:
+                pass
+
+        api_key = (os.environ.get("ANGEL_API_KEY") or "").strip()
+
+        client_code = (
+            os.environ.get("ANGEL_CLIENT_CODE")
+            or os.environ.get("ANGEL_CLIENT_ID")
+            or ""
+        ).strip()
+
+        password = (
+            os.environ.get("ANGEL_PASSWORD")
+            or os.environ.get("ANGEL_MPIN")
+            or os.environ.get("ANGEL_PIN")
+            or ""
+        ).strip()
+
+        totp_secret = (
+            os.environ.get("ANGEL_TOTP_SECRET")
+            or os.environ.get("ANGEL_TOTP_KEY")
+            or ""
+        ).strip()
+
+        return {
+            "api_key": api_key,
+            "client_code": client_code,
+            "password": password,
+            "totp_secret": totp_secret,
+        }
+
     # ── Paytm Freshness Policy Contract (Step PH4C-T2B2E4-P2-P1) ─────────────
 
     def get_paytm_freshness_policy(

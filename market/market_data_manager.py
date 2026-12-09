@@ -28,6 +28,7 @@ class MarketDataManager(MarketDataProvider):
         yahoo_provider=None,
         paytm_provider=None,
         dhan_provider=None,
+        angel_provider=None,
         config=None
     ):
         self.logger = logging.getLogger(self.__class__.__name__)
@@ -59,12 +60,39 @@ class MarketDataManager(MarketDataProvider):
         else:
             self.market_provider = "paytm"
 
+        # Angel One Provider initialization (lazy, zero eager login)
+        if angel_provider is not None:
+            self.angel = angel_provider
+        elif self.market_provider == "angel":
+            try:
+                from market.angel_provider import AngelOneProvider
+                self.angel = AngelOneProvider()
+            except Exception as e:
+                self.logger.warning(f"Could not initialize AngelOneProvider: {e}")
+                self.angel = None
+        else:
+            self.angel = None
+
         self.rest_fallback_count = 0
         self.health_manager = ProviderHealthManager.get_instance()
         self._prov_lock = threading.RLock()
         self._manager_ohlcv_provenance: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
     def connect(self) -> bool:
+        if self.market_provider == "angel":
+            if not self.angel:
+                self.logger.error("Cannot connect: market_provider is 'angel' but AngelOneProvider is not initialized.")
+                return False
+
+            # AngelOneProvider determines authoritative primary connection result without cross-provider fallback
+            try:
+                angel_connected = bool(self.angel.connect())
+            except Exception as e:
+                self.logger.error(f"AngelOneProvider connection error: {e}")
+                angel_connected = False
+
+            return angel_connected
+
         # Default / Paytm mode: Preserve existing connection lifecycle exactly
         c1 = self.yahoo.connect() if self.yahoo else True
         c2 = self.paytm.connect() if self.paytm else True
@@ -73,10 +101,12 @@ class MarketDataManager(MarketDataProvider):
     def disconnect(self) -> bool:
         d1 = self.yahoo.disconnect() if self.yahoo else True
         d2 = self.paytm.disconnect() if self.paytm else True
-        d3 = True
+        d3 = self.angel.disconnect() if self.angel else True
         return d1 and d2 and d3
 
     def is_connected(self) -> bool:
+        if self.market_provider == "angel":
+            return bool(self.angel and self.angel.is_connected())
         return (self.yahoo is not None and self.yahoo.is_connected()) or (self.paytm is not None and self.paytm.is_connected())
 
     def get_historical(self, symbol: str, interval: str = "1d", period: str = "3mo") -> Any:
@@ -95,6 +125,19 @@ class MarketDataManager(MarketDataProvider):
                 candles = self.yahoo.get_ohlcv(symbol, interval=interval, period=period)
                 return self._wrap_ohlcv_result(symbol, interval, candles, "YahooFinance", verified_open=True)
             raise NotImplementedError("Yahoo Provider is not initialized for historical data.")
+
+        if self.market_provider == "angel":
+            if not self.angel:
+                return self._wrap_ohlcv_result(symbol, interval, [], "AngelOne", verified_open=False)
+            self.logger.debug(f"MarketDataManager: Historical OHLCV ({interval}) for {symbol} routed to Angel One")
+            try:
+                candles = self.angel.get_historical(symbol, interval=interval, period=period)
+                if candles and isinstance(candles, (list, tuple)) and len(candles) > 0:
+                    return self._wrap_ohlcv_result(symbol, interval, candles, "AngelOne", verified_open=False)
+                self.logger.debug(f"Angel historical returned empty for {symbol}.")
+            except Exception as e:
+                self.logger.warning(f"Angel historical error for {symbol}: {e}.")
+            return self._wrap_ohlcv_result(symbol, interval, [], "AngelOne", verified_open=False)
 
         if interval == "1d":
             self.logger.debug(f"MarketDataManager: Daily OHLCV ('1d') for {symbol} routed to Paytm Money")
@@ -184,6 +227,19 @@ class MarketDataManager(MarketDataProvider):
                 candles = self.yahoo.get_ohlcv(symbol, interval=interval, period=period)
                 return self._wrap_ohlcv_result(symbol, interval, candles, "YahooFinance", verified_open=True)
             raise NotImplementedError("Yahoo Provider is not initialized for historical data.")
+
+        if self.market_provider == "angel":
+            if not self.angel:
+                return self._wrap_ohlcv_result(symbol, interval, [], "AngelOne", verified_open=False)
+            self.logger.debug(f"MarketDataManager: Live Intraday ({interval}) for {symbol} routed to Angel One")
+            try:
+                candles = self.angel.get_intraday(symbol, interval=interval, period=period)
+                if candles and isinstance(candles, (list, tuple)) and len(candles) > 0:
+                    return self._wrap_ohlcv_result(symbol, interval, candles, "AngelOne", verified_open=False)
+                self.logger.debug(f"Angel intraday returned empty for {symbol}.")
+            except Exception as e:
+                self.logger.warning(f"Angel intraday error for {symbol}: {e}.")
+            return self._wrap_ohlcv_result(symbol, interval, [], "AngelOne", verified_open=False)
 
         self.logger.debug(f"MarketDataManager: Live Intraday for {symbol} routed to Paytm Money")
         if self.paytm:
@@ -280,6 +336,18 @@ class MarketDataManager(MarketDataProvider):
         if not non_bse_symbols:
             return bse_success
 
+        if self.market_provider == "angel":
+            if not self.angel or not hasattr(self.angel, "pre_cache"):
+                return False
+            try:
+                res = self.angel.pre_cache(non_bse_symbols, interval=interval, period=period)
+                if isinstance(res, dict):
+                    return bool(res.get("succeeded", 0) > 0 or res.get("total", 0) == 0)
+                return True
+            except Exception as e:
+                self.logger.warning(f"Angel pre_cache error: {e}.")
+                return False
+
         norm_interval = str(interval).lower().strip()
 
         if norm_interval in ["5m", "15m"]:
@@ -330,6 +398,18 @@ class MarketDataManager(MarketDataProvider):
                 return self.yahoo.get_last_price(symbol)
             return 0.0
 
+        if self.market_provider == "angel":
+            if not self.angel:
+                return 0.0
+            try:
+                angel_ltp = self.angel.get_last_price(symbol)
+                if angel_ltp > 0.0:
+                    return angel_ltp
+                self.logger.debug(f"Angel LTP returned {angel_ltp} for {symbol}.")
+            except Exception as e:
+                self.logger.warning(f"Angel LTP query failed for {symbol}: {e}.")
+            return 0.0
+
         if self.paytm:
             if hasattr(self.paytm, 'ws_cache') and self.paytm.ws_cache:
                 sec_id = symbol.replace('.NS', '')
@@ -348,6 +428,16 @@ class MarketDataManager(MarketDataProvider):
                 return self.yahoo.get_volume(symbol)
             return 0
 
+        if self.market_provider == "angel":
+            if not self.angel:
+                return 0
+            try:
+                v = self.angel.get_volume(symbol)
+                return int(v) if v > 0 else 0
+            except Exception as e:
+                self.logger.debug(f"Angel volume fetch failed for {symbol}: {e}")
+                return 0
+
         if self.paytm:
             return self.paytm.get_volume(symbol)
         if self.yahoo:
@@ -361,6 +451,20 @@ class MarketDataManager(MarketDataProvider):
         norm_sym = str(symbol or "").strip().upper()
         if norm_sym.endswith(".BO"):
             return {"ltp": self.get_last_price(symbol), "volume": self.get_volume(symbol)}
+
+        if self.market_provider == "angel":
+            if not self.angel:
+                return {"symbol": symbol, "ltp": 0.0, "last_price": 0.0, "volume": 0, "provider": "AngelOne", "is_valid": False}
+            try:
+                q = self.angel.get_quote(symbol)
+                if isinstance(q, dict) and q.get("is_valid", False) and float(q.get("last_price", 0.0)) > 0.0:
+                    q_res = dict(q)
+                    q_res["ltp"] = q_res["last_price"]
+                    return q_res
+                self.logger.debug(f"Angel quote invalid for {symbol}.")
+            except Exception as e:
+                self.logger.warning(f"Angel quote query failed for {symbol}: {e}.")
+            return {"symbol": symbol, "ltp": 0.0, "last_price": 0.0, "volume": 0, "provider": "AngelOne", "is_valid": False}
 
         if self.paytm:
             return self.paytm.get_quote(symbol)
@@ -404,7 +508,21 @@ class MarketDataManager(MarketDataProvider):
         return False
 
     def health(self) -> Dict[str, Any]:
+        if self.market_provider == "angel" and self.angel:
+            try:
+                self.health_manager.update_provider_health(
+                    "AngelOne",
+                    status="HEALTHY" if self.angel.is_connected() else "DISCONNECTED",
+                    latency_ms=self.angel.latency(),
+                )
+            except Exception:
+                pass
         return self.health_manager.get_health_report()
 
     def latency(self) -> float:
+        if self.market_provider == "angel" and self.angel:
+            try:
+                return self.angel.latency()
+            except Exception:
+                pass
         return self.paytm.latency() if self.paytm else 15.0
