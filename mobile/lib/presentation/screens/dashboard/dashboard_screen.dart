@@ -12,6 +12,53 @@ class DashboardScreen extends StatefulWidget {
 
   const DashboardScreen({super.key, required this.onNavigate});
 
+  static bool isPaytmProvider(String provider) =>
+      provider.trim().toUpperCase().contains('PAYTM');
+
+  static String resolveVerdictLabel(DashboardDataModel d) {
+    if (d.isStale) {
+      return 'STALE CACHE (NO TRADE)';
+    }
+    final p = d.provider.trim().toUpperCase();
+    if (d.fallbackUsed) {
+      if (p.contains('YAHOO') || p.contains('YFINANCE')) {
+        return 'YAHOO FALLBACK ONLY';
+      }
+      if (p.isNotEmpty && p != 'UNKNOWN') {
+        return '${d.provider.trim().toUpperCase()} FALLBACK';
+      }
+      return 'FALLBACK FEED ONLY';
+    }
+    if (isPaytmProvider(d.provider) && !d.paytmAuthenticated) {
+      return 'PAYTM UNAUTHENTICATED';
+    }
+    if (p.isEmpty || p == 'UNKNOWN') {
+      return 'PROVIDER UNKNOWN';
+    }
+    if (d.marketStatus.toUpperCase() != 'OPEN') {
+      return 'MARKET ${d.marketStatus.toUpperCase()}';
+    }
+    if (d.providerHealth.toUpperCase() == 'DEGRADED') {
+      return 'PROVIDER DEGRADED';
+    }
+    return 'QUALITY: ${d.marketQuality}';
+  }
+
+  static Color resolveVerdictColor(DashboardDataModel d) {
+    final p = d.provider.trim().toUpperCase();
+    final paytmUnauth = isPaytmProvider(d.provider) && !d.paytmAuthenticated;
+    if (d.isStale ||
+        d.fallbackUsed ||
+        paytmUnauth ||
+        p.isEmpty ||
+        p == 'UNKNOWN' ||
+        d.marketStatus.toUpperCase() != 'OPEN' ||
+        d.providerHealth.toUpperCase() == 'DEGRADED') {
+      return Colors.amberAccent;
+    }
+    return AppDesignSystem.success;
+  }
+
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
@@ -106,7 +153,16 @@ class _DashboardScreenState extends State<DashboardScreen>
   Widget _buildTopHeader() {
     final d = _data;
     final String brokerLabel = d?.brokerStatusLabel ?? 'Broker: Verifying...';
-    final Color brokerColor = (d != null && d.paytmAuthenticated)
+    final bool isPaytm =
+        d != null && DashboardScreen.isPaytmProvider(d.provider);
+    final bool providerOk =
+        d != null &&
+        !d.fallbackUsed &&
+        d.provider.trim().toUpperCase() != 'UNKNOWN' &&
+        (isPaytm
+            ? d.paytmAuthenticated
+            : d.providerHealth.toUpperCase() == 'HEALTHY');
+    final Color brokerColor = providerOk
         ? AppDesignSystem.success
         : Colors.amberAccent;
 
@@ -315,8 +371,13 @@ class _DashboardScreenState extends State<DashboardScreen>
   Widget _buildConnectionBadge() {
     final d = _data;
     final isOnline = d?.isOnline ?? false;
-    final isDegraded = isOnline &&
-        (d == null || d.isStale || d.fallbackUsed || !d.paytmAuthenticated || d.providerHealth != 'HEALTHY');
+    final isDegraded =
+        isOnline &&
+        (d == null ||
+            d.isStale ||
+            d.fallbackUsed ||
+            !d.paytmAuthenticated ||
+            d.providerHealth != 'HEALTHY');
 
     final Color badgeColor = !isOnline
         ? AppDesignSystem.danger
@@ -332,10 +393,7 @@ class _DashboardScreenState extends State<DashboardScreen>
         decoration: BoxDecoration(
           color: badgeColor.withValues(alpha: 0.15),
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: badgeColor,
-            width: 0.8,
-          ),
+          border: Border.all(color: badgeColor, width: 0.8),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -450,7 +508,10 @@ class _DashboardScreenState extends State<DashboardScreen>
                   ),
                 ),
               ),
-            if (d.isStale || d.fallbackUsed || !d.paytmAuthenticated)
+            if (d.isStale ||
+                d.fallbackUsed ||
+                (DashboardScreen.isPaytmProvider(d.provider) &&
+                    !d.paytmAuthenticated))
               Container(
                 width: double.infinity,
                 margin: const EdgeInsets.only(bottom: 12),
@@ -458,10 +519,12 @@ class _DashboardScreenState extends State<DashboardScreen>
                 decoration: BoxDecoration(
                   color: Colors.amber.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.amberAccent.withValues(alpha: 0.6)),
+                  border: Border.all(
+                    color: Colors.amberAccent.withValues(alpha: 0.6),
+                  ),
                 ),
                 child: Text(
-                  'DATA INTEGRITY NOTICE: ${d.isStale ? "Stale Cache (${d.cacheAgeDisplay} old • Scan: ${d.lastScanTime})" : "Scan: ${d.lastScanTime}"} • Provider: ${d.provider} • Paytm Auth: ${d.paytmAuthenticated ? "YES" : "NO (401)"} • Market: ${d.marketStatus}. Cached signals are NOT actionable live signals.',
+                  'DATA INTEGRITY NOTICE: ${d.isStale ? "Stale Cache (${d.cacheAgeDisplay} old • Scan: ${d.lastScanTime})" : "Scan: ${d.lastScanTime}"} • Provider: ${d.provider}${DashboardScreen.isPaytmProvider(d.provider) ? " • Paytm Auth: ${d.paytmAuthenticated ? "YES" : "NO (401)"}" : " (${d.providerHealth})"} • Market: ${d.marketStatus}. Cached signals are NOT actionable live signals.',
                   style: const TextStyle(
                     color: Colors.amberAccent,
                     fontSize: 10,
@@ -493,11 +556,13 @@ class _DashboardScreenState extends State<DashboardScreen>
     final results = query.length < 2
         ? <ScanResultModel>[]
         : d.qualifiedResults
-            .where((item) =>
-                item.symbol.toUpperCase().contains(query) ||
-                item.company.toUpperCase().contains(query) ||
-                item.sector.toUpperCase().contains(query))
-            .toList();
+              .where(
+                (item) =>
+                    item.symbol.toUpperCase().contains(query) ||
+                    item.company.toUpperCase().contains(query) ||
+                    item.sector.toUpperCase().contains(query),
+              )
+              .toList();
 
     return Column(
       children: [
@@ -520,7 +585,11 @@ class _DashboardScreenState extends State<DashboardScreen>
               ),
               suffixIcon: _searchQuery.isNotEmpty
                   ? IconButton(
-                      icon: const Icon(Icons.clear, color: Colors.grey, size: 18),
+                      icon: const Icon(
+                        Icons.clear,
+                        color: Colors.grey,
+                        size: 18,
+                      ),
                       onPressed: () {
                         _searchController.clear();
                         setState(() => _searchQuery = '');
@@ -556,38 +625,68 @@ class _DashboardScreenState extends State<DashboardScreen>
             decoration: BoxDecoration(
               color: const Color(0xFF161B22),
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: AppDesignSystem.primary.withValues(alpha: 0.5)),
+              border: Border.all(
+                color: AppDesignSystem.primary.withValues(alpha: 0.5),
+              ),
             ),
             child: ListView.separated(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: results.length,
-              separatorBuilder: (_, _) => const Divider(color: Colors.white10, height: 1),
+              separatorBuilder: (_, _) =>
+                  const Divider(color: Colors.white10, height: 1),
               itemBuilder: (ctx, idx) {
                 final item = results[idx];
                 return ListTile(
                   dense: true,
                   leading: CircleAvatar(
-                    backgroundColor: AppDesignSystem.primary.withValues(alpha: 0.15),
+                    backgroundColor: AppDesignSystem.primary.withValues(
+                      alpha: 0.15,
+                    ),
                     child: Text(
                       item.symbol.isNotEmpty ? item.symbol[0] : '?',
-                      style: const TextStyle(color: AppDesignSystem.primary, fontWeight: FontWeight.bold, fontSize: 12),
+                      style: const TextStyle(
+                        color: AppDesignSystem.primary,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 12,
+                      ),
                     ),
                   ),
                   title: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(item.symbol, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
-                      Text('₹${item.price.toStringAsFixed(2)}', style: const TextStyle(color: Colors.cyanAccent, fontWeight: FontWeight.bold, fontSize: 12)),
+                      Text(
+                        item.symbol,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                        ),
+                      ),
+                      Text(
+                        item.price != null
+                            ? '₹${item.price!.toStringAsFixed(2)}'
+                            : '--',
+                        style: const TextStyle(
+                          color: Colors.cyanAccent,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 12,
+                        ),
+                      ),
                     ],
                   ),
-                  subtitle: Text('${item.sector} • ${item.displaySignal} • Data: ${item.timestamp}', style: const TextStyle(color: Colors.grey, fontSize: 10)),
+                  subtitle: Text(
+                    '${item.sector} • ${item.displaySignal} • Data: ${item.timestamp}',
+                    style: const TextStyle(color: Colors.grey, fontSize: 10),
+                  ),
                   onTap: () {
                     _searchController.clear();
                     setState(() => _searchQuery = '');
                     Navigator.push(
                       context,
-                      MaterialPageRoute(builder: (_) => StockDetailScreen(result: item)),
+                      MaterialPageRoute(
+                        builder: (_) => StockDetailScreen(result: item),
+                      ),
                     );
                   },
                 );
@@ -628,7 +727,9 @@ class _DashboardScreenState extends State<DashboardScreen>
             Text(
               'MARKET: ${d.marketStatus}',
               style: TextStyle(
-                color: isMarketOpen ? AppDesignSystem.success : Colors.amberAccent,
+                color: isMarketOpen
+                    ? AppDesignSystem.success
+                    : Colors.amberAccent,
                 fontSize: 10,
                 fontWeight: FontWeight.bold,
               ),
@@ -659,8 +760,12 @@ class _DashboardScreenState extends State<DashboardScreen>
               _buildIndexSparklineCard(
                 'PAYTM AUTH',
                 d.paytmAuthenticated ? 'AUTHENTICATED' : 'UNAUTHENTICATED',
-                d.paytmAuthenticated ? 'OAuth Token Valid' : 'HTTP 401 / Reauth Req',
-                d.paytmAuthenticated ? AppDesignSystem.success : AppDesignSystem.danger,
+                d.paytmAuthenticated
+                    ? 'OAuth Token Valid'
+                    : 'HTTP 401 / Reauth Req',
+                d.paytmAuthenticated
+                    ? AppDesignSystem.success
+                    : AppDesignSystem.danger,
                 const [],
               ),
               const SizedBox(width: 10),
@@ -787,18 +892,25 @@ class _DashboardScreenState extends State<DashboardScreen>
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
-                  color: (isBrokerAuth ? AppDesignSystem.success : Colors.amberAccent)
-                      .withValues(alpha: 0.15),
+                  color:
+                      (isBrokerAuth
+                              ? AppDesignSystem.success
+                              : Colors.amberAccent)
+                          .withValues(alpha: 0.15),
                   borderRadius: BorderRadius.circular(6),
                   border: Border.all(
-                    color: isBrokerAuth ? AppDesignSystem.success : Colors.amberAccent,
+                    color: isBrokerAuth
+                        ? AppDesignSystem.success
+                        : Colors.amberAccent,
                     width: 0.8,
                   ),
                 ),
                 child: Text(
                   isBrokerAuth ? 'BROKER: AUTH' : 'BROKER: UNAUTH (401)',
                   style: TextStyle(
-                    color: isBrokerAuth ? AppDesignSystem.success : Colors.amberAccent,
+                    color: isBrokerAuth
+                        ? AppDesignSystem.success
+                        : Colors.amberAccent,
                     fontSize: 9,
                     fontWeight: FontWeight.bold,
                   ),
@@ -822,7 +934,9 @@ class _DashboardScreenState extends State<DashboardScreen>
                     Text(
                       d.actualBrokerFundsLabel,
                       style: TextStyle(
-                        color: isBrokerAuth ? AppDesignSystem.textPrimary : Colors.amberAccent,
+                        color: isBrokerAuth
+                            ? AppDesignSystem.textPrimary
+                            : Colors.amberAccent,
                         fontWeight: FontWeight.bold,
                         fontSize: 13,
                       ),
@@ -864,13 +978,21 @@ class _DashboardScreenState extends State<DashboardScreen>
                 d.paperAvailableCashLabel,
                 AppDesignSystem.primary,
               ),
-              _metricItem('Paper Invested', d.paperUsedMarginLabel, Colors.purpleAccent),
+              _metricItem(
+                'Paper Invested',
+                d.paperUsedMarginLabel,
+                Colors.purpleAccent,
+              ),
               _metricItem(
                 'Open Positions',
                 d.paperOpenPositionsLabel,
                 AppDesignSystem.textPrimary,
               ),
-              _metricItem('Paper P&L', d.paperPnlLabel, AppDesignSystem.warning),
+              _metricItem(
+                'Paper P&L',
+                d.paperPnlLabel,
+                AppDesignSystem.warning,
+              ),
             ],
           ),
         ],
@@ -899,7 +1021,7 @@ class _DashboardScreenState extends State<DashboardScreen>
   Widget _buildScannerSummaryCard(DashboardDataModel d) {
     final top = d.topPick;
     final String topPickText = top != null
-        ? 'TOP PICK: ${top.symbol} (${top.signal}${d.isStale ? " • CACHED" : ""}) — Score: ${top.score.toStringAsFixed(1)} | T1: ₹${top.target1.toStringAsFixed(2)}'
+        ? 'TOP PICK: ${top.symbol} (${top.signal ?? "--"}${d.isStale ? " • CACHED" : ""}) — Score: ${top.score != null ? top.score!.toStringAsFixed(1) : "--"} | T1: ${top.target1 != null ? "₹${top.target1!.toStringAsFixed(2)}" : "--"}'
         : 'TOP PICK: No qualified BUY signal in current scan';
 
     return Container(
@@ -1029,25 +1151,40 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   Widget _buildAiIntelligencePanel(DashboardDataModel d) {
-    final buyCount = d.qualifiedResults.where((r) => r.signal.toUpperCase().contains('BUY')).length;
-    final sellCount = d.qualifiedResults.where((r) => r.signal.toUpperCase().contains('SELL')).length;
-    final watchCount = d.qualifiedResults.where((r) => r.signal.toUpperCase().contains('WATCH')).length;
+    final eligible = d.qualifiedResults.where((r) {
+      final status = r.status?.trim().toUpperCase() ?? '';
+      return status != 'NO_DATA' && status != 'INSUFFICIENT_DATA';
+    }).toList();
+    final buyCount = eligible
+        .where((r) => (r.signal?.toUpperCase() ?? '').contains('BUY'))
+        .length;
+    final sellCount = eligible
+        .where((r) => (r.signal?.toUpperCase() ?? '').contains('SELL'))
+        .length;
+    final watchCount = eligible
+        .where((r) => (r.signal?.toUpperCase() ?? '').contains('WATCH'))
+        .length;
 
-    final String avgScoreStr = d.qualifiedResults.isNotEmpty
-        ? '${(d.qualifiedResults.map((r) => r.score).reduce((a, b) => a + b) / d.qualifiedResults.length).toStringAsFixed(1)} / 100'
-        : 'N/A';
-    final String avgConfStr = d.qualifiedResults.isNotEmpty
-        ? '${(d.qualifiedResults.map((r) => r.confidence).reduce((a, b) => a + b) / d.qualifiedResults.length).toStringAsFixed(1)}%'
-        : 'N/A';
+    final validScores = eligible
+        .map((r) => r.score)
+        .whereType<double>()
+        .where((v) => v.isFinite)
+        .toList();
+    final validConfs = eligible
+        .map((r) => r.confidence)
+        .whereType<double>()
+        .where((v) => v.isFinite)
+        .toList();
 
-    final String verdictLabel = d.isStale
-        ? 'STALE CACHE (NO TRADE)'
-        : (d.fallbackUsed || !d.paytmAuthenticated
-            ? 'FALLBACK FEED ONLY'
-            : (d.marketStatus.toUpperCase() != 'OPEN' ? 'MARKET CLOSED' : 'QUALITY: ${d.marketQuality}'));
-    final Color verdictColor = (d.isStale || d.fallbackUsed || !d.paytmAuthenticated || d.marketStatus.toUpperCase() != 'OPEN')
-        ? Colors.amberAccent
-        : AppDesignSystem.success;
+    final String avgScoreStr = validScores.isNotEmpty
+        ? '${(validScores.reduce((a, b) => a + b) / validScores.length).toStringAsFixed(1)} / 100'
+        : '--';
+    final String avgConfStr = validConfs.isNotEmpty
+        ? '${(validConfs.reduce((a, b) => a + b) / validConfs.length).toStringAsFixed(1)}%'
+        : '--';
+
+    final String verdictLabel = DashboardScreen.resolveVerdictLabel(d);
+    final Color verdictColor = DashboardScreen.resolveVerdictColor(d);
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -1102,22 +1239,14 @@ class _DashboardScreenState extends State<DashboardScreen>
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              _aiIntelItem(
-                'Avg Score',
-                avgScoreStr,
-                AppDesignSystem.primary,
-              ),
+              _aiIntelItem('Avg Score', avgScoreStr, AppDesignSystem.primary),
               _aiIntelItem(
                 'Signal Split',
                 '${buyCount}B / ${watchCount}W / ${sellCount}S',
                 AppDesignSystem.success,
               ),
               _aiIntelItem('Avg Confidence', avgConfStr, Colors.amberAccent),
-              _aiIntelItem(
-                'Cache Age',
-                d.cacheAgeDisplay,
-                verdictColor,
-              ),
+              _aiIntelItem('Cache Age', d.cacheAgeDisplay, verdictColor),
             ],
           ),
           const SizedBox(height: 12),
@@ -1132,7 +1261,11 @@ class _DashboardScreenState extends State<DashboardScreen>
             ),
             child: Row(
               children: [
-                const Icon(Icons.psychology, color: Colors.purpleAccent, size: 18),
+                const Icon(
+                  Icons.psychology,
+                  color: Colors.purpleAccent,
+                  size: 18,
+                ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -1353,19 +1486,26 @@ class _DashboardScreenState extends State<DashboardScreen>
             separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
             itemBuilder: (ctx, idx) {
               final item = items[idx];
-              final sig = item.signal.toUpperCase();
+              final sig = item.signal?.trim().toUpperCase() ?? '';
               final Color col = sig.contains('BUY')
                   ? AppDesignSystem.success
-                  : (sig.contains('SELL') ? AppDesignSystem.danger : AppDesignSystem.warning);
+                  : (sig.contains('SELL')
+                        ? AppDesignSystem.danger
+                        : AppDesignSystem.warning);
               return InkWell(
                 onTap: () {
                   Navigator.push(
                     context,
-                    MaterialPageRoute(builder: (_) => StockDetailScreen(result: item)),
+                    MaterialPageRoute(
+                      builder: (_) => StockDetailScreen(result: item),
+                    ),
                   );
                 },
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
                   decoration: AppDesignSystem.glassCard(),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1404,7 +1544,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                               border: Border.all(color: col, width: 0.6),
                             ),
                             child: Text(
-                              '${item.signal}${d.isStale ? " (CACHED)" : ""} (${item.confidence.toStringAsFixed(0)}%)',
+                              '${item.signal ?? "--"}${d.isStale ? " (CACHED)" : ""} (${item.confidence != null ? "${item.confidence!.toStringAsFixed(0)}%" : "--"})',
                               style: TextStyle(
                                 color: col,
                                 fontSize: 9,
@@ -1417,7 +1557,9 @@ class _DashboardScreenState extends State<DashboardScreen>
                             crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
                               Text(
-                                '₹${item.price.toStringAsFixed(2)}',
+                                item.price != null
+                                    ? '₹${item.price!.toStringAsFixed(2)}'
+                                    : '--',
                                 style: const TextStyle(
                                   color: AppDesignSystem.textPrimary,
                                   fontWeight: FontWeight.bold,

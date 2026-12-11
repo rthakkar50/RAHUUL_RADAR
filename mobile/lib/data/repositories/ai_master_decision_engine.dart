@@ -47,9 +47,41 @@ class AiMasterDecisionEngine {
   AiMasterDecisionEngine._internal();
 
   MasterDecisionModel evaluateStock(ScanResultModel scan) {
+    final rawScore = scan.score;
+    final entryPrice = scan.price;
+    final sl = scan.stopLoss;
+    if (rawScore == null ||
+        !rawScore.isFinite ||
+        entryPrice == null ||
+        !entryPrice.isFinite ||
+        sl == null ||
+        !sl.isFinite) {
+      return MasterDecisionModel(
+        symbol: scan.symbol,
+        masterAiScore: 0.0,
+        masterSignal: 'UNAVAILABLE',
+        confidencePct: 0.0,
+        suggestedCapitalPct: 0.0,
+        recommendedQty: 0,
+        riskAmount: 0.0,
+        suggestedSl: sl ?? 0.0,
+        suggestedTarget1: scan.target1 ?? 0.0,
+        suggestedTarget2: scan.target2 ?? 0.0,
+        expectedHoldingPeriod: 'N/A',
+        subSystemScores: const {},
+        portfolioImpact: const {'Status': 'Unavailable'},
+        rationaleBullets: const [
+          'AI evaluation skipped: required scanner inputs (score, price, or stop loss) are unavailable.',
+        ],
+        passesSelfCheck: false,
+        selfCheckReason:
+            'UNAVAILABLE: Missing required scanner inputs (score, price, or stop loss).',
+      );
+    }
+
     // Module 1: Master AI Score synthesis
-    final trendScore = scan.score * 0.95;
-    final momentumScore = min(100.0, scan.score * 1.02);
+    final trendScore = rawScore * 0.95;
+    final momentumScore = min(100.0, rawScore * 1.02);
     final volumeScore =
         scan.volume.contains('1.5') || scan.volume.contains('HIGH')
         ? 92.0
@@ -81,8 +113,6 @@ class AiMasterDecisionEngine {
 
     // Module 3: Position Sizing AI
     const capitalPct = 2.5; // 2.5% per trade
-    final entryPrice = scan.price;
-    final sl = scan.stopLoss;
     final riskPerShare = (entryPrice - sl).abs();
     final totalCapital = 1000000.0;
     final riskBudget = totalCapital * (capitalPct / 100.0) * 0.10;
@@ -103,9 +133,9 @@ class AiMasterDecisionEngine {
       suggestedCapitalPct: capitalPct,
       recommendedQty: max(1, qty),
       riskAmount: double.parse(riskAmount.toStringAsFixed(2)),
-      suggestedSl: scan.stopLoss,
-      suggestedTarget1: scan.target1,
-      suggestedTarget2: scan.target2,
+      suggestedSl: sl,
+      suggestedTarget1: scan.target1 ?? 0.0,
+      suggestedTarget2: scan.target2 ?? 0.0,
       expectedHoldingPeriod: '2 - 5 Days (Swing)',
       subSystemScores: {
         'Trend': double.parse(trendScore.toStringAsFixed(1)),

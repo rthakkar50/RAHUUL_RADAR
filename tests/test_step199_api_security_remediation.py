@@ -278,10 +278,16 @@ class TestStep199SecurityRemediation(unittest.TestCase):
         approved_extension_routes = {
             ("GET", "/api/v1/"),
             ("POST", "/api/v1/orders/reconcile"),
+            ("GET", "/api/v1/brokers/funds"),
             ("GET", "/api/v1/brokers/holdings"),
+            ("GET", "/api/v1/brokers/positions"),
             ("POST", "/api/v1/brokers/paytm/oauth/start"),
             ("GET", "/api/v1/brokers/paytm/oauth/callback"),
             ("GET", "/api/v1/brokers/paytm/oauth/status"),
+            ("GET", "/api/v1/risk/drawdown/config"),
+            ("PUT", "/api/v1/risk/drawdown/config"),
+            ("GET", "/api/v1/risk/drawdown/state"),
+            ("GET", "/api/v1/risk/drawdown/audit"),
         }
         self.assertEqual(extra, approved_extension_routes, f"Unexpected extra routes: {extra - approved_extension_routes}")
 

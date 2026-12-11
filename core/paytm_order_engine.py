@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import math
 import uuid
@@ -47,6 +48,37 @@ class PaytmOrderEngine:
         else:
             self.broker = BrokerManager().get_broker()
         self._init_audit_db()
+
+    def _resolve_authenticated_account_id(self) -> str:
+        """
+        Fail-closed resolver for the canonical Paytm account identity: PAYTM:<expected_client_id>.
+        Never falls back to PRIMARY or unauthenticated/mismatched client IDs.
+        """
+        if self.broker is None:
+            raise BrokerAuthError("Cannot resolve account identity: broker instance is unavailable.")
+        if getattr(self.broker, "is_connected", False) is not True:
+            raise BrokerAuthError("Cannot resolve account identity: Paytm broker is not authenticated.")
+
+        raw_expected = getattr(self.broker, "expected_client_id", None)
+        if not isinstance(raw_expected, str):
+            raise BrokerAuthError(
+                "Cannot resolve account identity: authenticated broker missing valid expected_client_id."
+            )
+        client_id = raw_expected.strip()
+        if (
+            not client_id
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", client_id)
+            or client_id.upper() in ("PRIMARY", "UNKNOWN", "NONE", "NULL")
+        ):
+            raise BrokerAuthError("Cannot resolve account identity: invalid expected_client_id.")
+
+        raw_live_id = getattr(self.broker, "client_id", None)
+        if isinstance(raw_live_id, str) and raw_live_id.strip() and raw_live_id.strip() != client_id:
+            raise BrokerAuthError(
+                "Cannot resolve account identity: authenticated broker client_id does not match expected_client_id."
+            )
+
+        return f"PAYTM:{client_id}"
 
     def _init_audit_db(self):
         os.makedirs(os.path.dirname(self.db_path) if os.path.dirname(self.db_path) else ".", exist_ok=True)
@@ -578,6 +610,22 @@ class PaytmOrderEngine:
         if target_tracker is None:
             raise RuntimeError("Risk Engine tracker is missing or None.")
 
+        # 5B. Resolve canonical authenticated account identity (fail-closed, no PRIMARY fallback)
+        try:
+            resolved_account_id = self._resolve_authenticated_account_id()
+        except BrokerAuthError as id_err:
+            err_msg = str(id_err)
+            self.logger.error(f"Live order blocked: {err_msg}")
+            self._safe_log_audit(
+                symbol=symbol_clean, action=action_clean, order_type=order_type_clean,
+                quantity=quantity, price=price, trigger_price=trigger_price,
+                request_data={"symbol": symbol_clean, "action": action_clean, "quantity": quantity, "price": price},
+                response_data={"error": err_msg},
+                http_status=401, latency_ms=(time.time() - start_time) * 1000.0,
+                status="ACCOUNT_IDENTITY_ERROR", error_message=err_msg,
+            )
+            raise
+
         # 6. Acquire transient in-flight duplicate-prevention lock
         try:
             dedup_lock = target_tracker.lock_order(symbol_clean, action_clean, quantity, price)
@@ -609,7 +657,7 @@ class PaytmOrderEngine:
                 product=product,
                 trigger_price=trigger_price,
                 exchange=resolved_exchange,
-                account_id="PRIMARY",
+                account_id=resolved_account_id,
                 stop_loss=stop_loss,
                 sector=sector,
             )
@@ -636,6 +684,7 @@ class PaytmOrderEngine:
             "trigger_price": trigger_price,
             "product": product,
             "exchange": resolved_exchange,
+            "account_id": resolved_account_id,
         }
 
         # Map string to OrderType Enum
@@ -1096,6 +1145,8 @@ class PaytmOrderEngine:
         if target_tracker is None:
             raise RuntimeError("Risk Engine tracker is missing or None.")
 
+        resolved_account_id = self._resolve_authenticated_account_id()
+
         req_payload = {
             "symbol": symbol_clean,
             "action": action_clean,
@@ -1105,6 +1156,7 @@ class PaytmOrderEngine:
             "trigger_price": trigger_price,
             "product": norm_product,
             "exchange": norm_exchange,
+            "account_id": resolved_account_id,
             "protective_exit": True,
         }
 
@@ -1145,7 +1197,7 @@ class PaytmOrderEngine:
                     product=norm_product,
                     trigger_price=trigger_price,
                     exchange=norm_exchange,
-                    account_id="PRIMARY",
+                    account_id=resolved_account_id,
                     sector=sector,
                 )
             except Exception as res_err:

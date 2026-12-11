@@ -21,6 +21,18 @@ class TestStep134MarketDataPrecacheRouting(unittest.TestCase):
     def setUp(self):
         self.ist_tz = timezone(timedelta(hours=5, minutes=30))
         self.now = datetime(2026, 10, 30, 11, 0, tzinfo=self.ist_tz)
+        self._net_patchers = [
+            patch("yfinance.download", side_effect=AssertionError("Unexpected external yfinance.download call")),
+            patch("yfinance.Ticker", side_effect=AssertionError("Unexpected external yfinance.Ticker call")),
+            patch("requests.get", side_effect=AssertionError("Unexpected external requests.get call")),
+            patch("requests.Session.request", side_effect=AssertionError("Unexpected external requests.Session.request call")),
+        ]
+        for p in self._net_patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self._net_patchers):
+            p.stop()
 
     def _create_mock_candle(self, symbol: str, close: float = 100.0) -> OHLCV:
         return OHLCV(
@@ -31,6 +43,19 @@ class TestStep134MarketDataPrecacheRouting(unittest.TestCase):
             close=close,
             volume=50000
         )
+
+    def _create_mock_candles(self, symbol: str, close: float = 100.0, count: int = 35) -> List[OHLCV]:
+        return [
+            OHLCV(
+                timestamp=self.now - timedelta(minutes=5 * (count - 1 - i)),
+                open=close - 2.0,
+                high=close + 3.0,
+                low=close - 3.0,
+                close=close,
+                volume=50000,
+            )
+            for i in range(count)
+        ]
 
     # ─────────────────────────────────────────────────────────────────────────
     # 1. Default MarketDataManager uses one Yahoo instance for Paytm fallback
@@ -100,7 +125,7 @@ class TestStep134MarketDataPrecacheRouting(unittest.TestCase):
         provider consumed by get_intraday() / get_ohlcv(5m).
         """
         mgr = MarketDataManager()
-        mock_c = self._create_mock_candle("RELIANCE.NS", 2500.0)
+        mock_candles = self._create_mock_candles("RELIANCE.NS", 2500.0)
 
         # Simulate pre-cache write
         with patch.object(mgr.paytm, "pre_cache") as mock_paytm_precache:
@@ -111,13 +136,13 @@ class TestStep134MarketDataPrecacheRouting(unittest.TestCase):
         # Directly populate the unified cache and verify 5m read hits it
         mgr.yahoo._cache["RELIANCE.NS_5m_5d"] = {
             "timestamp": 9999999999,
-            "data": [mock_c]
+            "data": mock_candles
         }
         # In fallback mode (default when Paytm API key not set)
         mgr.paytm._use_fallback_only = True
 
         retrieved = mgr.get_ohlcv("RELIANCE.NS", interval="5m", period="5d")
-        self.assertEqual(len(retrieved), 1)
+        self.assertEqual(len(retrieved), len(mock_candles))
         self.assertEqual(retrieved[0].close, 2500.0)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -129,7 +154,7 @@ class TestStep134MarketDataPrecacheRouting(unittest.TestCase):
         provider consumed by get_intraday() / get_ohlcv(15m).
         """
         mgr = MarketDataManager()
-        mock_c = self._create_mock_candle("TCS.NS", 3600.0)
+        mock_candles = self._create_mock_candles("TCS.NS", 3600.0)
 
         with patch.object(mgr.paytm, "pre_cache") as mock_paytm_precache:
             res = mgr.pre_cache(["TCS.NS"], interval="15m", period="5d")
@@ -138,12 +163,12 @@ class TestStep134MarketDataPrecacheRouting(unittest.TestCase):
 
         mgr.yahoo._cache["TCS.NS_15m_5d"] = {
             "timestamp": 9999999999,
-            "data": [mock_c]
+            "data": mock_candles
         }
         mgr.paytm._use_fallback_only = True
 
         retrieved = mgr.get_ohlcv("TCS.NS", interval="15m", period="5d")
-        self.assertEqual(len(retrieved), 1)
+        self.assertEqual(len(retrieved), len(mock_candles))
         self.assertEqual(retrieved[0].close, 3600.0)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -167,10 +192,10 @@ class TestStep134MarketDataPrecacheRouting(unittest.TestCase):
             mock_yahoo_precache2.assert_called_once_with(["INFY.NS"], interval="1wk", period="1y")
 
         # Verify cache retrieval from mgr.yahoo
-        c_1h = self._create_mock_candle("INFY.NS", 1850.0)
-        c_1wk = self._create_mock_candle("INFY.NS", 1900.0)
-        mgr.yahoo._cache["INFY.NS_1h_1mo"] = {"timestamp": 9999999999, "data": [c_1h]}
-        mgr.yahoo._cache["INFY.NS_1wk_1y"] = {"timestamp": 9999999999, "data": [c_1wk]}
+        c_1h = self._create_mock_candles("INFY.NS", 1850.0)
+        c_1wk = self._create_mock_candles("INFY.NS", 1900.0)
+        mgr.yahoo._cache["INFY.NS_1h_1mo"] = {"timestamp": 9999999999, "data": c_1h}
+        mgr.yahoo._cache["INFY.NS_1wk_1y"] = {"timestamp": 9999999999, "data": c_1wk}
 
         res_read_1h = mgr.get_ohlcv("INFY.NS", interval="1h", period="1mo")
         res_read_1wk = mgr.get_ohlcv("INFY.NS", interval="1wk", period="1y")
@@ -185,7 +210,7 @@ class TestStep134MarketDataPrecacheRouting(unittest.TestCase):
         Verify that 1d pre_cache reaches the exact provider consumed by get_historical('1d').
         """
         mgr = MarketDataManager()
-        c_1d = self._create_mock_candle("HDFCBANK.NS", 1650.0)
+        c_1d = self._create_mock_candles("HDFCBANK.NS", 1650.0)
 
         # Pre-cache 1d dispatches to paytm (populating fallback)
         with patch.object(mgr.paytm, "pre_cache") as mock_paytm_precache:
@@ -193,11 +218,11 @@ class TestStep134MarketDataPrecacheRouting(unittest.TestCase):
             self.assertTrue(res)
             mock_paytm_precache.assert_called_once_with(["HDFCBANK.NS"], interval="1d", period="3mo")
 
-        mgr.yahoo._cache["HDFCBANK.NS_1d_3mo"] = {"timestamp": 9999999999, "data": [c_1d]}
+        mgr.yahoo._cache["HDFCBANK.NS_1d_3mo"] = {"timestamp": 9999999999, "data": c_1d}
         mgr.paytm._use_fallback_only = True
 
         retrieved = mgr.get_historical("HDFCBANK.NS", interval="1d", period="3mo")
-        self.assertEqual(len(retrieved), 1)
+        self.assertEqual(len(retrieved), len(c_1d))
         self.assertEqual(retrieved[0].close, 1650.0)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -209,12 +234,12 @@ class TestStep134MarketDataPrecacheRouting(unittest.TestCase):
         as a cache hit (incrementing cache_hits without cache misses).
         """
         mgr = MarketDataManager()
-        mock_c = self._create_mock_candle("ICICIBANK.NS", 1250.0)
+        mock_candles = self._create_mock_candles("ICICIBANK.NS", 1250.0)
 
         # Write to cache under 5m key
         mgr.yahoo._cache["ICICIBANK.NS_5m_5d"] = {
             "timestamp": 9999999999,
-            "data": [mock_c]
+            "data": mock_candles
         }
         mgr.paytm._use_fallback_only = True
 
@@ -236,17 +261,17 @@ class TestStep134MarketDataPrecacheRouting(unittest.TestCase):
         mgr = MarketDataManager()
         mgr.paytm._use_fallback_only = True
 
-        c_5m = self._create_mock_candle("SBIN.NS", 505.0)
-        c_15m = self._create_mock_candle("SBIN.NS", 515.0)
-        c_1h = self._create_mock_candle("SBIN.NS", 560.0)
-        c_1d = self._create_mock_candle("SBIN.NS", 500.0)
-        c_1wk = self._create_mock_candle("SBIN.NS", 570.0)
+        c_5m = self._create_mock_candles("SBIN.NS", 505.0)
+        c_15m = self._create_mock_candles("SBIN.NS", 515.0)
+        c_1h = self._create_mock_candles("SBIN.NS", 560.0)
+        c_1d = self._create_mock_candles("SBIN.NS", 500.0)
+        c_1wk = self._create_mock_candles("SBIN.NS", 570.0)
 
-        mgr.yahoo._cache["SBIN.NS_5m_5d"] = {"timestamp": 9999999999, "data": [c_5m]}
-        mgr.yahoo._cache["SBIN.NS_15m_5d"] = {"timestamp": 9999999999, "data": [c_15m]}
-        mgr.yahoo._cache["SBIN.NS_1h_1mo"] = {"timestamp": 9999999999, "data": [c_1h]}
-        mgr.yahoo._cache["SBIN.NS_1d_3mo"] = {"timestamp": 9999999999, "data": [c_1d]}
-        mgr.yahoo._cache["SBIN.NS_1wk_1y"] = {"timestamp": 9999999999, "data": [c_1wk]}
+        mgr.yahoo._cache["SBIN.NS_5m_5d"] = {"timestamp": 9999999999, "data": c_5m}
+        mgr.yahoo._cache["SBIN.NS_15m_5d"] = {"timestamp": 9999999999, "data": c_15m}
+        mgr.yahoo._cache["SBIN.NS_1h_1mo"] = {"timestamp": 9999999999, "data": c_1h}
+        mgr.yahoo._cache["SBIN.NS_1d_3mo"] = {"timestamp": 9999999999, "data": c_1d}
+        mgr.yahoo._cache["SBIN.NS_1wk_1y"] = {"timestamp": 9999999999, "data": c_1wk}
 
         self.assertEqual(mgr.get_ohlcv("SBIN.NS", interval="5m", period="5d")[0].close, 505.0)
         self.assertEqual(mgr.get_ohlcv("SBIN.NS", interval="15m", period="5d")[0].close, 515.0)

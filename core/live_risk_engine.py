@@ -6,6 +6,7 @@ No scanner modifications. No AI engine modifications. No Order Engine logic chan
 """
 
 import os
+import re
 import json
 import logging
 import sqlite3
@@ -214,6 +215,97 @@ class OrderRiskRequest:
     product: str = "I"            # I=Intraday, C=Delivery
     order_type: str = "MARKET"
     sizing_method: str = SizingMethod.FIXED_QUANTITY
+    account_id: Optional[str] = None
+
+
+CERTIFIED_EQUITY_SOURCES = frozenset({"CERTIFIED_BROKER_EQUITY", "SYNTHETIC_TEST_EQUITY"})
+
+
+@dataclass(frozen=True)
+class VerifiedEquitySnapshot:
+    """Strict internal contract for verified account equity snapshots."""
+    account_id: str
+    equity_value: float
+    source: str
+    retrieved_at: str
+    broker_timestamp: Optional[str]
+    provenance: Dict[str, Any]
+    data_availability: str
+    validation_status: str = "VERIFIED"
+    max_staleness_seconds: float = 60.0
+
+
+def _parse_iso_dt(ts_str: Any) -> Optional[datetime]:
+    if not isinstance(ts_str, str) or not ts_str.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(ts_str.strip())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def validate_verified_equity_snapshot(
+    snapshot: Any,
+    expected_account_id: str,
+    *,
+    now_dt: Optional[datetime] = None,
+) -> Tuple[bool, str]:
+    """Validates a VerifiedEquitySnapshot fail-closed; rejects stale, non-finite, unverified, or mismatched data."""
+    if not isinstance(snapshot, VerifiedEquitySnapshot):
+        return False, "Invalid equity snapshot type."
+    try:
+        snap_acc = DailyRiskTracker.validate_canonical_account_id(snapshot.account_id)
+        exp_acc = DailyRiskTracker.validate_canonical_account_id(expected_account_id)
+    except ValueError as e:
+        return False, f"Invalid equity snapshot account identity: {e}"
+    if snap_acc != exp_acc:
+        return False, f"Equity snapshot account mismatch: {snap_acc} != {exp_acc}."
+
+    ev = snapshot.equity_value
+    if ev is None or isinstance(ev, bool) or not isinstance(ev, (int, float)) or not math.isfinite(float(ev)) or float(ev) <= 0.0:
+        return False, f"Invalid equity_value ({ev!r}): must be finite and greater than zero."
+
+    src = str(snapshot.source or "").strip()
+    if src not in CERTIFIED_EQUITY_SOURCES:
+        return False, f"Unsupported or uncertified equity source ({snapshot.source!r})."
+
+    if not isinstance(snapshot.provenance, dict) or not snapshot.provenance:
+        return False, "Missing equity snapshot provenance."
+
+    if str(snapshot.data_availability or "").strip().upper() != "AVAILABLE":
+        return False, f"Equity snapshot unavailable (data_availability={snapshot.data_availability!r})."
+
+    if str(snapshot.validation_status or "").strip().upper() != "VERIFIED":
+        return False, f"Equity snapshot not verified (validation_status={snapshot.validation_status!r})."
+
+    max_stale = snapshot.max_staleness_seconds
+    if isinstance(max_stale, bool) or not isinstance(max_stale, (int, float)) or not math.isfinite(float(max_stale)) or float(max_stale) <= 0.0:
+        return False, "Invalid max_staleness_seconds."
+
+    ret_dt = _parse_iso_dt(snapshot.retrieved_at)
+    if ret_dt is None:
+        return False, "Missing or invalid retrieved_at timestamp."
+
+    ref_now = now_dt or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+    age_sec = (ref_now - ret_dt).total_seconds()
+    if age_sec > float(max_stale) or age_sec < -5.0:
+        return False, f"Stale or future-skewed equity snapshot (age={age_sec:.1f}s > {max_stale}s)."
+
+    if snapshot.broker_timestamp is not None:
+        brk_dt = _parse_iso_dt(snapshot.broker_timestamp)
+        if brk_dt is None:
+            return False, "Invalid broker_timestamp format."
+        brk_age = (ref_now - brk_dt).total_seconds()
+        if brk_age > float(max_stale) or brk_age < -5.0:
+            return False, f"Stale broker_timestamp on equity snapshot (age={brk_age:.1f}s > {max_stale}s)."
+
+    return True, ""
 
 
 @dataclass
@@ -352,7 +444,9 @@ class DailyRiskTracker:
         self.daily_realized_pnl: float = 0.0
         self.orders_today: int = 0
         self.consecutive_losses: int = 0
-        self.open_positions: Dict[str, Dict] = {}      # symbol -> {qty, entry, sl, sector}
+        self.open_positions: Dict[str, Dict] = {}      # legacy unassigned symbol -> {qty, entry, sl, sector}
+        self._account_daily_states: Dict[str, Dict[str, Any]] = {}
+        self._account_open_positions: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self.pending_order_keys: set = set()           # dedup set: "SYMBOL-ACTION-QTY-PRICE"
         self._active_locks: Dict[str, ActiveOrderLock] = {}  # key -> ActiveOrderLock
         self.executed_order_ids: set = set()
@@ -410,6 +504,75 @@ class DailyRiskTracker:
             ):
                 if col_name not in existing_daily_cols:
                     c.execute(f"ALTER TABLE daily_state ADD COLUMN {col_name} INTEGER DEFAULT 0")
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS account_daily_state (
+                    account_id TEXT NOT NULL,
+                    trade_date TEXT NOT NULL,
+                    realized_pnl REAL DEFAULT 0.0,
+                    orders_count INTEGER DEFAULT 0,
+                    consecutive_losses INTEGER DEFAULT 0,
+                    kill_switch INTEGER DEFAULT 0,
+                    auto_trading INTEGER DEFAULT 1,
+                    kill_switch_episode INTEGER DEFAULT 0,
+                    daily_loss_halted INTEGER DEFAULT 0,
+                    daily_loss_episode INTEGER DEFAULT 0,
+                    consec_loss_halted INTEGER DEFAULT 0,
+                    consec_loss_episode INTEGER DEFAULT 0,
+                    PRIMARY KEY (account_id, trade_date)
+                )
+            """)
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS account_open_positions (
+                    account_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    trade_date TEXT,
+                    qty INTEGER,
+                    entry_price REAL,
+                    stop_loss REAL,
+                    sector TEXT DEFAULT 'GENERAL',
+                    product TEXT DEFAULT 'I',
+                    PRIMARY KEY (account_id, symbol)
+                )
+            """)
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS account_drawdown_config (
+                    account_id TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL,
+                    max_drawdown_pct REAL DEFAULT NULL,
+                    config_status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    updated_by TEXT NOT NULL,
+                    audit_reason TEXT NOT NULL
+                )
+            """)
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS account_drawdown_state (
+                    account_id TEXT PRIMARY KEY,
+                    high_water_mark REAL DEFAULT NULL,
+                    current_equity REAL DEFAULT NULL,
+                    current_drawdown_pct REAL DEFAULT NULL,
+                    latest_snapshot_timestamp TEXT DEFAULT NULL,
+                    equity_source TEXT DEFAULT NULL,
+                    provenance TEXT DEFAULT NULL,
+                    drawdown_status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS account_drawdown_audit (
+                    audit_id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    details_json TEXT,
+                    provenance_json TEXT,
+                    actor TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            c.execute("""
+                CREATE INDEX IF NOT EXISTS idx_drawdown_audit_account
+                ON account_drawdown_audit (account_id, created_at);
+            """)
             c.execute("""
                 CREATE TABLE IF NOT EXISTS open_positions (
                     symbol TEXT PRIMARY KEY,
@@ -473,9 +636,13 @@ class DailyRiskTracker:
                 CREATE INDEX IF NOT EXISTS idx_pending_orders_symbol_status 
                 ON pending_orders (symbol, status);
             """)
+            c.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_active_buy_symbol'")
+            idx_row = c.fetchone()
+            if idx_row and idx_row[0] and "account_id" not in idx_row[0]:
+                c.execute("DROP INDEX IF EXISTS idx_active_buy_symbol")
             c.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_active_buy_symbol 
-                ON pending_orders (symbol) 
+                ON pending_orders (account_id, symbol) 
                 WHERE action = 'BUY' 
                   AND status IN ('PREPARED', 'SUBMITTING', 'SUBMITTED', 'OPEN', 'TRIGGER_PENDING', 'PARTIALLY_FILLED', 'CANCEL_PENDING', 'UNKNOWN');
             """)
@@ -602,6 +769,39 @@ class DailyRiskTracker:
                     "product":     r["product"] or "I",
                     "trade_date":  r["trade_date"],
                 }
+
+            c.execute("SELECT * FROM account_daily_state WHERE trade_date = ?", (self._today,))
+            for r in c.fetchall():
+                acc_id = str(r["account_id"] or "").strip()
+                if not acc_id or acc_id.upper() == "PRIMARY":
+                    continue
+                self._account_daily_states[acc_id] = {
+                    "trade_date": self._today,
+                    "daily_realized_pnl": float(r["realized_pnl"] or 0.0),
+                    "orders_today": int(r["orders_count"] or 0),
+                    "consecutive_losses": int(r["consecutive_losses"] or 0),
+                    "kill_switch": bool(r["kill_switch"]),
+                    "auto_trading": bool(r["auto_trading"]),
+                    "kill_switch_episode": int(r["kill_switch_episode"] or 0),
+                    "daily_loss_halted": bool(r["daily_loss_halted"] or 0),
+                    "daily_loss_episode": int(r["daily_loss_episode"] or 0),
+                    "consec_loss_halted": bool(r["consec_loss_halted"] or 0),
+                    "consec_loss_episode": int(r["consec_loss_episode"] or 0),
+                }
+
+            c.execute("SELECT * FROM account_open_positions")
+            for r in c.fetchall():
+                acc_id = str(r["account_id"] or "").strip()
+                if not acc_id or acc_id.upper() == "PRIMARY":
+                    continue
+                self._account_open_positions.setdefault(acc_id, {})[r["symbol"]] = {
+                    "qty": int(r["qty"]),
+                    "entry_price": float(r["entry_price"]),
+                    "stop_loss": float(r["stop_loss"]) if r["stop_loss"] is not None else 0.0,
+                    "sector": r["sector"] or "GENERAL",
+                    "product": r["product"] or "I",
+                    "trade_date": r["trade_date"],
+                }
             conn.close()
         except Exception as e:
             logger.warning(f"DailyRiskTracker could not load from DB: {e}")
@@ -685,6 +885,741 @@ class DailyRiskTracker:
     def has_unresolved_persistence_fault(self) -> bool:
         with self._lock:
             return bool(self._persistence_fault_unresolved)
+
+    @staticmethod
+    def validate_canonical_account_id(raw_account_id: Any) -> str:
+        """Validates a canonical non-PRIMARY account identity (e.g. PAYTM:<client_id>)."""
+        if not isinstance(raw_account_id, str):
+            raise ValueError("Invalid account_id: canonical string identity required.")
+        acc = raw_account_id.strip()
+        if (
+            not acc
+            or not re.fullmatch(r"[A-Za-z0-9._:-]+", acc)
+            or acc.upper() in ("PRIMARY", "UNKNOWN", "NONE", "NULL")
+        ):
+            raise ValueError(f"Invalid account_id {raw_account_id!r}: PRIMARY or empty identity disallowed.")
+        return acc
+
+    def has_unresolved_legacy_state(self) -> Tuple[bool, str]:
+        """Returns (True, reason) if unassigned legacy PRIMARY positions or pending orders exist."""
+        with self._lock:
+            legacy_pos = {s: p for s, p in self.open_positions.items() if int(p.get("qty", 0)) > 0}
+            if legacy_pos:
+                syms = ", ".join(sorted(legacy_pos.keys()))
+                return True, f"Unassigned legacy PRIMARY open position(s) require reconciliation: {syms}."
+        conn = self._get_connection(timeout=5.0)
+        c = conn.cursor()
+        try:
+            active_placeholders = ",".join(f"'{s}'" for s in ACTIVE_PENDING_STATES)
+            c.execute(f"""
+                SELECT COUNT(*) FROM pending_orders
+                WHERE account_id = 'PRIMARY' AND status IN ({active_placeholders})
+            """)
+            cnt = int((c.fetchone() or [0])[0] or 0)
+            if cnt > 0:
+                return True, f"{cnt} unassigned legacy PRIMARY pending order(s) require reconciliation."
+            return False, ""
+        finally:
+            conn.close()
+
+    def _get_or_init_account_daily_locked(self, account_id: str) -> Dict[str, Any]:
+        acc = self.validate_canonical_account_id(account_id)
+        if acc not in self._account_daily_states:
+            self._account_daily_states[acc] = {
+                "trade_date": self._get_current_ist_date(),
+                "daily_realized_pnl": 0.0,
+                "orders_today": 0,
+                "consecutive_losses": 0,
+                "kill_switch": self.kill_switch,
+                "auto_trading": self.auto_trading,
+                "kill_switch_episode": 0,
+                "daily_loss_halted": False,
+                "daily_loss_episode": 0,
+                "consec_loss_halted": False,
+                "consec_loss_episode": 0,
+            }
+        return self._account_daily_states[acc]
+
+    def _persist_account_daily_state(self, account_id: str) -> bool:
+        acc = self.validate_canonical_account_id(account_id)
+        st = self._account_daily_states.get(acc)
+        if not st:
+            return False
+        try:
+            conn = self._get_connection(timeout=5.0)
+            c = conn.cursor()
+            c.execute("""
+                INSERT OR REPLACE INTO account_daily_state (
+                    account_id, trade_date, realized_pnl, orders_count, consecutive_losses,
+                    kill_switch, auto_trading, kill_switch_episode,
+                    daily_loss_halted, daily_loss_episode, consec_loss_halted, consec_loss_episode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                acc,
+                st["trade_date"],
+                st["daily_realized_pnl"],
+                st["orders_today"],
+                st["consecutive_losses"],
+                int(st["kill_switch"]),
+                int(st["auto_trading"]),
+                int(st["kill_switch_episode"]),
+                int(st["daily_loss_halted"]),
+                int(st["daily_loss_episode"]),
+                int(st["consec_loss_halted"]),
+                int(st["consec_loss_episode"]),
+            ))
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            logger.error(f"Failed to persist account daily risk state for {acc}: {e}")
+            return False
+
+    def _ensure_account_trading_date_locked(self, account_id: str) -> bool:
+        acc = self.validate_canonical_account_id(account_id)
+        st = self._get_or_init_account_daily_locked(acc)
+        current_date = self._get_current_ist_date()
+        if st["trade_date"] == current_date:
+            return False
+
+        conn = self._get_connection(timeout=10.0)
+        conn.isolation_level = None
+        conn.row_factory = sqlite3.Row
+        c = conn.cursor()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute(
+                "SELECT * FROM account_daily_state WHERE account_id = ? AND trade_date = ?",
+                (acc, current_date),
+            )
+            row = c.fetchone()
+            if row is not None:
+                new_state = {
+                    "trade_date": current_date,
+                    "daily_realized_pnl": float(row["realized_pnl"] or 0.0),
+                    "orders_today": int(row["orders_count"] or 0),
+                    "consecutive_losses": int(row["consecutive_losses"] or 0),
+                    "kill_switch": bool(row["kill_switch"]) or self.kill_switch,
+                    "auto_trading": bool(row["auto_trading"]) and self.auto_trading,
+                    "kill_switch_episode": int(row["kill_switch_episode"] or 0),
+                    "daily_loss_halted": bool(row["daily_loss_halted"] or 0),
+                    "daily_loss_episode": int(row["daily_loss_episode"] or 0),
+                    "consec_loss_halted": bool(row["consec_loss_halted"] or 0),
+                    "consec_loss_episode": int(row["consec_loss_episode"] or 0),
+                }
+            else:
+                new_state = {
+                    "trade_date": current_date,
+                    "daily_realized_pnl": 0.0,
+                    "orders_today": 0,
+                    "consecutive_losses": 0,
+                    "kill_switch": self.kill_switch,
+                    "auto_trading": self.auto_trading,
+                    "kill_switch_episode": 0,
+                    "daily_loss_halted": False,
+                    "daily_loss_episode": 0,
+                    "consec_loss_halted": False,
+                    "consec_loss_episode": 0,
+                }
+                c.execute("""
+                    INSERT INTO account_daily_state (
+                        account_id, trade_date, realized_pnl, orders_count, consecutive_losses,
+                        kill_switch, auto_trading, kill_switch_episode,
+                        daily_loss_halted, daily_loss_episode, consec_loss_halted, consec_loss_episode
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    acc, current_date, 0.0, 0, 0,
+                    int(new_state["kill_switch"]), int(new_state["auto_trading"]),
+                    0, 0, 0, 0, 0,
+                ))
+            c.execute("COMMIT")
+            self._account_daily_states[acc] = new_state
+            return True
+        except Exception:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _append_drawdown_audit_locked(
+        self,
+        cursor: sqlite3.Cursor,
+        *,
+        account_id: str,
+        event_type: str,
+        actor: str,
+        details: Optional[Dict[str, Any]] = None,
+        provenance: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        audit_id = f"DDA-{uuid.uuid4().hex[:12].upper()}"
+        now_iso = datetime.now(IST_TZ).isoformat()
+        cursor.execute(
+            """
+            INSERT INTO account_drawdown_audit (
+                audit_id, account_id, event_type, details_json, provenance_json, actor, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                audit_id,
+                account_id,
+                event_type,
+                json.dumps(details) if details is not None else None,
+                json.dumps(provenance) if provenance is not None else None,
+                actor,
+                now_iso,
+            ),
+        )
+
+    def configure_account_drawdown(
+        self,
+        account_id: str,
+        *,
+        enabled: bool,
+        max_drawdown_pct: Optional[float] = None,
+        updated_by: str,
+        reason: str,
+    ) -> Dict[str, Any]:
+        """Explicitly configures per-account Multi-Day Drawdown protection (no global or silent defaults)."""
+        acc = self.validate_canonical_account_id(account_id)
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean.")
+        if not isinstance(updated_by, str) or not updated_by.strip():
+            raise ValueError("updated_by authorization actor is required.")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason is required for drawdown configuration audit.")
+        actor = updated_by.strip()
+        reason_clean = reason.strip()
+
+        validated_pct: Optional[float] = None
+        if enabled:
+            if (
+                max_drawdown_pct is None
+                or isinstance(max_drawdown_pct, bool)
+                or not isinstance(max_drawdown_pct, (int, float))
+                or not math.isfinite(float(max_drawdown_pct))
+            ):
+                raise ValueError("Enabled drawdown protection requires a finite numeric max_drawdown_pct.")
+            pct_f = float(max_drawdown_pct)
+            if pct_f <= 0.0 or pct_f > 100.0:
+                raise ValueError(f"max_drawdown_pct ({pct_f}) must be strictly > 0.0 and <= 100.0.")
+            validated_pct = pct_f
+            cfg_status = "ENABLED"
+        else:
+            cfg_status = "DISABLED"
+
+        now_iso = datetime.now(IST_TZ).isoformat()
+        with self._lock:
+            conn = self._get_connection(timeout=10.0)
+            conn.isolation_level = None
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                c.execute("SELECT * FROM account_drawdown_config WHERE account_id = ?", (acc,))
+                existing = c.fetchone()
+                c.execute(
+                    """
+                    INSERT OR REPLACE INTO account_drawdown_config (
+                        account_id, enabled, max_drawdown_pct, config_status, updated_at, updated_by, audit_reason
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (acc, int(enabled), validated_pct, cfg_status, now_iso, actor, reason_clean),
+                )
+                event_type = "CONFIG_UPDATED" if existing else "CONFIG_CREATED"
+                self._append_drawdown_audit_locked(
+                    c,
+                    account_id=acc,
+                    event_type=event_type,
+                    actor=actor,
+                    details={
+                        "enabled": enabled,
+                        "max_drawdown_pct": validated_pct,
+                        "config_status": cfg_status,
+                        "reason": reason_clean,
+                    },
+                )
+                if not enabled:
+                    self._append_drawdown_audit_locked(
+                        c,
+                        account_id=acc,
+                        event_type="PROTECTION_DISABLED",
+                        actor=actor,
+                        details={"reason": reason_clean},
+                    )
+                c.execute("COMMIT")
+                return {
+                    "account_id": acc,
+                    "enabled": enabled,
+                    "max_drawdown_pct": validated_pct,
+                    "config_status": cfg_status,
+                    "updated_at": now_iso,
+                    "updated_by": actor,
+                    "audit_reason": reason_clean,
+                }
+            except Exception:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def get_account_drawdown_config(self, account_id: str) -> Optional[Dict[str, Any]]:
+        acc = self.validate_canonical_account_id(account_id)
+        with self._lock:
+            conn = self._get_connection(timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                c = conn.cursor()
+                c.execute("SELECT * FROM account_drawdown_config WHERE account_id = ?", (acc,))
+                row = c.fetchone()
+                if row is None:
+                    return None
+                return {
+                    "account_id": row["account_id"],
+                    "enabled": bool(row["enabled"]),
+                    "max_drawdown_pct": float(row["max_drawdown_pct"]) if row["max_drawdown_pct"] is not None else None,
+                    "config_status": row["config_status"],
+                    "updated_at": row["updated_at"],
+                    "updated_by": row["updated_by"],
+                    "audit_reason": row["audit_reason"],
+                }
+            finally:
+                conn.close()
+
+    def initialize_account_drawdown_baseline(
+        self,
+        account_id: str,
+        baseline_equity: float,
+        *,
+        authorized_by: str,
+        reason: str,
+        source: str = "CERTIFIED_BROKER_EQUITY",
+        provenance: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Explicitly initializes per-account High-Water Mark from an approved baseline."""
+        acc = self.validate_canonical_account_id(account_id)
+        if not isinstance(authorized_by, str) or not authorized_by.strip():
+            raise ValueError("authorized_by is required for baseline initialization.")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason is required for baseline initialization.")
+        if (
+            baseline_equity is None
+            or isinstance(baseline_equity, bool)
+            or not isinstance(baseline_equity, (int, float))
+            or not math.isfinite(float(baseline_equity))
+            or float(baseline_equity) <= 0.0
+        ):
+            raise ValueError("baseline_equity must be finite and greater than zero.")
+        src = str(source or "").strip()
+        if src not in CERTIFIED_EQUITY_SOURCES:
+            raise ValueError(f"Unsupported baseline equity source: {source!r}.")
+        prov = provenance if (isinstance(provenance, dict) and provenance) else {"method": "explicit_baseline"}
+
+        eq_val = float(baseline_equity)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._get_connection(timeout=10.0)
+            conn.isolation_level = None
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                c.execute(
+                    """
+                    INSERT OR REPLACE INTO account_drawdown_state (
+                        account_id, high_water_mark, current_equity, current_drawdown_pct,
+                        latest_snapshot_timestamp, equity_source, provenance, drawdown_status, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (acc, eq_val, eq_val, 0.0, now_iso, src, json.dumps(prov), "NORMAL", now_iso),
+                )
+                self._append_drawdown_audit_locked(
+                    c,
+                    account_id=acc,
+                    event_type="BASELINE_INITIALIZED",
+                    actor=authorized_by.strip(),
+                    details={"baseline_equity": eq_val, "reason": reason.strip()},
+                    provenance=prov,
+                )
+                c.execute("COMMIT")
+                return {
+                    "account_id": acc,
+                    "high_water_mark": eq_val,
+                    "current_equity": eq_val,
+                    "current_drawdown_pct": 0.0,
+                    "drawdown_status": "NORMAL",
+                    "latest_snapshot_timestamp": now_iso,
+                }
+            except Exception:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def record_verified_equity_snapshot(
+        self,
+        snapshot: VerifiedEquitySnapshot,
+        *,
+        now_dt: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically validates and persists a verified equity snapshot, updating HWM and drawdown."""
+        ok, err = validate_verified_equity_snapshot(snapshot, snapshot.account_id if isinstance(snapshot, VerifiedEquitySnapshot) else "", now_dt=now_dt)
+        if not ok:
+            raise ValueError(f"Invalid verified equity snapshot: {err}")
+
+        acc = self.validate_canonical_account_id(snapshot.account_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._get_connection(timeout=10.0)
+            conn.isolation_level = None
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                c.execute("SELECT * FROM account_drawdown_config WHERE account_id = ?", (acc,))
+                cfg = c.fetchone()
+                if cfg is None or not bool(cfg["enabled"]):
+                    raise ValueError(f"Drawdown protection is not enabled for account {acc}.")
+
+                c.execute("SELECT * FROM account_drawdown_state WHERE account_id = ?", (acc,))
+                st = c.fetchone()
+                if st is None or st["high_water_mark"] is None or float(st["high_water_mark"]) <= 0.0:
+                    raise ValueError(f"Drawdown baseline HWM not initialized for account {acc}.")
+
+                prev_hwm = float(st["high_water_mark"])
+                prev_status = str(st["drawdown_status"] or "NORMAL")
+                eq_val = float(snapshot.equity_value)
+                new_hwm = max(prev_hwm, eq_val)
+                dd_pct = ((new_hwm - eq_val) / new_hwm) * 100.0
+                max_dd_pct = float(cfg["max_drawdown_pct"])
+
+                breached_now = dd_pct >= max_dd_pct
+                new_status = "BREACHED" if (prev_status == "BREACHED" or breached_now) else "NORMAL"
+
+                c.execute(
+                    """
+                    UPDATE account_drawdown_state
+                    SET high_water_mark = ?,
+                        current_equity = ?,
+                        current_drawdown_pct = ?,
+                        latest_snapshot_timestamp = ?,
+                        equity_source = ?,
+                        provenance = ?,
+                        drawdown_status = ?,
+                        updated_at = ?
+                    WHERE account_id = ?
+                    """,
+                    (
+                        new_hwm,
+                        eq_val,
+                        dd_pct,
+                        snapshot.retrieved_at,
+                        snapshot.source,
+                        json.dumps(snapshot.provenance),
+                        new_status,
+                        now_iso,
+                        acc,
+                    ),
+                )
+
+                if new_hwm > prev_hwm:
+                    self._append_drawdown_audit_locked(
+                        c,
+                        account_id=acc,
+                        event_type="HWM_INCREASED",
+                        actor="SYSTEM_EQUITY_SYNC",
+                        details={"previous_hwm": prev_hwm, "new_hwm": new_hwm},
+                        provenance=snapshot.provenance,
+                    )
+
+                self._append_drawdown_audit_locked(
+                    c,
+                    account_id=acc,
+                    event_type="DRAWDOWN_UPDATED",
+                    actor="SYSTEM_EQUITY_SYNC",
+                    details={
+                        "high_water_mark": new_hwm,
+                        "current_equity": eq_val,
+                        "current_drawdown_pct": dd_pct,
+                        "drawdown_status": new_status,
+                    },
+                    provenance=snapshot.provenance,
+                )
+
+                if breached_now and prev_status != "BREACHED":
+                    self._append_drawdown_audit_locked(
+                        c,
+                        account_id=acc,
+                        event_type="DRAWDOWN_BREACHED",
+                        actor="SYSTEM_RISK_GATE",
+                        details={
+                            "high_water_mark": new_hwm,
+                            "current_equity": eq_val,
+                            "current_drawdown_pct": dd_pct,
+                            "max_drawdown_pct": max_dd_pct,
+                        },
+                        provenance=snapshot.provenance,
+                    )
+
+                c.execute("COMMIT")
+                return {
+                    "account_id": acc,
+                    "high_water_mark": new_hwm,
+                    "current_equity": eq_val,
+                    "current_drawdown_pct": dd_pct,
+                    "drawdown_status": new_status,
+                    "latest_snapshot_timestamp": snapshot.retrieved_at,
+                }
+            except Exception:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def get_account_drawdown_state(self, account_id: str) -> Optional[Dict[str, Any]]:
+        acc = self.validate_canonical_account_id(account_id)
+        with self._lock:
+            conn = self._get_connection(timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                c = conn.cursor()
+                c.execute("SELECT * FROM account_drawdown_state WHERE account_id = ?", (acc,))
+                row = c.fetchone()
+                if row is None:
+                    return None
+                return {
+                    "account_id": row["account_id"],
+                    "high_water_mark": float(row["high_water_mark"]) if row["high_water_mark"] is not None else None,
+                    "current_equity": float(row["current_equity"]) if row["current_equity"] is not None else None,
+                    "current_drawdown_pct": float(row["current_drawdown_pct"]) if row["current_drawdown_pct"] is not None else None,
+                    "latest_snapshot_timestamp": row["latest_snapshot_timestamp"],
+                    "equity_source": row["equity_source"],
+                    "provenance": json.loads(row["provenance"]) if row["provenance"] else None,
+                    "drawdown_status": row["drawdown_status"],
+                    "updated_at": row["updated_at"],
+                }
+            finally:
+                conn.close()
+
+    def get_account_drawdown_audit(self, account_id: str) -> List[Dict[str, Any]]:
+        acc = self.validate_canonical_account_id(account_id)
+        with self._lock:
+            conn = self._get_connection(timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                c = conn.cursor()
+                c.execute(
+                    "SELECT * FROM account_drawdown_audit WHERE account_id = ? ORDER BY rowid ASC",
+                    (acc,),
+                )
+                return [dict(r) for r in c.fetchall()]
+            finally:
+                conn.close()
+
+    def reset_account_drawdown_breach(
+        self,
+        account_id: str,
+        *,
+        authorized_by: str,
+        reason: str,
+        new_baseline_equity: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Explicit admin-authorized recovery from a breached drawdown state."""
+        acc = self.validate_canonical_account_id(account_id)
+        if not isinstance(authorized_by, str) or not authorized_by.strip():
+            raise ValueError("authorized_by is required for drawdown reset.")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason is required for drawdown reset.")
+        if new_baseline_equity is not None:
+            if (
+                isinstance(new_baseline_equity, bool)
+                or not isinstance(new_baseline_equity, (int, float))
+                or not math.isfinite(float(new_baseline_equity))
+                or float(new_baseline_equity) <= 0.0
+            ):
+                raise ValueError("new_baseline_equity must be finite and greater than zero.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._get_connection(timeout=10.0)
+            conn.isolation_level = None
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                c.execute("SELECT * FROM account_drawdown_state WHERE account_id = ?", (acc,))
+                st = c.fetchone()
+                if st is None:
+                    raise ValueError(f"No drawdown state exists for account {acc}.")
+
+                hwm = float(new_baseline_equity) if new_baseline_equity is not None else float(st["high_water_mark"])
+                curr_eq = float(new_baseline_equity) if new_baseline_equity is not None else st["current_equity"]
+                dd_pct = 0.0 if new_baseline_equity is not None else st["current_drawdown_pct"]
+                c.execute(
+                    """
+                    UPDATE account_drawdown_state
+                    SET high_water_mark = ?, current_equity = ?, current_drawdown_pct = ?,
+                        drawdown_status = 'NORMAL', updated_at = ?
+                    WHERE account_id = ?
+                    """,
+                    (hwm, curr_eq, dd_pct, now_iso, acc),
+                )
+                self._append_drawdown_audit_locked(
+                    c,
+                    account_id=acc,
+                    event_type="AUTHORIZED_RESET",
+                    actor=authorized_by.strip(),
+                    details={"reason": reason.strip(), "new_baseline_equity": new_baseline_equity},
+                )
+                c.execute("COMMIT")
+                return {
+                    "account_id": acc,
+                    "high_water_mark": hwm,
+                    "drawdown_status": "NORMAL",
+                }
+            except Exception:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def evaluate_account_drawdown_for_entry(
+        self,
+        account_id: str,
+        *,
+        max_staleness_seconds: float = 60.0,
+        now_dt: Optional[datetime] = None,
+    ) -> Tuple[bool, Optional[str], str]:
+        """Fail-closed per-account Multi-Day Drawdown gate for new exposure-increasing entries."""
+        acc = self.validate_canonical_account_id(account_id)
+        with self._lock:
+            conn = self._get_connection(timeout=10.0)
+            conn.isolation_level = None
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                c.execute("SELECT * FROM account_drawdown_config WHERE account_id = ?", (acc,))
+                cfg = c.fetchone()
+                if cfg is None:
+                    self._append_drawdown_audit_locked(
+                        c,
+                        account_id=acc,
+                        event_type="ENTRY_REJECTED_UNCONFIGURED",
+                        actor="SYSTEM_RISK_GATE",
+                        details={"reason": "No drawdown configuration exists for account."},
+                    )
+                    c.execute("COMMIT")
+                    return False, "DRAWDOWN_NOT_CONFIGURED", f"Drawdown protection is not configured for {acc}."
+
+                if not bool(cfg["enabled"]):
+                    c.execute("COMMIT")
+                    return True, None, f"Drawdown protection is explicitly DISABLED for {acc}."
+
+                max_dd_pct = cfg["max_drawdown_pct"]
+                if max_dd_pct is None or not math.isfinite(float(max_dd_pct)) or float(max_dd_pct) <= 0.0:
+                    self._append_drawdown_audit_locked(
+                        c,
+                        account_id=acc,
+                        event_type="ENTRY_REJECTED_UNCONFIGURED",
+                        actor="SYSTEM_RISK_GATE",
+                        details={"reason": "Enabled drawdown config has invalid max_drawdown_pct."},
+                    )
+                    c.execute("COMMIT")
+                    return False, "DRAWDOWN_NOT_CONFIGURED", f"Drawdown threshold is invalid for {acc}."
+
+                c.execute("SELECT * FROM account_drawdown_state WHERE account_id = ?", (acc,))
+                st = c.fetchone()
+                if st is None or st["high_water_mark"] is None or float(st["high_water_mark"]) <= 0.0:
+                    self._append_drawdown_audit_locked(
+                        c,
+                        account_id=acc,
+                        event_type="ENTRY_REJECTED_UNINITIALIZED",
+                        actor="SYSTEM_RISK_GATE",
+                        details={"reason": "High-water mark baseline not initialized."},
+                    )
+                    c.execute("COMMIT")
+                    return False, "DRAWDOWN_BASELINE_NOT_INITIALIZED", f"Drawdown HWM baseline is not initialized for {acc}."
+
+                if str(st["drawdown_status"] or "").upper() == "BREACHED":
+                    c.execute("COMMIT")
+                    return (
+                        False,
+                        "DRAWDOWN_LIMIT_BREACHED",
+                        f"Multi-day drawdown limit breached for {acc} ({float(st['current_drawdown_pct'] or 0.0):.2f}% >= {float(max_dd_pct):.2f}%).",
+                    )
+
+                curr_eq = st["current_equity"]
+                snap_ts = st["latest_snapshot_timestamp"]
+                snap_dt = _parse_iso_dt(snap_ts)
+                ref_now = now_dt or datetime.now(timezone.utc)
+                if ref_now.tzinfo is None:
+                    ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+                if (
+                    curr_eq is None
+                    or not math.isfinite(float(curr_eq))
+                    or float(curr_eq) <= 0.0
+                    or snap_dt is None
+                    or (ref_now - snap_dt).total_seconds() > max_staleness_seconds
+                    or (ref_now - snap_dt).total_seconds() < -5.0
+                ):
+                    self._append_drawdown_audit_locked(
+                        c,
+                        account_id=acc,
+                        event_type="ENTRY_REJECTED_EQUITY_UNAVAILABLE",
+                        actor="SYSTEM_RISK_GATE",
+                        details={"current_equity": curr_eq, "latest_snapshot_timestamp": snap_ts},
+                    )
+                    c.execute("COMMIT")
+                    return False, "DRAWDOWN_EQUITY_UNAVAILABLE", f"Authoritative equity snapshot is unavailable or stale for {acc}."
+
+                hwm = float(st["high_water_mark"])
+                dd_pct = ((hwm - float(curr_eq)) / hwm) * 100.0
+                if dd_pct >= float(max_dd_pct):
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    c.execute(
+                        "UPDATE account_drawdown_state SET current_drawdown_pct = ?, drawdown_status = 'BREACHED', updated_at = ? WHERE account_id = ?",
+                        (dd_pct, now_iso, acc),
+                    )
+                    self._append_drawdown_audit_locked(
+                        c,
+                        account_id=acc,
+                        event_type="DRAWDOWN_BREACHED",
+                        actor="SYSTEM_RISK_GATE",
+                        details={"high_water_mark": hwm, "current_equity": float(curr_eq), "current_drawdown_pct": dd_pct, "max_drawdown_pct": float(max_dd_pct)},
+                    )
+                    c.execute("COMMIT")
+                    return (
+                        False,
+                        "DRAWDOWN_LIMIT_BREACHED",
+                        f"Multi-day drawdown limit breached for {acc} ({dd_pct:.2f}% >= {float(max_dd_pct):.2f}%).",
+                    )
+
+                c.execute("COMMIT")
+                return True, None, ""
+            except Exception:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
 
     def _persist_daily_state(self) -> bool:
         try:
@@ -1074,16 +2009,34 @@ class DailyRiskTracker:
             finally:
                 conn.close()
 
-    def make_dedup_key(self, symbol: str, action: str, qty: int, price: float) -> str:
-        rounded_price = round(price, 1)
-        return f"{symbol.upper()}-{action.upper()}-{qty}-{rounded_price}"
+    @staticmethod
+    def resolve_broker_context_account_id() -> Optional[str]:
+        """Returns canonical PAYTM:<expected_client_id> if an authenticated broker is active, else None."""
+        try:
+            from broker.broker_manager import BrokerManager
+            broker = BrokerManager().get_broker()
+            if broker is not None and getattr(broker, "is_connected", False) is True:
+                raw_exp = getattr(broker, "expected_client_id", None)
+                if isinstance(raw_exp, str) and raw_exp.strip():
+                    return DailyRiskTracker.validate_canonical_account_id(f"PAYTM:{raw_exp.strip()}")
+        except Exception:
+            pass
+        return None
 
-    def is_duplicate(self, symbol: str, action: str, qty: int, price: float) -> bool:
+    def make_dedup_key(self, symbol: str, action: str, qty: int, price: float, account_id: Optional[str] = None) -> str:
+        rounded_price = round(price, 1)
+        base = f"{symbol.upper()}-{action.upper()}-{qty}-{rounded_price}"
+        resolved_acc = account_id if (account_id is not None and str(account_id).strip()) else self.resolve_broker_context_account_id()
+        if resolved_acc is not None and str(resolved_acc).strip():
+            return f"{str(resolved_acc).strip()}|{base}"
+        return base
+
+    def is_duplicate(self, symbol: str, action: str, qty: int, price: float, account_id: Optional[str] = None) -> bool:
         with self._lock:
-            key = self.make_dedup_key(symbol, action, qty, price)
+            key = self.make_dedup_key(symbol, action, qty, price, account_id=account_id)
             return key in self.pending_order_keys
 
-    def lock_order(self, symbol: str, action: str, qty: int, price: float) -> str:
+    def lock_order(self, symbol: str, action: str, qty: int, price: float, account_id: Optional[str] = None) -> str:
         """
         Atomically checks and acquires an execution deduplication lock for the order.
         Guarantees intra-process thread safety via self._lock.
@@ -1091,7 +2044,7 @@ class DailyRiskTracker:
         Returns an ownership-bound lock token of format '{key}::{owner_token}'.
         Note: For multi-worker deployments, a distributed lock (e.g. Redis) would be required.
         """
-        key = self.make_dedup_key(symbol, action, qty, price)
+        key = self.make_dedup_key(symbol, action, qty, price, account_id=account_id)
         with self._lock:
             if key in self.pending_order_keys:
                 raise DuplicateOrderLockError(
@@ -1124,7 +2077,7 @@ class DailyRiskTracker:
 
         with self._lock:
             if "::" in lock_identifier:
-                key, token = lock_identifier.split("::", 1)
+                key, token = lock_identifier.rsplit("::", 1)
             else:
                 key, token = lock_identifier, None
 
@@ -1213,7 +2166,7 @@ class DailyRiskTracker:
 
     def protect_lock(self, key_or_token: str, protect: bool = True):
         """Helper to explicitly mark a lock as protected/executing (e.g. for test simulation)."""
-        key = key_or_token.split("::", 1)[0] if "::" in key_or_token else key_or_token
+        key = key_or_token.rsplit("::", 1)[0] if "::" in key_or_token else key_or_token
         with self._lock:
             if key in self._active_locks:
                 self._active_locks[key].explicit_protect = protect
@@ -1245,7 +2198,7 @@ class DailyRiskTracker:
                         f"Order dispatch blocked: Invalid or malformed lock token ({lock_token!r})."
                     )
 
-                key, token = lock_token.split("::", 1)
+                key, token = lock_token.rsplit("::", 1)
 
                 if self.kill_switch:
                     raise OrderDispatchBlockedError(
@@ -1280,7 +2233,7 @@ class DailyRiskTracker:
             self._dispatch_gate.release()
 
     @contextmanager
-    def protective_exit_dispatch_guard(self, lock_token: str, symbol: str, quantity: int):
+    def protective_exit_dispatch_guard(self, lock_token: str, symbol: str, quantity: int, account_id: Optional[str] = None):
         """
         Dedicated dispatch guard for verified risk-reducing protective SELL exits.
         Serializes with Kill Switch transitions via self._dispatch_gate while
@@ -1301,7 +2254,7 @@ class DailyRiskTracker:
                         f"Protective exit dispatch blocked: Invalid or malformed lock token ({lock_token!r})."
                     )
 
-                key, token = lock_token.split("::", 1)
+                key, token = lock_token.rsplit("::", 1)
                 lock_info = self._active_locks.get(key)
                 if not lock_info or key not in self.pending_order_keys:
                     raise OrderDispatchBlockedError(
@@ -1323,7 +2276,16 @@ class DailyRiskTracker:
                         f"Protective exit dispatch blocked: Owner thread for lock '{key}' has terminated."
                     )
 
-                confirmed_pos = self.open_positions.get(sym_clean)
+                resolved_acc = account_id
+                if resolved_acc is None and "|" in key:
+                    resolved_acc = key.split("|", 1)[0]
+                if resolved_acc is None:
+                    resolved_acc = self.resolve_broker_context_account_id()
+                if resolved_acc is not None and str(resolved_acc).strip() and str(resolved_acc).strip().upper() != "PRIMARY":
+                    acc_positions = self._account_open_positions.get(str(resolved_acc).strip(), {})
+                    confirmed_pos = acc_positions.get(sym_clean)
+                else:
+                    confirmed_pos = self.open_positions.get(sym_clean)
                 confirmed_qty = int(confirmed_pos.get("qty", 0)) if confirmed_pos else 0
                 if confirmed_qty <= 0 or quantity > confirmed_qty:
                     raise OrderDispatchBlockedError(
@@ -1370,9 +2332,30 @@ class DailyRiskTracker:
                 timestamp=datetime.now(IST_TZ).isoformat(),
             )
 
-    def claim_daily_loss_episode(self, breached: bool, trading_day: Optional[str] = None) -> Optional[str]:
+    def claim_daily_loss_episode(self, breached: bool, trading_day: Optional[str] = None, account_id: Optional[str] = None) -> Optional[str]:
         """Tracks daily-loss halt episodes under lock and persists state; returns deterministic event_id once per episode."""
         with self._lock:
+            if account_id is not None:
+                acc = self.validate_canonical_account_id(account_id)
+                self._ensure_account_trading_date_locked(acc)
+                st = self._get_or_init_account_daily_locked(acc)
+                if not breached:
+                    if st["daily_loss_halted"]:
+                        st["daily_loss_halted"] = False
+                        self._persist_account_daily_state(acc)
+                    return None
+                if st["daily_loss_halted"]:
+                    return None
+                prev_ep = st["daily_loss_episode"]
+                st["daily_loss_halted"] = True
+                st["daily_loss_episode"] += 1
+                if not self._persist_account_daily_state(acc):
+                    st["daily_loss_halted"] = False
+                    st["daily_loss_episode"] = prev_ep
+                    return None
+                day_str = trading_day or st["trade_date"]
+                return f"risk:DAILY_LOSS_LIMIT:{acc}:{day_str}:ep{st['daily_loss_episode']}"
+
             self._ensure_current_trading_date_locked()
             if not breached:
                 if self._daily_loss_halted:
@@ -1391,9 +2374,30 @@ class DailyRiskTracker:
             day_str = trading_day or self._today
             return f"risk:DAILY_LOSS_LIMIT:PORTFOLIO:{day_str}:ep{self._daily_loss_episode}"
 
-    def claim_consecutive_loss_episode(self, breached: bool, trading_day: Optional[str] = None) -> Optional[str]:
+    def claim_consecutive_loss_episode(self, breached: bool, trading_day: Optional[str] = None, account_id: Optional[str] = None) -> Optional[str]:
         """Tracks consecutive-loss halt episodes under lock and persists state; returns deterministic event_id once per episode."""
         with self._lock:
+            if account_id is not None:
+                acc = self.validate_canonical_account_id(account_id)
+                self._ensure_account_trading_date_locked(acc)
+                st = self._get_or_init_account_daily_locked(acc)
+                if not breached:
+                    if st["consec_loss_halted"]:
+                        st["consec_loss_halted"] = False
+                        self._persist_account_daily_state(acc)
+                    return None
+                if st["consec_loss_halted"]:
+                    return None
+                prev_ep = st["consec_loss_episode"]
+                st["consec_loss_halted"] = True
+                st["consec_loss_episode"] += 1
+                if not self._persist_account_daily_state(acc):
+                    st["consec_loss_halted"] = False
+                    st["consec_loss_episode"] = prev_ep
+                    return None
+                day_str = trading_day or st["trade_date"]
+                return f"risk:MAX_CONSECUTIVE_LOSSES:{acc}:{day_str}:ep{st['consec_loss_episode']}"
+
             self._ensure_current_trading_date_locked()
             if not breached:
                 if self._consec_loss_halted:
@@ -1478,18 +2482,49 @@ class DailyRiskTracker:
             for p in self.open_positions.values()
         )
 
-    def sector_exposure(self, sector: str) -> float:
+    def sector_exposure(self, sector: str, account_id: Optional[str] = None) -> float:
         if not sector:
             return 0.0
         sec_upper = str(sector).strip().upper()
+        positions = (
+            self._account_open_positions.get(account_id, {})
+            if account_id is not None
+            else self.open_positions
+        )
         return sum(
             p.get("entry_price", 0.0) * p.get("qty", 0)
-            for p in self.open_positions.values()
+            for p in positions.values()
             if (p.get("sector") or "").strip().upper() == sec_upper
         )
 
-    def get_snapshot(self) -> Dict[str, Any]:
+    def get_account_open_positions(self, account_id: str) -> Dict[str, Dict[str, Any]]:
+        acc = self.validate_canonical_account_id(account_id)
         with self._lock:
+            return dict(self._account_open_positions.get(acc, {}))
+
+    def get_snapshot(self, account_id: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            if account_id is not None:
+                acc = self.validate_canonical_account_id(account_id)
+                self._ensure_account_trading_date_locked(acc)
+                st = self._get_or_init_account_daily_locked(acc)
+                acc_pos = dict(self._account_open_positions.get(acc, {}))
+                acc_exposure = sum(
+                    p.get("entry_price", 0.0) * p.get("qty", 0)
+                    for p in acc_pos.values()
+                )
+                return {
+                    "account_id": acc,
+                    "trade_date": st["trade_date"],
+                    "daily_realized_pnl": round(st["daily_realized_pnl"], 2),
+                    "orders_today": st["orders_today"],
+                    "consecutive_losses": st["consecutive_losses"],
+                    "open_trade_count": len(acc_pos),
+                    "total_open_exposure": round(acc_exposure, 2),
+                    "kill_switch": self.kill_switch or st["kill_switch"],
+                    "auto_trading": self.auto_trading and st["auto_trading"],
+                    "open_positions": acc_pos,
+                }
             self._ensure_current_trading_date_locked()
             return {
                 "trade_date":           self._today,
@@ -1580,14 +2615,27 @@ class DailyRiskTracker:
         try:
             c.execute("BEGIN IMMEDIATE")
 
+            is_canonical_acc = acc_clean.upper() != "PRIMARY"
+
             if act_clean == "BUY":
                 # 1. Check confirmed open position in SQLite and in-memory cache
-                c.execute("SELECT qty FROM open_positions WHERE symbol = ?", (sym_clean,))
-                pos_row = c.fetchone()
-                db_pos_qty = int(pos_row[0]) if (pos_row and pos_row[0]) else 0
-                with self._lock:
-                    mem_pos = self.open_positions.get(sym_clean)
-                    mem_pos_qty = int(mem_pos.get("qty", 0)) if mem_pos else 0
+                if is_canonical_acc:
+                    c.execute(
+                        "SELECT qty FROM account_open_positions WHERE account_id = ? AND symbol = ?",
+                        (acc_clean, sym_clean),
+                    )
+                    pos_row = c.fetchone()
+                    db_pos_qty = int(pos_row[0]) if (pos_row and pos_row[0]) else 0
+                    with self._lock:
+                        mem_pos = self._account_open_positions.get(acc_clean, {}).get(sym_clean)
+                        mem_pos_qty = int(mem_pos.get("qty", 0)) if mem_pos else 0
+                else:
+                    c.execute("SELECT qty FROM open_positions WHERE symbol = ?", (sym_clean,))
+                    pos_row = c.fetchone()
+                    db_pos_qty = int(pos_row[0]) if (pos_row and pos_row[0]) else 0
+                    with self._lock:
+                        mem_pos = self.open_positions.get(sym_clean)
+                        mem_pos_qty = int(mem_pos.get("qty", 0)) if mem_pos else 0
 
                 if db_pos_qty > 0 or mem_pos_qty > 0:
                     c.execute("ROLLBACK")
@@ -1601,9 +2649,9 @@ class DailyRiskTracker:
                 c.execute(f"""
                     SELECT order_intent_id, order_no, status, remaining_qty 
                     FROM pending_orders
-                    WHERE symbol = ? AND action = 'BUY'
+                    WHERE account_id = ? AND symbol = ? AND action = 'BUY'
                       AND status IN ({active_placeholders})
-                """, (sym_clean,))
+                """, (acc_clean, sym_clean))
                 active_buy = c.fetchone()
                 if active_buy:
                     c.execute("ROLLBACK")
@@ -1616,12 +2664,23 @@ class DailyRiskTracker:
 
             elif act_clean == "SELL":
                 # 1. Check confirmed position quantity
-                c.execute("SELECT qty FROM open_positions WHERE symbol = ?", (sym_clean,))
-                pos_row = c.fetchone()
-                db_pos_qty = int(pos_row[0]) if (pos_row and pos_row[0]) else 0
-                with self._lock:
-                    mem_pos = self.open_positions.get(sym_clean)
-                    mem_pos_qty = int(mem_pos.get("qty", 0)) if mem_pos else 0
+                if is_canonical_acc:
+                    c.execute(
+                        "SELECT qty FROM account_open_positions WHERE account_id = ? AND symbol = ?",
+                        (acc_clean, sym_clean),
+                    )
+                    pos_row = c.fetchone()
+                    db_pos_qty = int(pos_row[0]) if (pos_row and pos_row[0]) else 0
+                    with self._lock:
+                        mem_pos = self._account_open_positions.get(acc_clean, {}).get(sym_clean)
+                        mem_pos_qty = int(mem_pos.get("qty", 0)) if mem_pos else 0
+                else:
+                    c.execute("SELECT qty FROM open_positions WHERE symbol = ?", (sym_clean,))
+                    pos_row = c.fetchone()
+                    db_pos_qty = int(pos_row[0]) if (pos_row and pos_row[0]) else 0
+                    with self._lock:
+                        mem_pos = self.open_positions.get(sym_clean)
+                        mem_pos_qty = int(mem_pos.get("qty", 0)) if mem_pos else 0
 
                 confirmed_qty = max(db_pos_qty, mem_pos_qty)
 
@@ -1631,9 +2690,9 @@ class DailyRiskTracker:
                     c.execute(f"""
                         SELECT order_intent_id, order_no, status 
                         FROM pending_orders
-                        WHERE symbol = ? AND action = 'BUY'
+                        WHERE account_id = ? AND symbol = ? AND action = 'BUY'
                           AND status IN ({active_placeholders})
-                    """, (sym_clean,))
+                    """, (acc_clean, sym_clean))
                     pending_buy = c.fetchone()
                     c.execute("ROLLBACK")
                     if pending_buy:
@@ -1652,9 +2711,9 @@ class DailyRiskTracker:
                 c.execute(f"""
                     SELECT COALESCE(SUM(remaining_qty), 0)
                     FROM pending_orders
-                    WHERE symbol = ? AND action = 'SELL'
+                    WHERE account_id = ? AND symbol = ? AND action = 'SELL'
                       AND status IN ({active_placeholders})
-                """, (sym_clean,))
+                """, (acc_clean, sym_clean))
                 reserved_row = c.fetchone()
                 reserved_sell_qty = int(reserved_row[0]) if reserved_row else 0
 
@@ -1757,29 +2816,34 @@ class DailyRiskTracker:
         finally:
             conn.close()
 
-    def get_active_pending_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+    def get_active_pending_orders(
+        self,
+        symbol: Optional[str] = None,
+        account_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """
         Returns all orders currently in an active lifecycle state.
-        Optionally filters by symbol.
+        Optionally filters by symbol and/or account_id.
         """
         conn = self._get_connection(timeout=5.0)
         conn.row_factory = sqlite3.Row
         c = conn.cursor()
         active_placeholders = ",".join(f"'{s}'" for s in ACTIVE_PENDING_STATES)
         try:
+            clauses = [f"status IN ({active_placeholders})"]
+            params: List[Any] = []
             if symbol and isinstance(symbol, str) and symbol.strip():
-                sym_clean = symbol.strip().upper()
-                c.execute(f"""
-                    SELECT * FROM pending_orders
-                    WHERE symbol = ? AND status IN ({active_placeholders})
-                    ORDER BY created_at ASC
-                """, (sym_clean,))
-            else:
-                c.execute(f"""
-                    SELECT * FROM pending_orders
-                    WHERE status IN ({active_placeholders})
-                    ORDER BY created_at ASC
-                """)
+                clauses.append("symbol = ?")
+                params.append(symbol.strip().upper())
+            if account_id and isinstance(account_id, str) and account_id.strip():
+                clauses.append("account_id = ?")
+                params.append(account_id.strip())
+            where_sql = " AND ".join(clauses)
+            c.execute(f"""
+                SELECT * FROM pending_orders
+                WHERE {where_sql}
+                ORDER BY created_at ASC
+            """, tuple(params))
             rows = c.fetchall()
             return [dict(r) for r in rows]
         except Exception as e:
@@ -1792,9 +2856,10 @@ class DailyRiskTracker:
         self,
         symbol: str,
         action: Optional[str] = None,
+        account_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Returns the first active pending order for the symbol (and optional action), or None.
+        Returns the first active pending order for the symbol (and optional action/account_id), or None.
         """
         if not symbol or not isinstance(symbol, str) or not symbol.strip():
             return None
@@ -1804,21 +2869,21 @@ class DailyRiskTracker:
         c = conn.cursor()
         active_placeholders = ",".join(f"'{s}'" for s in ACTIVE_PENDING_STATES)
         try:
+            clauses = ["symbol = ?", f"status IN ({active_placeholders})"]
+            params: List[Any] = [sym_clean]
             if action and isinstance(action, str) and action.strip():
-                act_clean = action.strip().upper()
-                c.execute(f"""
-                    SELECT * FROM pending_orders
-                    WHERE symbol = ? AND action = ? AND status IN ({active_placeholders})
-                    ORDER BY created_at ASC
-                    LIMIT 1
-                """, (sym_clean, act_clean))
-            else:
-                c.execute(f"""
-                    SELECT * FROM pending_orders
-                    WHERE symbol = ? AND status IN ({active_placeholders})
-                    ORDER BY created_at ASC
-                    LIMIT 1
-                """, (sym_clean,))
+                clauses.append("action = ?")
+                params.append(action.strip().upper())
+            if account_id and isinstance(account_id, str) and account_id.strip():
+                clauses.append("account_id = ?")
+                params.append(account_id.strip())
+            where_sql = " AND ".join(clauses)
+            c.execute(f"""
+                SELECT * FROM pending_orders
+                WHERE {where_sql}
+                ORDER BY created_at ASC
+                LIMIT 1
+            """, tuple(params))
             row = c.fetchone()
             return dict(row) if row else None
         except Exception as e:
@@ -2505,8 +3570,15 @@ class DailyRiskTracker:
                     po_created_at = fill_observed_at
                     metadata_status = "METADATA_UNAVAILABLE"
 
-                # 5. Fetch Existing Position from open_positions
-                c.execute("SELECT * FROM open_positions WHERE symbol = ?", (fill_symbol,))
+                # 5. Fetch Existing Position from account_open_positions (or legacy open_positions for PRIMARY)
+                is_canonical_fill = bool(fill_account_id and str(fill_account_id).strip().upper() != "PRIMARY")
+                if is_canonical_fill:
+                    c.execute(
+                        "SELECT * FROM account_open_positions WHERE account_id = ? AND symbol = ?",
+                        (fill_account_id, fill_symbol),
+                    )
+                else:
+                    c.execute("SELECT * FROM open_positions WHERE symbol = ?", (fill_symbol,))
                 existing_pos = c.fetchone()
 
                 # 6. Apply BUY or SELL Accounting
@@ -2521,10 +3593,16 @@ class DailyRiskTracker:
                         realized_pnl = 0.0
                         position_closed = False
 
-                        c.execute("""
-                            INSERT INTO open_positions (symbol, trade_date, qty, entry_price, stop_loss, sector, product)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """, (fill_symbol, trade_date, new_qty, new_entry_price, new_stop_loss, new_sector, new_product))
+                        if is_canonical_fill:
+                            c.execute("""
+                                INSERT INTO account_open_positions (account_id, symbol, trade_date, qty, entry_price, stop_loss, sector, product)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """, (fill_account_id, fill_symbol, trade_date, new_qty, new_entry_price, new_stop_loss, new_sector, new_product))
+                        else:
+                            c.execute("""
+                                INSERT INTO open_positions (symbol, trade_date, qty, entry_price, stop_loss, sector, product)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """, (fill_symbol, trade_date, new_qty, new_entry_price, new_stop_loss, new_sector, new_product))
                     else:
                         prev_qty = int(existing_pos["qty"])
                         prev_entry = float(existing_pos["entry_price"])
@@ -2565,11 +3643,18 @@ class DailyRiskTracker:
                         realized_pnl = 0.0
                         position_closed = False
 
-                        c.execute("""
-                            UPDATE open_positions
-                            SET qty = ?, entry_price = ?, stop_loss = ?, sector = ?, product = ?
-                            WHERE symbol = ?
-                        """, (new_qty, new_entry_price, new_stop_loss, new_sector, new_product, fill_symbol))
+                        if is_canonical_fill:
+                            c.execute("""
+                                UPDATE account_open_positions
+                                SET qty = ?, entry_price = ?, stop_loss = ?, sector = ?, product = ?
+                                WHERE account_id = ? AND symbol = ?
+                            """, (new_qty, new_entry_price, new_stop_loss, new_sector, new_product, fill_account_id, fill_symbol))
+                        else:
+                            c.execute("""
+                                UPDATE open_positions
+                                SET qty = ?, entry_price = ?, stop_loss = ?, sector = ?, product = ?
+                                WHERE symbol = ?
+                            """, (new_qty, new_entry_price, new_stop_loss, new_sector, new_product, fill_symbol))
 
                 elif fill_action == "SELL":
                     if existing_pos is None:
@@ -2678,7 +3763,13 @@ class DailyRiskTracker:
                     new_qty = prev_qty - fill_delta_qty
 
                     if new_qty == 0:
-                        c.execute("DELETE FROM open_positions WHERE symbol = ?", (fill_symbol,))
+                        if is_canonical_fill:
+                            c.execute(
+                                "DELETE FROM account_open_positions WHERE account_id = ? AND symbol = ?",
+                                (fill_account_id, fill_symbol),
+                            )
+                        else:
+                            c.execute("DELETE FROM open_positions WHERE symbol = ?", (fill_symbol,))
                         new_entry_price = 0.0
                         new_stop_loss = 0.0
                         new_sector = prev_sec
@@ -2686,7 +3777,13 @@ class DailyRiskTracker:
                         trade_date = prev_trade_date
                         position_closed = True
                     else:
-                        c.execute("UPDATE open_positions SET qty = ? WHERE symbol = ?", (new_qty, fill_symbol))
+                        if is_canonical_fill:
+                            c.execute(
+                                "UPDATE account_open_positions SET qty = ? WHERE account_id = ? AND symbol = ?",
+                                (new_qty, fill_account_id, fill_symbol),
+                            )
+                        else:
+                            c.execute("UPDATE open_positions SET qty = ? WHERE symbol = ?", (new_qty, fill_symbol))
                         new_entry_price = prev_entry
                         new_stop_loss = prev_sl
                         new_sector = prev_sec
@@ -2725,10 +3822,50 @@ class DailyRiskTracker:
                     new_qty, new_entry_price, metadata_status, pnl_attr_status, fill_observed_at, now_iso
                 ))
 
+                if is_canonical_fill and fill_action == "SELL" and realized_pnl != 0.0:
+                    active_day = self._today
+                    c.execute("""
+                        INSERT INTO account_daily_state (
+                            account_id, trade_date, realized_pnl, orders_count, consecutive_losses,
+                            kill_switch, auto_trading, kill_switch_episode,
+                            daily_loss_halted, daily_loss_episode, consec_loss_halted, consec_loss_episode
+                        ) VALUES (?, ?, ?, 0, 0, ?, ?, 0, 0, 0, 0, 0)
+                        ON CONFLICT(account_id, trade_date) DO UPDATE SET
+                            realized_pnl = realized_pnl + excluded.realized_pnl
+                    """, (fill_account_id, active_day, realized_pnl, int(self.kill_switch), int(self.auto_trading)))
+
                 c.execute("COMMIT")
 
                 # 8. In-Memory Open Positions Cache Update (strictly after COMMIT while holding self._lock)
-                if fill_action == "BUY":
+                if is_canonical_fill:
+                    if fill_action == "SELL" and realized_pnl != 0.0:
+                        st = self._get_or_init_account_daily_locked(fill_account_id)
+                        st["daily_realized_pnl"] = float(st.get("daily_realized_pnl", 0.0)) + realized_pnl
+                    acc_map = self._account_open_positions.setdefault(fill_account_id, {})
+                    if fill_action == "BUY":
+                        acc_map[fill_symbol] = {
+                            "qty": new_qty,
+                            "entry_price": new_entry_price,
+                            "stop_loss": new_stop_loss,
+                            "sector": new_sector,
+                            "product": new_product,
+                            "trade_date": trade_date,
+                        }
+                    elif fill_action == "SELL":
+                        if position_closed:
+                            acc_map.pop(fill_symbol, None)
+                        elif fill_symbol in acc_map:
+                            acc_map[fill_symbol]["qty"] = new_qty
+                        else:
+                            acc_map[fill_symbol] = {
+                                "qty": new_qty,
+                                "entry_price": new_entry_price,
+                                "stop_loss": new_stop_loss,
+                                "sector": new_sector,
+                                "product": new_product,
+                                "trade_date": trade_date,
+                            }
+                elif fill_action == "BUY":
                     self.open_positions[fill_symbol] = {
                         "qty": new_qty,
                         "entry_price": new_entry_price,
@@ -2840,7 +3977,7 @@ class DailyRiskTracker:
         finally:
             conn.close()
 
-    def get_unattributed_realized_losses(self) -> Tuple[int, float]:
+    def get_unattributed_realized_losses(self, account_id: Optional[str] = None) -> Tuple[int, float]:
         """
         Inspects position_fill_applications for any negative realized_pnl whose
         execution-date attribution status is unverified. Positive unattributed P&L
@@ -2850,17 +3987,31 @@ class DailyRiskTracker:
         conn = self._get_connection(timeout=5.0)
         try:
             c = conn.cursor()
-            c.execute("""
-                SELECT COUNT(*), COALESCE(SUM(realized_pnl), 0.0)
-                FROM position_fill_applications
-                WHERE realized_pnl < 0
-                  AND (
-                    pnl_attribution_status IS NULL
-                    OR UPPER(TRIM(pnl_attribution_status)) NOT IN (
-                        'VERIFIED', 'EXECUTION_DATE_VERIFIED', 'VERIFIED_TODAY', 'ATTRIBUTED'
-                    )
-                  )
-            """)
+            if account_id is not None and str(account_id).strip():
+                c.execute("""
+                    SELECT COUNT(*), COALESCE(SUM(realized_pnl), 0.0)
+                    FROM position_fill_applications
+                    WHERE account_id = ?
+                      AND realized_pnl < 0
+                      AND (
+                        pnl_attribution_status IS NULL
+                        OR UPPER(TRIM(pnl_attribution_status)) NOT IN (
+                            'VERIFIED', 'EXECUTION_DATE_VERIFIED', 'VERIFIED_TODAY', 'ATTRIBUTED'
+                        )
+                      )
+                """, (str(account_id).strip(),))
+            else:
+                c.execute("""
+                    SELECT COUNT(*), COALESCE(SUM(realized_pnl), 0.0)
+                    FROM position_fill_applications
+                    WHERE realized_pnl < 0
+                      AND (
+                        pnl_attribution_status IS NULL
+                        OR UPPER(TRIM(pnl_attribution_status)) NOT IN (
+                            'VERIFIED', 'EXECUTION_DATE_VERIFIED', 'VERIFIED_TODAY', 'ATTRIBUTED'
+                        )
+                      )
+                """)
             row = c.fetchone()
             cnt = int(row[0]) if row and row[0] is not None else 0
             total_loss = float(row[1]) if row and row[1] is not None else 0.0
@@ -2988,6 +4139,40 @@ class LiveRiskEngine:
 
     # ── Main Validation Gate ─────────────────────────────────────────────────
 
+    def _resolve_order_account_id(self, raw_account_id: Optional[str]) -> str:
+        """
+        Resolves and validates the canonical account identity for live risk checks.
+        Never falls back to PRIMARY. Rejects mismatched caller-supplied identities
+        when an authenticated Paytm broker instance is active.
+        """
+        broker_acc: Optional[str] = None
+        try:
+            from broker.broker_manager import BrokerManager
+            broker = BrokerManager().get_broker()
+            if broker is not None and getattr(broker, "is_connected", False) is True:
+                raw_exp = getattr(broker, "expected_client_id", None)
+                if isinstance(raw_exp, str) and raw_exp.strip():
+                    exp_clean = DailyRiskTracker.validate_canonical_account_id(f"PAYTM:{raw_exp.strip()}")
+                    broker_acc = exp_clean
+        except Exception:
+            broker_acc = None
+
+        if raw_account_id is not None:
+            acc = DailyRiskTracker.validate_canonical_account_id(raw_account_id)
+            if broker_acc is not None and acc != broker_acc:
+                raise ValueError(
+                    f"Account identity mismatch: request account_id '{acc}' does not match "
+                    f"authenticated broker identity '{broker_acc}'."
+                )
+            return acc
+
+        if broker_acc is not None:
+            return broker_acc
+
+        raise ValueError(
+            "Missing or invalid account_id: canonical authenticated account identity required (PRIMARY fallback disallowed)."
+        )
+
     def validate_order(self, request: OrderRiskRequest) -> RiskCheckResult:
         """
         Full pre-trade risk check. Returns RiskCheckResult.
@@ -2995,6 +4180,15 @@ class LiveRiskEngine:
         """
         reasons: List[str] = []
         warnings: List[str] = []
+
+        try:
+            account_id = self._resolve_order_account_id(getattr(request, "account_id", None))
+        except ValueError as acc_err:
+            return RiskCheckResult(
+                decision=RiskDecision.REJECTED,
+                approved_quantity=0,
+                reasons=[str(acc_err)],
+            )
 
         # Guard: Invalid order price or quantity
         if (
@@ -3011,23 +4205,26 @@ class LiveRiskEngine:
                 reasons=["Invalid order parameters: quantity and price must be finite and greater than zero."],
             )
 
+        snap = self.tracker.get_snapshot(account_id=account_id)
+        account_positions = snap["open_positions"]
+
         # Task 5: Kill Switch — hard stop
-        if self.tracker.kill_switch or self.tracker.has_unresolved_persistence_fault():
+        if snap["kill_switch"] or self.tracker.has_unresolved_persistence_fault():
             return RiskCheckResult(
                 decision=RiskDecision.REJECTED,
                 approved_quantity=0,
                 reasons=["🔴 KILL SWITCH ACTIVE — All live trading halted."],
             )
 
-        if not self.tracker.auto_trading and request.action.upper() == "BUY":
+        if not snap["auto_trading"] and request.action.upper() == "BUY":
             return RiskCheckResult(
                 decision=RiskDecision.REJECTED,
                 approved_quantity=0,
                 reasons=["Auto trading is disabled. Only manual orders allowed after explicit re-enable."],
             )
 
-        # Task 4: Duplicate order protection
-        if self.tracker.is_duplicate(request.symbol, request.action, request.quantity, request.price):
+        # Task 4: Duplicate order protection (account-scoped)
+        if self.tracker.is_duplicate(request.symbol, request.action, request.quantity, request.price, account_id=account_id):
             return RiskCheckResult(
                 decision=RiskDecision.REJECTED,
                 approved_quantity=0,
@@ -3035,18 +4232,20 @@ class LiveRiskEngine:
                           "Previous order still pending."],
             )
 
-        # Already have an open BUY position for the same symbol?
-        if request.action.upper() == "BUY" and request.symbol in self.tracker.open_positions:
+        # Already have an open BUY position for the same symbol in this account?
+        if request.action.upper() == "BUY" and request.symbol in account_positions:
             return RiskCheckResult(
                 decision=RiskDecision.REJECTED,
                 approved_quantity=0,
                 reasons=[f"Repeated BUY blocked: Already have an open long position in {request.symbol}."],
             )
 
-        # Task 4B: Durable pending-order state protection
+        # Task 4B: Durable pending-order state protection (account-scoped)
         try:
             if request.action.upper() == "BUY":
-                active_buy = self.tracker.get_active_pending_order_for_symbol(request.symbol, action="BUY")
+                active_buy = self.tracker.get_active_pending_order_for_symbol(
+                    request.symbol, action="BUY", account_id=account_id
+                )
                 if active_buy:
                     act_id = active_buy.get("order_no") or active_buy.get("order_intent_id")
                     act_status = active_buy.get("status")
@@ -3056,11 +4255,12 @@ class LiveRiskEngine:
                         reasons=[f"Repeated BUY blocked: Active pending order ({act_id}, status={act_status}) already resting for {request.symbol}."],
                     )
             elif request.action.upper() == "SELL":
-                # Check if trying to SELL with no confirmed position
-                confirmed_pos = self.tracker.open_positions.get(request.symbol)
+                confirmed_pos = account_positions.get(request.symbol)
                 confirmed_qty = int(confirmed_pos.get("qty", 0)) if confirmed_pos else 0
                 if confirmed_qty <= 0:
-                    active_buy = self.tracker.get_active_pending_order_for_symbol(request.symbol, action="BUY")
+                    active_buy = self.tracker.get_active_pending_order_for_symbol(
+                        request.symbol, action="BUY", account_id=account_id
+                    )
                     if active_buy:
                         b_id = active_buy.get("order_no") or active_buy.get("order_intent_id")
                         return RiskCheckResult(
@@ -3075,9 +4275,8 @@ class LiveRiskEngine:
                             reasons=[f"SELL blocked: No confirmed position exists for {request.symbol}."],
                         )
                 else:
-                    # Check available quantity against active pending SELL orders
                     active_sells = [
-                        o for o in self.tracker.get_active_pending_orders(request.symbol)
+                        o for o in self.tracker.get_active_pending_orders(request.symbol, account_id=account_id)
                         if o.get("action", "").upper() == "SELL"
                     ]
                     reserved_sell_qty = sum(int(o.get("remaining_qty", 0)) for o in active_sells)
@@ -3099,10 +4298,31 @@ class LiveRiskEngine:
         action_upper = str(request.action or "").strip().upper()
         is_exit_or_reduction = False
         if action_upper == "SELL":
-            confirmed_pos = self.tracker.open_positions.get(request.symbol)
+            confirmed_pos = account_positions.get(request.symbol)
             confirmed_qty = int(confirmed_pos.get("qty", 0)) if confirmed_pos else 0
             if confirmed_qty > 0:
                 is_exit_or_reduction = True
+
+        # Legacy unassigned PRIMARY state check (blocks new entries until reconciled; permits verified exits)
+        if not is_exit_or_reduction:
+            has_legacy, legacy_reason = self.tracker.has_unresolved_legacy_state()
+            if has_legacy:
+                return RiskCheckResult(
+                    decision=RiskDecision.REJECTED,
+                    approved_quantity=0,
+                    reasons=[legacy_reason],
+                )
+
+            # Stage 14: Account-wise Multi-Day Drawdown gate (fail-closed for new entries)
+            dd_ok, dd_code, dd_msg = self.tracker.evaluate_account_drawdown_for_entry(account_id)
+            if not dd_ok:
+                return RiskCheckResult(
+                    decision=RiskDecision.REJECTED,
+                    approved_quantity=0,
+                    reasons=[f"{dd_code}: {dd_msg}"],
+                )
+            if dd_msg:
+                warnings.append(dd_msg)
 
         # Mandatory Entry Stop Loss for new exposure-increasing orders
         if not is_exit_or_reduction:
@@ -3134,8 +4354,7 @@ class LiveRiskEngine:
                     reasons=[f"Invalid SELL Stop Loss ({sl_val}): must be strictly above entry price ({price_val})."],
                 )
 
-        # Task 2: Daily loss limit
-        snap = self.tracker.get_snapshot()
+        # Task 2: Daily loss limit (account-scoped)
         if snap["daily_realized_pnl"] <= -self.config.daily_loss_limit:
             result = RiskCheckResult(
                 decision=RiskDecision.REJECTED,
@@ -3143,7 +4362,7 @@ class LiveRiskEngine:
                 reasons=[f"Daily Loss Limit hit (₹{abs(snap['daily_realized_pnl']):,.0f} / ₹{self.config.daily_loss_limit:,.0f}). "
                           "Trading halted for the day."],
             )
-            episode_id = self.tracker.claim_daily_loss_episode(True, trading_day=snap.get("date"))
+            episode_id = self.tracker.claim_daily_loss_episode(True, trading_day=snap.get("trade_date"), account_id=account_id)
             if episode_id:
                 _publish_risk_alert(
                     signal="DAILY_LOSS_LIMIT",
@@ -3152,12 +4371,12 @@ class LiveRiskEngine:
                     timestamp=datetime.now(IST_TZ).isoformat(),
                 )
             return result
-        self.tracker.claim_daily_loss_episode(False, trading_day=snap.get("date"))
+        self.tracker.claim_daily_loss_episode(False, trading_day=snap.get("trade_date"), account_id=account_id)
 
         # Master Task 14: Fail-closed guard for unattributed negative realized P&L on new entries
         if not is_exit_or_reduction:
             try:
-                unattr_count, unattr_loss = self.tracker.get_unattributed_realized_losses()
+                unattr_count, unattr_loss = self.tracker.get_unattributed_realized_losses(account_id=account_id)
             except Exception as unattr_err:
                 self.logger.error(f"Unattributed realized P&L check failed closed for {request.symbol}: {unattr_err}")
                 return RiskCheckResult(
@@ -3188,7 +4407,7 @@ class LiveRiskEngine:
                 reasons=[f"Max Consecutive Losses reached ({snap['consecutive_losses']}). "
                           "Please review strategy before continuing."],
             )
-            episode_id = self.tracker.claim_consecutive_loss_episode(True, trading_day=snap.get("date"))
+            episode_id = self.tracker.claim_consecutive_loss_episode(True, trading_day=snap.get("trade_date"), account_id=account_id)
             if episode_id:
                 _publish_risk_alert(
                     signal="MAX_CONSECUTIVE_LOSSES",
@@ -3197,7 +4416,7 @@ class LiveRiskEngine:
                     timestamp=datetime.now(IST_TZ).isoformat(),
                 )
             return result
-        self.tracker.claim_consecutive_loss_episode(False, trading_day=snap.get("date"))
+        self.tracker.claim_consecutive_loss_episode(False, trading_day=snap.get("trade_date"), account_id=account_id)
 
         # Task 2: Max open trades
         if request.action.upper() == "BUY" and snap["open_trade_count"] >= self.config.max_open_trades:
@@ -3269,8 +4488,8 @@ class LiveRiskEngine:
                 position_size_data=size_data,
             )
 
-        # Task 3: Sector exposure check
-        sector_exp = self.tracker.sector_exposure(request.sector) + trade_val
+        # Task 3: Sector exposure check (account-scoped)
+        sector_exp = self.tracker.sector_exposure(request.sector, account_id=account_id) + trade_val
         sector_limit = self.config.capital * (self.config.sector_exposure_limit_pct / 100.0)
         if sector_exp > sector_limit:
             reasons.append(
@@ -3322,7 +4541,7 @@ class LiveRiskEngine:
             yield
 
     @contextmanager
-    def protective_exit_dispatch_guard(self, lock_token: str, symbol: str, quantity: int):
+    def protective_exit_dispatch_guard(self, lock_token: str, symbol: str, quantity: int, account_id: Optional[str] = None):
         """Context manager delegating to tracker.protective_exit_dispatch_guard."""
         with self.tracker.protective_exit_dispatch_guard(lock_token, symbol, quantity):
             yield
@@ -3363,7 +4582,16 @@ class LiveRiskEngine:
                 ],
             )
 
-        if self.tracker.is_duplicate(sym_clean, action_upper, request.quantity, request.price):
+        try:
+            account_id = self._resolve_order_account_id(getattr(request, "account_id", None))
+        except ValueError as acc_err:
+            return RiskCheckResult(
+                decision=RiskDecision.REJECTED,
+                approved_quantity=0,
+                reasons=[str(acc_err)],
+            )
+
+        if self.tracker.is_duplicate(sym_clean, action_upper, request.quantity, request.price, account_id=account_id):
             return RiskCheckResult(
                 decision=RiskDecision.REJECTED,
                 approved_quantity=0,
@@ -3371,9 +4599,9 @@ class LiveRiskEngine:
             )
 
         try:
-            with self.tracker._lock:
-                confirmed_pos = self.tracker.open_positions.get(sym_clean)
-                confirmed_qty = int(confirmed_pos.get("qty", 0)) if confirmed_pos else 0
+            acc_positions = self.tracker.get_account_open_positions(account_id)
+            confirmed_pos = acc_positions.get(sym_clean)
+            confirmed_qty = int(confirmed_pos.get("qty", 0)) if confirmed_pos else 0
             if confirmed_qty <= 0:
                 return RiskCheckResult(
                     decision=RiskDecision.REJECTED,
@@ -3382,7 +4610,7 @@ class LiveRiskEngine:
                 )
 
             active_sells = [
-                o for o in self.tracker.get_active_pending_orders(sym_clean)
+                o for o in self.tracker.get_active_pending_orders(sym_clean, account_id=account_id)
                 if str(o.get("action", "")).upper() == "SELL"
             ]
             reserved_sell_qty = sum(int(o.get("remaining_qty", 0)) for o in active_sells)

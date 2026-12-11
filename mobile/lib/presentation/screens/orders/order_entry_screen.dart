@@ -4,15 +4,17 @@ import '../../../data/repositories/order_repository.dart';
 
 class OrderEntryScreen extends StatefulWidget {
   final ScanResultModel? scanResult;
+  final OrderRepository? orderRepository;
 
-  const OrderEntryScreen({super.key, this.scanResult});
+  const OrderEntryScreen({super.key, this.scanResult, this.orderRepository});
 
   @override
   State<OrderEntryScreen> createState() => _OrderEntryScreenState();
 }
 
 class _OrderEntryScreenState extends State<OrderEntryScreen> {
-  final OrderRepository _orderRepo = OrderRepository();
+  late final OrderRepository _orderRepo =
+      widget.orderRepository ?? OrderRepository();
   final TextEditingController _symbolController = TextEditingController();
   final TextEditingController _qtyController = TextEditingController(
     text: '25',
@@ -35,13 +37,23 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
   void initState() {
     super.initState();
     if (widget.scanResult != null) {
-      _symbolController.text = widget.scanResult!.symbol;
-      _side = widget.scanResult!.signal.toUpperCase().contains('BUY')
-          ? 'BUY'
-          : 'SELL';
-      _priceController.text = widget.scanResult!.price.toStringAsFixed(2);
-      _slController.text = widget.scanResult!.stopLoss.toStringAsFixed(2);
-      _targetController.text = widget.scanResult!.target1.toStringAsFixed(2);
+      final scan = widget.scanResult!;
+      _symbolController.text = scan.symbol;
+      final sigUpper = scan.signal?.trim().toUpperCase() ?? '';
+      if (sigUpper.contains('SELL')) {
+        _side = 'SELL';
+      } else if (sigUpper.contains('BUY')) {
+        _side = 'BUY';
+      }
+      _priceController.text = scan.price != null
+          ? scan.price!.toStringAsFixed(2)
+          : '';
+      _slController.text = scan.stopLoss != null
+          ? scan.stopLoss!.toStringAsFixed(2)
+          : '';
+      _targetController.text = scan.target1 != null
+          ? scan.target1!.toStringAsFixed(2)
+          : '';
     } else {
       _symbolController.text = 'DIVISLAB';
       _priceController.text = '4850.00';
@@ -60,10 +72,54 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
     super.dispose();
   }
 
+  ({bool valid, double? stopLoss, String? error}) _validateStopLoss() {
+    final raw = _slController.text.trim();
+    final parsed = raw.isEmpty ? null : double.tryParse(raw);
+
+    if (_side == 'BUY') {
+      if (raw.isEmpty || parsed == null || !parsed.isFinite || parsed <= 0) {
+        return (
+          valid: false,
+          stopLoss: null,
+          error: 'Invalid Stop Loss: BUY orders require a finite positive Stop Loss.',
+        );
+      }
+      return (valid: true, stopLoss: parsed, error: null);
+    }
+
+    // SELL: allow empty for legitimate exit/closing orders; reject malformed/negative/non-finite
+    if (raw.isEmpty) {
+      return (valid: true, stopLoss: null, error: null);
+    }
+    if (parsed == null || !parsed.isFinite || parsed < 0) {
+      return (
+        valid: false,
+        stopLoss: null,
+        error: 'Invalid Stop Loss: must be a finite non-negative number.',
+      );
+    }
+    return (valid: true, stopLoss: parsed, error: null);
+  }
+
+  void _showValidationError(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: Colors.redAccent,
+      ),
+    );
+  }
+
   void _showOrderConfirmation() {
+    final slCheck = _validateStopLoss();
+    if (!slCheck.valid) {
+      _showValidationError(slCheck.error!);
+      return;
+    }
+
     final qty = int.tryParse(_qtyController.text) ?? 1;
     final price = double.tryParse(_priceController.text) ?? 0.0;
-    final sl = double.tryParse(_slController.text) ?? 0.0;
+    final sl = slCheck.stopLoss ?? 0.0;
     final target = double.tryParse(_targetController.text) ?? 0.0;
     final margin = price * qty * 0.20; // 20% Margin
     final risk = (price - sl).abs() * qty;
@@ -157,11 +213,16 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
   }
 
   Future<void> _executeOrder() async {
+    final slCheck = _validateStopLoss();
+    if (!slCheck.valid) {
+      _showValidationError(slCheck.error!);
+      return;
+    }
+
     setState(() => _isExecuting = true);
     try {
       final qty = int.tryParse(_qtyController.text) ?? 1;
       final price = double.tryParse(_priceController.text) ?? 0.0;
-      final sl = double.tryParse(_slController.text) ?? 0.0;
 
       final res = await _orderRepo.executeOrder(
         symbol: _symbolController.text,
@@ -169,7 +230,7 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
         quantity: qty,
         orderType: _orderType,
         price: price,
-        triggerPrice: sl,
+        stopLoss: slCheck.stopLoss,
       );
 
       if (mounted) {

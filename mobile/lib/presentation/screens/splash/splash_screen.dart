@@ -1,29 +1,77 @@
 import 'package:flutter/material.dart';
+import '../../../core/auth/trading_auth_manager.dart';
+import '../../../core/network/network_manager.dart';
 import '../../navigation/main_navigation.dart';
+import '../auth/login_screen.dart';
 
 class SplashScreen extends StatefulWidget {
-  const SplashScreen({super.key});
+  final NetworkManager? networkManager;
+  final TradingAuthManager? authManager;
+  final Duration? splashDelay;
+  final Widget? homeDestination;
+  final Widget? loginDestination;
+
+  const SplashScreen({
+    super.key,
+    this.networkManager,
+    this.authManager,
+    this.splashDelay,
+    this.homeDestination,
+    this.loginDestination,
+  });
 
   @override
   State<SplashScreen> createState() => _SplashScreenState();
 }
 
 class _SplashScreenState extends State<SplashScreen> {
+  bool _hasNavigated = false;
+
   @override
   void initState() {
     super.initState();
-    _navigateToHome();
+    _initializeAndNavigate();
   }
 
-  Future<void> _navigateToHome() async {
-    // Splash screen should be minimal (2-3 seconds maximum)
-    await Future.delayed(const Duration(seconds: 2));
-    if (!mounted) return;
+  Future<void> _initializeAndNavigate() async {
+    final delay = widget.splashDelay ?? const Duration(seconds: 2);
+    if (delay > Duration.zero) {
+      await Future.delayed(delay);
+    }
 
-    Navigator.pushReplacement(
-      context,
-      MaterialPageRoute(builder: (context) => const MainNavigation()),
-    );
+    if (!mounted || _hasNavigated) return;
+
+    final netManager = widget.networkManager ?? NetworkManager.instance;
+    bool hasValidTradingKey = false;
+
+    try {
+      await netManager.reloadTradingKey(authManager: widget.authManager);
+      hasValidTradingKey = netManager.hasCachedTradingKey;
+    } catch (_) {
+      hasValidTradingKey = false;
+    }
+
+    if (!mounted || _hasNavigated) return;
+    _hasNavigated = true;
+
+    if (hasValidTradingKey) {
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(
+          builder: (context) => widget.homeDestination ?? const MainNavigation(),
+        ),
+      );
+    } else {
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(
+          builder: (context) => widget.loginDestination ?? LoginScreen(
+            authManager: widget.authManager,
+            networkManager: widget.networkManager,
+          ),
+        ),
+      );
+    }
   }
 
   @override

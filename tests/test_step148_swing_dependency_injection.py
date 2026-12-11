@@ -395,6 +395,102 @@ class TestStep148SwingDependencyInjection(unittest.TestCase):
             self.assertIn("total_scanned", output)
             self.assertIn("qualified_results", output)
 
+    def test_15_forwards_exact_self_config_to_market_data_manager(self):
+        """15. SwingScannerService forwards its exact self.config object into MarketDataManager."""
+        service = SwingScannerService()
+        mock_stocks = [{"symbol": "RELIANCE.NS", "sector": "Energy", "company_name": "Reliance"}]
+        mock_scanner = _make_mock_scanner()
+
+        with patch("application.swing_scanner_service.get_nifty200_symbols", return_value=mock_stocks), \
+             patch("application.swing_scanner_service.MarketDataManager") as mock_mgr_cls, \
+             patch("application.swing_scanner_service.ScannerEngine", return_value=mock_scanner):
+            mock_mgr_inst = MagicMock(spec=MarketDataManager)
+            mock_mgr_inst.market_provider = "angel"
+            mock_mgr_inst.paytm = None
+            mock_mgr_inst.angel = MagicMock()
+            mock_mgr_inst.angel.stats = {"total_requests": 0, "success": 0, "failure": 0, "rate_limit_hits": 0, "cache_hits": 0, "cache_misses": 0}
+            mock_mgr_inst.ohlcv_provenance_by_key = {}
+            mock_mgr_cls.return_value = mock_mgr_inst
+
+            service.execute_swing_scan()
+            mock_mgr_cls.assert_called_once_with(config=service.config)
+
+    def test_16_angel_provider_statistics_and_daily_weekly_provenance(self):
+        """16. Angel telemetry reports daily/weekly provenance, empty no-data, verified_open=False, and zero false fallback."""
+        service = SwingScannerService()
+        mock_stocks = [{"symbol": "RELIANCE.NS", "sector": "Energy", "company_name": "Reliance"}]
+        mock_scanner = _make_mock_scanner()
+
+        injected_mgr = MagicMock(spec=MarketDataManager)
+        injected_mgr.market_provider = "angel"
+        injected_mgr.yahoo = MagicMock()
+        injected_mgr.yahoo.stats = {"total_requests": 0, "success": 0, "failure": 0, "timeout": 0, "cache_hits": 0, "cache_misses": 0, "total_latency_ms": 0.0, "average_latency_ms": 0.0}
+        injected_mgr.paytm = None
+        injected_mgr.angel = MagicMock()
+        injected_mgr.angel.stats = {"total_requests": 2, "success": 1, "failure": 1, "rate_limit_hits": 0, "cache_hits": 0, "cache_misses": 0}
+        injected_mgr.ohlcv_provenance_by_key = {
+            ("RELIANCE.NS", "1d"): {
+                "symbol": "RELIANCE.NS",
+                "canonical_symbol": "RELIANCE.NS",
+                "interval": "1d",
+                "provider": "AngelOne",
+                "fallback_used": False,
+                "candle_count": 35,
+                "newest_candle_timestamp": "2026-12-09T00:00:00",
+                "candle_timestamp_type": None,
+            },
+            ("RELIANCE.NS", "1wk"): {
+                "symbol": "RELIANCE.NS",
+                "canonical_symbol": "RELIANCE.NS",
+                "interval": "1wk",
+                "provider": "AngelOne",
+                "fallback_used": False,
+                "candle_count": 0,
+                "newest_candle_timestamp": None,
+                "candle_timestamp_type": None,
+            },
+        }
+
+        with patch("application.swing_scanner_service.get_nifty200_symbols", return_value=mock_stocks), \
+             patch("application.swing_scanner_service.ScannerEngine", return_value=mock_scanner):
+            output = service.execute_swing_scan(market_data_manager=injected_mgr)
+
+        stats = output["provider_statistics"]
+        self.assertEqual(stats["active_provider"], "angel")
+        self.assertEqual(stats["paytm"]["fallback_count"], 0)
+        angel = stats["angel"]
+        self.assertEqual(angel["fallback_count"], 0)
+        self.assertEqual(angel["provenance_count"], 2)
+        self.assertEqual(angel["daily_count"], 1)
+        self.assertEqual(angel["weekly_count"], 1)
+        self.assertEqual(angel["empty_count"], 1)
+        self.assertFalse(angel["verified_open"])
+        self.assertEqual(angel["provenance"]["RELIANCE.NS:1d"]["status"], "OK")
+        self.assertFalse(angel["provenance"]["RELIANCE.NS:1d"]["verified_open"])
+        self.assertEqual(angel["provenance"]["RELIANCE.NS:1wk"]["status"], "NO_DATA")
+
+    def test_17_paytm_missing_fallback_count_preserved_for_non_angel_mode(self):
+        """17. Existing Paytm/Yahoo fallback_count semantics remain unchanged when market_provider is not angel."""
+        service = SwingScannerService()
+        mock_stocks = [{"symbol": "TCS.NS", "sector": "IT", "company_name": "TCS"}]
+        mock_scanner = _make_mock_scanner()
+
+        injected_mgr = MagicMock(spec=MarketDataManager)
+        injected_mgr.market_provider = "paytm"
+        injected_mgr.yahoo = MagicMock()
+        injected_mgr.yahoo.stats = {"total_requests": 1, "success": 1, "failure": 0, "timeout": 0, "cache_hits": 0, "cache_misses": 0, "total_latency_ms": 10.0, "average_latency_ms": 10.0}
+        injected_mgr.paytm = None
+        injected_mgr.angel = None
+        injected_mgr.ohlcv_provenance_by_key = {}
+
+        with patch("application.swing_scanner_service.get_nifty200_symbols", return_value=mock_stocks), \
+             patch("application.swing_scanner_service.ScannerEngine", return_value=mock_scanner):
+            output = service.execute_swing_scan(market_data_manager=injected_mgr)
+
+        stats = output["provider_statistics"]
+        self.assertEqual(stats["active_provider"], "paytm")
+        self.assertEqual(stats["paytm"]["fallback_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

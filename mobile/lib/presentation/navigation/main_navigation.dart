@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import '../../core/auth/trading_auth_manager.dart';
 import '../../core/network/api_config.dart';
+import '../../core/network/websocket_manager.dart';
 import '../screens/dashboard/dashboard_screen.dart';
 import '../screens/market/market_intelligence_screen.dart';
 import '../screens/macro/global_macro_screen.dart';
@@ -55,6 +57,7 @@ class _MainNavigationState extends State<MainNavigation>
   static const Color _textSecondary = Color(0xFF8B949E);
 
   int _currentIndex = 0;
+  bool _isResumingWebSocket = false;
 
   late final List<Widget> _screens = [
     DashboardScreen(onNavigate: _navigateTo), // Index 0: Home
@@ -86,6 +89,43 @@ class _MainNavigationState extends State<MainNavigation>
       'App initialized and listening to lifecycle events.',
     );
     _checkForUpdates();
+    _connectAuthenticatedWebSocket();
+  }
+
+  Future<void> _connectAuthenticatedWebSocket() async {
+    final hasKey = await TradingAuthManager.instance.hasTradingKey();
+    if (!mounted || !hasKey) {
+      return;
+    }
+    final ws = WebSocketManager.instance;
+    if (ws.connectionState == WebSocketConnectionState.connected ||
+        ws.connectionState == WebSocketConnectionState.connecting) {
+      return;
+    }
+    ws.connect();
+  }
+
+  Future<void> _reconnectAuthenticatedWebSocketOnResume() async {
+    if (_isResumingWebSocket) {
+      return;
+    }
+    final ws = WebSocketManager.instance;
+    if (ws.connectionState != WebSocketConnectionState.reconnecting) {
+      return;
+    }
+    _isResumingWebSocket = true;
+    try {
+      final hasKey = await TradingAuthManager.instance.hasTradingKey();
+      if (!mounted || !hasKey) {
+        return;
+      }
+      if (ws.connectionState != WebSocketConnectionState.reconnecting) {
+        return;
+      }
+      ws.connect();
+    } finally {
+      _isResumingWebSocket = false;
+    }
   }
 
   Future<void> _checkForUpdates() async {
@@ -109,6 +149,7 @@ class _MainNavigationState extends State<MainNavigation>
         'INFO',
         'App resumed from background. Validating connectivity.',
       );
+      _reconnectAuthenticatedWebSocketOnResume();
     } else if (state == AppLifecycleState.paused) {
       ApiConfig.logProductionEvent('INFO', 'App paused into background.');
     }

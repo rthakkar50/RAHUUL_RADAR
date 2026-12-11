@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import time
 import logging
 import threading
@@ -64,8 +65,57 @@ class MarketBroadcaster:
                         pass
             cls._instance = None
 
-    def __init__(self, ingress_queue_size: int = DEFAULT_INGRESS_QUEUE_SIZE):
+    _ANGEL_PREFIX_TO_TYPE: Dict[str, int] = {
+        "NSE": 1,
+        "NSE_CM": 1,
+        "NFO": 2,
+        "NSE_FO": 2,
+        "BSE": 3,
+        "BSE_CM": 3,
+        "BFO": 4,
+        "BSE_FO": 4,
+        "MCX": 5,
+        "MCX_FO": 5,
+        "NCX": 7,
+        "NCX_FO": 7,
+        "CDS": 13,
+        "CDE_FO": 13,
+    }
+    _ANGEL_TYPE_TO_CANON_PREFIX: Dict[int, str] = {
+        1: "NSE_CM",
+        2: "NSE_FO",
+        3: "BSE_CM",
+        4: "BSE_FO",
+        5: "MCX_FO",
+        7: "NCX_FO",
+        13: "CDE_FO",
+    }
+    _ANGEL_TYPE_TO_SHORT_PREFIX: Dict[int, str] = {
+        1: "NSE",
+        2: "NFO",
+        3: "BSE",
+        4: "BFO",
+        5: "MCX",
+        7: "NCX",
+        13: "CDS",
+    }
+
+    def __init__(
+        self,
+        ingress_queue_size: int = DEFAULT_INGRESS_QUEUE_SIZE,
+        market_provider: Optional[str] = None,
+        angel_ws: Optional[Any] = None,
+        angel_symbol_resolver: Optional[Callable[[str], Any]] = None,
+    ):
         self._ingress_queue_size = ingress_queue_size
+        self._explicit_market_provider: Optional[str] = (
+            market_provider.strip().lower() if isinstance(market_provider, str) and market_provider.strip() else None
+        )
+        self._angel_ws: Optional[Any] = angel_ws
+        self._angel_symbol_resolver: Optional[Callable[[str], Any]] = angel_symbol_resolver
+        self._is_angel_callback_registered: bool = False
+        self._angel_connect_task: Optional[asyncio.Task] = None
+        self._last_angel_error: Optional[str] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._worker_task: Optional[asyncio.Task] = None
         self._running: bool = False
@@ -128,29 +178,43 @@ class MarketBroadcaster:
             self._running = True
             self._worker_task = target_loop.create_task(self._broadcast_worker())
 
-            # Register callback with PaytmLiveBroadcast (idempotent, single connection)
-            if not self._is_callback_registered:
-                try:
-                    from market.paytm_websocket import PaytmLiveBroadcast
-                    pb = PaytmLiveBroadcast.get_instance()
-                    pb.add_callback(self.on_broker_tick)
-                    self._is_callback_registered = True
-                    logger.info("MarketBroadcaster registered callback with PaytmLiveBroadcast.")
-                except Exception as e:
-                    logger.warning(f"Could not register callback with PaytmLiveBroadcast: {e}")
+            if self._is_angel_mode():
+                angel_ws = self._get_or_create_angel_ws()
+                if angel_ws is not None and not self._is_angel_callback_registered:
+                    try:
+                        angel_ws.add_callback(self.on_broker_tick)
+                        self._is_angel_callback_registered = True
+                        logger.info("MarketBroadcaster registered callback with AngelLiveBroadcast.")
+                    except Exception as e:
+                        self._last_angel_error = str(e)
+                        logger.warning(f"Could not register callback with AngelLiveBroadcast: {e}")
+            else:
+                # Register callback with PaytmLiveBroadcast (idempotent, single connection)
+                if not self._is_callback_registered:
+                    try:
+                        from market.paytm_websocket import PaytmLiveBroadcast
+                        pb = PaytmLiveBroadcast.get_instance()
+                        pb.add_callback(self.on_broker_tick)
+                        self._is_callback_registered = True
+                        logger.info("MarketBroadcaster registered callback with PaytmLiveBroadcast.")
+                    except Exception as e:
+                        logger.warning(f"Could not register callback with PaytmLiveBroadcast: {e}")
 
-            # Register callback with DhanLiveBroadcast (idempotent, single connection)
-            if not self._is_dhan_callback_registered:
-                try:
-                    from market.dhan_websocket import DhanLiveBroadcast
-                    db = DhanLiveBroadcast.get_instance()
-                    db.add_callback(self.on_broker_tick)
-                    self._is_dhan_callback_registered = True
-                    logger.info("MarketBroadcaster registered callback with DhanLiveBroadcast.")
-                except Exception as e:
-                    logger.warning(f"Could not register callback with DhanLiveBroadcast: {e}")
+                # Register callback with DhanLiveBroadcast (idempotent, single connection)
+                if not self._is_dhan_callback_registered:
+                    try:
+                        from market.dhan_websocket import DhanLiveBroadcast
+                        db = DhanLiveBroadcast.get_instance()
+                        db.add_callback(self.on_broker_tick)
+                        self._is_dhan_callback_registered = True
+                        logger.info("MarketBroadcaster registered callback with DhanLiveBroadcast.")
+                    except Exception as e:
+                        logger.warning(f"Could not register callback with DhanLiveBroadcast: {e}")
 
-        self._ensure_upstream_connected()
+        if self._is_angel_mode():
+            self._ensure_angel_upstream_connected()
+        else:
+            self._ensure_upstream_connected()
 
     async def stop(self) -> None:
         """
@@ -160,6 +224,16 @@ class MarketBroadcaster:
             self._running = False
             worker_task = self._worker_task
             self._worker_task = None
+            angel_connect_task = self._angel_connect_task
+            self._angel_connect_task = None
+            angel_ws = self._angel_ws if self._is_angel_callback_registered else None
+            if angel_ws is not None:
+                try:
+                    angel_ws.remove_callback(self.on_broker_tick)
+                    self._is_angel_callback_registered = False
+                    logger.info("MarketBroadcaster unregistered callback from AngelLiveBroadcast.")
+                except Exception as e:
+                    logger.warning(f"Could not remove callback from AngelLiveBroadcast: {e}")
             if self._is_callback_registered:
                 try:
                     from market.paytm_websocket import PaytmLiveBroadcast
@@ -181,6 +255,19 @@ class MarketBroadcaster:
                 except Exception as e:
                     logger.warning(f"Could not remove callback from DhanLiveBroadcast: {e}")
 
+        if angel_connect_task and not angel_connect_task.done():
+            angel_connect_task.cancel()
+            try:
+                await angel_connect_task
+            except asyncio.CancelledError:
+                pass
+
+        if angel_ws is not None:
+            try:
+                await angel_ws.disconnect()
+            except Exception as e:
+                logger.warning(f"Error disconnecting AngelLiveBroadcast: {e}")
+
         if worker_task and not worker_task.done():
             worker_task.cancel()
             try:
@@ -199,6 +286,184 @@ class MarketBroadcaster:
             self._worker_task.cancel()
             self._worker_task = None
         self._ingress_queue = None
+
+    def _is_angel_mode(self) -> bool:
+        if self._explicit_market_provider is not None:
+            return self._explicit_market_provider == "angel"
+        return os.environ.get("MARKET_PROVIDER", "paytm").strip().lower() == "angel"
+
+    def _get_or_create_angel_ws(self) -> Optional[Any]:
+        if self._angel_ws is not None:
+            return self._angel_ws
+        try:
+            from market.angel_websocket import AngelLiveBroadcast
+            from market.angel_auth_manager import AngelAuthManager
+
+            def _headers_provider() -> Dict[str, str]:
+                auth_mgr = AngelAuthManager.get_instance()
+                hdrs = auth_mgr.get_auth_headers()
+                creds = auth_mgr.load_credentials()
+                return {
+                    "Authorization": hdrs.get("Authorization", ""),
+                    "x-api-key": hdrs.get("X-PrivateKey", ""),
+                    "x-client-code": str(creds.get("client_code") or ""),
+                    "x-feed-token": str(auth_mgr.feed_token or ""),
+                }
+
+            def _refresh_cb() -> bool:
+                return AngelAuthManager.get_instance().refresh_tokens()
+
+            self._angel_ws = AngelLiveBroadcast(
+                headers_provider=_headers_provider,
+                refresh_callback=_refresh_cb,
+            )
+            return self._angel_ws
+        except Exception as e:
+            self._last_angel_error = str(e)
+            logger.warning(f"MarketBroadcaster: Could not construct AngelLiveBroadcast: {e}")
+            return None
+
+    def _ensure_angel_upstream_connected(self) -> bool:
+        with self._lock:
+            if not self._running or not self._is_angel_mode():
+                return False
+            loop = self._loop
+            if loop is None or loop.is_closed():
+                return False
+            if self._angel_connect_task is not None and not self._angel_connect_task.done():
+                return False
+            angel_ws = self._get_or_create_angel_ws()
+            if angel_ws is None or angel_ws.is_connected():
+                return False
+            self._angel_connect_task = loop.create_task(self._connect_angel_ws_async(angel_ws))
+            return True
+
+    async def _connect_angel_ws_async(self, angel_ws: Any) -> None:
+        try:
+            ok = await angel_ws.connect()
+            if not ok:
+                self._last_angel_error = getattr(angel_ws, "last_error", "AngelLiveBroadcast connection failed.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self._last_angel_error = str(e)
+            logger.warning(f"MarketBroadcaster: AngelLiveBroadcast connect error: {e}")
+
+    @classmethod
+    def _angel_sec_id_to_exchange_token(cls, sec_id: str) -> Tuple[int, str]:
+        s = str(sec_id or "").strip().upper()
+        if not s:
+            raise ValueError("Empty Angel security identifier.")
+        if ":" in s:
+            prefix, tok = s.split(":", 1)
+            prefix = prefix.strip()
+            tok = tok.strip()
+            exch_type = cls._ANGEL_PREFIX_TO_TYPE.get(prefix)
+            if exch_type is None:
+                raise ValueError(f"Unsupported Angel exchange segment: {prefix}")
+            if not tok or not tok.isdigit():
+                raise ValueError(f"Invalid Angel token for {prefix}: {tok!r}")
+            return exch_type, tok
+        if s.isdigit():
+            return 1, s
+        raise ValueError(f"Ambiguous or invalid Angel security identifier: {s!r}")
+
+    def _resolve_angel_security_id(self, clean: str) -> str:
+        """
+        Resolves Angel symbols/tokens strictly without touching PaytmMoneyProvider or Dhan.
+        Fails closed (returns '') for unknown or unsupported exchange segments.
+        """
+        if not clean:
+            return ""
+        if clean in ("*", "GLOBAL", "MARKET", "SYSTEM"):
+            return clean
+        if clean.isdigit():
+            return clean
+        if ":" in clean:
+            prefix, tok = clean.split(":", 1)
+            prefix = prefix.strip().upper()
+            tok = tok.strip()
+            exch_type = self._ANGEL_PREFIX_TO_TYPE.get(prefix)
+            if exch_type is None or not tok or not tok.isdigit():
+                self._last_angel_error = f"Unsupported or invalid Angel identifier: {clean}"
+                return ""
+            canon_prefix = self._ANGEL_TYPE_TO_CANON_PREFIX[exch_type]
+            return tok if exch_type == 1 else f"{canon_prefix}:{tok}"
+
+        if self._angel_symbol_resolver is not None:
+            try:
+                resolved = self._angel_symbol_resolver(clean)
+            except Exception as e:
+                self._last_angel_error = f"Angel resolver error for '{clean}': {e}"
+                return ""
+            if isinstance(resolved, dict):
+                exch_seg = str(resolved.get("exch_seg") or "").strip().upper()
+                tok = str(resolved.get("token") or "").strip()
+                exch_type = self._ANGEL_PREFIX_TO_TYPE.get(exch_seg)
+                if exch_type is None or not tok or not tok.isdigit():
+                    self._last_angel_error = f"Unsupported Angel resolved metadata for '{clean}'"
+                    return ""
+                canon_prefix = self._ANGEL_TYPE_TO_CANON_PREFIX[exch_type]
+                canon_id = tok if exch_type == 1 else f"{canon_prefix}:{tok}"
+                with self._lock:
+                    self._symbol_to_sec_id[clean] = canon_id
+                    self._sec_id_to_symbols.setdefault(canon_id, set()).add(clean)
+                return canon_id
+            if isinstance(resolved, str) and resolved.strip():
+                r_clean = resolved.strip().upper()
+                try:
+                    exch_type, tok = self._angel_sec_id_to_exchange_token(r_clean)
+                except ValueError as e:
+                    self._last_angel_error = str(e)
+                    return ""
+                canon_prefix = self._ANGEL_TYPE_TO_CANON_PREFIX[exch_type]
+                canon_id = tok if exch_type == 1 else f"{canon_prefix}:{tok}"
+                with self._lock:
+                    self._symbol_to_sec_id[clean] = canon_id
+                    self._sec_id_to_symbols.setdefault(canon_id, set()).add(clean)
+                return canon_id
+
+        self._last_angel_error = f"Unresolved Angel symbol '{clean}' (no Paytm fallback)."
+        return ""
+
+    async def _call_angel_upstream_subscribe(self, sec_ids: List[str]) -> None:
+        angel_ws = self._get_or_create_angel_ws()
+        if angel_ws is None:
+            return
+        by_exch: Dict[int, List[str]] = {}
+        for sid in sec_ids:
+            try:
+                exch, tok = self._angel_sec_id_to_exchange_token(sid)
+            except ValueError as e:
+                self._last_angel_error = str(e)
+                logger.warning(f"MarketBroadcaster: Rejected invalid Angel subscription '{sid}': {e}")
+                continue
+            by_exch.setdefault(exch, []).append(tok)
+        for exch, toks in by_exch.items():
+            try:
+                await angel_ws.subscribe("market_broadcaster", exch, toks, mode=1)
+            except Exception as e:
+                self._last_angel_error = str(e)
+                logger.warning(f"MarketBroadcaster: Angel subscribe failed ({exch}): {e}")
+
+    async def _call_angel_upstream_unsubscribe(self, sec_ids: List[str]) -> None:
+        angel_ws = self._angel_ws
+        if angel_ws is None:
+            return
+        by_exch: Dict[int, List[str]] = {}
+        for sid in sec_ids:
+            try:
+                exch, tok = self._angel_sec_id_to_exchange_token(sid)
+            except ValueError as e:
+                self._last_angel_error = str(e)
+                continue
+            by_exch.setdefault(exch, []).append(tok)
+        for exch, toks in by_exch.items():
+            try:
+                await angel_ws.unsubscribe("market_broadcaster", exch, toks, mode=1)
+            except Exception as e:
+                self._last_angel_error = str(e)
+                logger.warning(f"MarketBroadcaster: Angel unsubscribe failed ({exch}): {e}")
 
     # ── Cold-Start Paytm Broker Connection (Single-Flight) ───────────────────
 
@@ -585,6 +850,79 @@ class MarketBroadcaster:
                 self._ticks_dispatched += 1
             return
 
+        # Handle Angel One Normalized Market Ticks
+        if isinstance(tick_data, dict) and tick_data.get("provider") == "angel":
+            token = str(tick_data.get("symbol_token") or "").strip()
+            raw_ltp = tick_data.get("ltp")
+            if not token or isinstance(raw_ltp, bool) or not isinstance(raw_ltp, (int, float)):
+                return
+            ltp_val = float(raw_ltp)
+            if not math.isfinite(ltp_val) or ltp_val <= 0.0:
+                return
+            exch_type = tick_data.get("exchange_type", 1)
+            canon_prefix = self._ANGEL_TYPE_TO_CANON_PREFIX.get(exch_type)
+            if canon_prefix is None:
+                return
+            short_prefix = self._ANGEL_TYPE_TO_SHORT_PREFIX[exch_type]
+            sec_id = token if exch_type == 1 else f"{canon_prefix}:{token}"
+            with self._lock:
+                if not self._clients:
+                    return
+                mapped_symbols = set(self._sec_id_to_symbols.get(sec_id, ()))
+                matching_topics: Set[str] = {
+                    f"{canon_prefix}:{token}",
+                    f"{short_prefix}:{token}",
+                    f"ticker:{canon_prefix}:{token}",
+                    f"ticker:{short_prefix}:{token}",
+                    "*",
+                    "global",
+                    "market",
+                    "GLOBAL",
+                    "MARKET",
+                }
+                if exch_type == 1:
+                    matching_topics.add(token)
+                    matching_topics.add(f"ticker:{token}")
+                for sym in sorted(mapped_symbols):
+                    matching_topics.add(sym)
+                    matching_topics.add(f"ticker:{sym}")
+                target_clients: Set[str] = set()
+                for topic in matching_topics:
+                    subs = self._topic_subscribers.get(topic)
+                    if subs:
+                        target_clients.update(subs)
+                if not target_clients:
+                    return
+                client_queues = [
+                    (cid, self._clients[cid])
+                    for cid in target_clients
+                    if cid in self._clients
+                ]
+            exch_ts = tick_data.get("exchange_timestamp")
+            recv_ts = tick_data.get("received_at")
+            exch_ts_val = exch_ts.isoformat() if hasattr(exch_ts, "isoformat") else exch_ts
+            recv_ts_val = recv_ts.isoformat() if hasattr(recv_ts, "isoformat") else (recv_ts or now_iso)
+            event = {
+                "topic": sorted(mapped_symbols)[0] if mapped_symbols else sec_id,
+                "event_type": "tick",
+                "provider": "angel",
+                "security_id": sec_id,
+                "symbol_token": token,
+                "exchange_type": exch_type,
+                "subscription_mode": tick_data.get("subscription_mode", 1),
+                "sequence_number": tick_data.get("sequence_number"),
+                "ltp": ltp_val,
+                "volume": tick_data.get("volume"),
+                "exchange_timestamp": exch_ts_val,
+                "received_at": recv_ts_val,
+                "timestamp": recv_ts_val,
+            }
+            for cid, q in client_queues:
+                self._push_to_client_queue(cid, q, event)
+            with self._lock:
+                self._ticks_dispatched += 1
+            return
+
         # Handle Market Ticks from PaytmLiveBroadcast
         items = tick_data.get("data", [])
         if not isinstance(items, list):
@@ -765,7 +1103,10 @@ class MarketBroadcaster:
                 self._client_topic_sec_ids.pop(client_id, None)
 
         if upstream_to_unsub:
-            self._call_upstream_unsubscribe(upstream_to_unsub)
+            if self._is_angel_mode():
+                await self._call_angel_upstream_unsubscribe(upstream_to_unsub)
+            else:
+                self._call_upstream_unsubscribe(upstream_to_unsub)
 
         with self._lock:
             active_count = len(self._clients)
@@ -807,13 +1148,15 @@ class MarketBroadcaster:
             client_sec_map = self._client_topic_sec_ids.setdefault(client_id, {})
 
             for topic in normalized_topics:
+                sec_id = resolved_sec_ids.get(topic, "")
+                if self._is_angel_mode() and not sec_id:
+                    continue
                 client_subs.add(topic)
                 if topic not in self._topic_subscribers:
                     self._topic_subscribers[topic] = set()
                 self._topic_subscribers[topic].add(client_id)
                 subscribed.append(topic)
 
-                sec_id = resolved_sec_ids.get(topic, "")
                 if sec_id and sec_id not in ("*", "GLOBAL", "MARKET", "SYSTEM"):
                     client_sec_map[topic] = sec_id
 
@@ -831,22 +1174,26 @@ class MarketBroadcaster:
                             upstream_to_sub.append(sec_id)
 
         if upstream_to_sub:
-            nse_upstream_to_sub = [
-                sid for sid in upstream_to_sub
-                if not self._is_bse_identifier(sid)
-            ]
-            bse_upstream_to_sub = [
-                sid for sid in upstream_to_sub
-                if self._is_bse_identifier(sid)
-            ]
+            if self._is_angel_mode():
+                await self._call_angel_upstream_subscribe(upstream_to_sub)
+                self._ensure_angel_upstream_connected()
+            else:
+                nse_upstream_to_sub = [
+                    sid for sid in upstream_to_sub
+                    if not self._is_bse_identifier(sid)
+                ]
+                bse_upstream_to_sub = [
+                    sid for sid in upstream_to_sub
+                    if self._is_bse_identifier(sid)
+                ]
 
-            if nse_upstream_to_sub:
-                self._call_upstream_subscribe(nse_upstream_to_sub)
-                self._ensure_upstream_connected()
+                if nse_upstream_to_sub:
+                    self._call_upstream_subscribe(nse_upstream_to_sub)
+                    self._ensure_upstream_connected()
 
-            if bse_upstream_to_sub:
-                self._call_dhan_upstream_subscribe(bse_upstream_to_sub)
-                self._ensure_dhan_upstream_connected()
+                if bse_upstream_to_sub:
+                    self._call_dhan_upstream_subscribe(bse_upstream_to_sub)
+                    self._ensure_dhan_upstream_connected()
 
         return subscribed
 
@@ -975,7 +1322,10 @@ class MarketBroadcaster:
                 )
 
         if upstream_to_unsub:
-            self._call_upstream_unsubscribe(upstream_to_unsub)
+            if self._is_angel_mode():
+                await self._call_angel_upstream_unsubscribe(upstream_to_unsub)
+            else:
+                self._call_upstream_unsubscribe(upstream_to_unsub)
 
         return unsubscribed
 
@@ -1077,6 +1427,8 @@ class MarketBroadcaster:
         clean = self._normalize_clean_symbol(symbol)
         if not clean:
             return ""
+        if self._is_angel_mode():
+            return self._resolve_angel_security_id(clean)
         if clean.isdigit() or clean in ("*", "GLOBAL", "MARKET", "SYSTEM"):
             return clean
         if clean.startswith("BSE:") and clean[4:].isdigit():

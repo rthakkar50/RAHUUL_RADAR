@@ -569,7 +569,25 @@ async def health_check():
     else:
         scanner_status = "HEALTHY"
 
-    broker_status = "HEALTHY" if meta.get("paytm_authenticated") else "UNAUTHENTICATED"
+    active_broker_name = None
+    broker_status = "UNAVAILABLE"
+    try:
+        from broker.broker_manager import BrokerManager
+        bm_health = BrokerManager()
+        active_b = bm_health.get_broker()
+        if active_b is not None:
+            active_broker_name = type(active_b).__name__.lower().replace("broker", "")
+            if active_broker_name == "paytm":
+                broker_status = "HEALTHY" if meta.get("paytm_authenticated") else "UNAUTHENTICATED"
+            elif getattr(active_b, "is_connected", False) or getattr(active_b, "auth_token", None) or getattr(active_b, "access_token", None):
+                broker_status = "HEALTHY"
+            else:
+                broker_status = "UNAUTHENTICATED"
+        elif str(meta.get("provider") or "").strip().upper() == "PAYTM":
+            active_broker_name = "paytm"
+            broker_status = "HEALTHY" if meta.get("paytm_authenticated") else "UNAUTHENTICATED"
+    except Exception:
+        broker_status = "UNKNOWN"
         
     uptime = round(now_h - _SERVER_START_TIME, 2)
     cache_age_h = round(now_h - swing_last, 1) if swing_last > 0 else None
@@ -1854,363 +1872,6 @@ def _delayed_startup_scan():
     except Exception as e:
         logger.warning(f"Background startup scan encountered error (isolated): {e}")
 
-# ── Execution Reconciliation Background Scheduler (Master Task 4) ─────────────
-_reconciliation_task: Optional[asyncio.Task] = None
-_reconciliation_stop_event: Optional[asyncio.Event] = None
-_reconciliation_lock_guard = threading.Lock()
-_reconciliation_startup_lock: Optional[asyncio.Lock] = None
-_reconciliation_startup_lock_loop: Optional[asyncio.AbstractEventLoop] = None
-
-
-def _get_reconciliation_startup_lock() -> asyncio.Lock:
-    """Returns an asyncio.Lock bound to the currently running event loop."""
-    global _reconciliation_startup_lock, _reconciliation_startup_lock_loop
-    running_loop = asyncio.get_running_loop()
-    with _reconciliation_lock_guard:
-        if _reconciliation_startup_lock is None or _reconciliation_startup_lock_loop is not running_loop:
-            _reconciliation_startup_lock = asyncio.Lock()
-            _reconciliation_startup_lock_loop = running_loop
-        return _reconciliation_startup_lock
-
-
-def _is_execution_reconciliation_enabled() -> bool:
-    """Checks whether the background execution reconciliation scheduler is enabled (disabled by default)."""
-    return os.getenv("EXECUTION_RECONCILIATION_ENABLED", "false").strip().lower() in (
-        "true", "1", "yes", "t", "enabled", "on"
-    )
-
-
-def _get_execution_reconciliation_interval_seconds() -> float:
-    """Parses EXECUTION_RECONCILIATION_INTERVAL_SECONDS with safe default 20s and min clamp 5s."""
-    raw = os.getenv("EXECUTION_RECONCILIATION_INTERVAL_SECONDS", "20").strip()
-    try:
-        val = float(raw)
-        if math.isnan(val) or math.isinf(val):
-            return 20.0
-        return max(5.0, min(3600.0, val))
-    except (ValueError, TypeError):
-        return 20.0
-
-
-def _get_execution_reconciliation_max_backoff_seconds(interval_seconds: Optional[float] = None) -> float:
-    """Parses EXECUTION_RECONCILIATION_MAX_BACKOFF_SECONDS with safe default 180s."""
-    base_interval = interval_seconds if interval_seconds is not None else _get_execution_reconciliation_interval_seconds()
-    raw = os.getenv("EXECUTION_RECONCILIATION_MAX_BACKOFF_SECONDS", "180").strip()
-    try:
-        val = float(raw)
-        if math.isnan(val) or math.isinf(val):
-            val = 180.0
-    except (ValueError, TypeError):
-        val = 180.0
-    return max(base_interval, min(3600.0, val))
-
-
-def _resolve_reconciliation_broker():
-    """Resolves active broker from app.state.broker or BrokerManager without initiating login."""
-    broker = getattr(getattr(app, "state", None), "broker", None)
-    if broker is not None:
-        return broker
-    try:
-        from broker.broker_manager import BrokerManager
-        bm = BrokerManager()
-        return bm.get_broker()
-    except Exception as b_err:
-        logger.debug(f"Reconciliation scheduler could not resolve broker from BrokerManager: {b_err}")
-        return None
-
-
-async def _execution_reconciliation_loop(stop_event: asyncio.Event):
-    """
-    Single-flight background reconciliation loop.
-    Runs ExecutionReconciliationService.run_reconciliation_cycle() in a worker thread
-    under the shared _RECONCILIATION_LOCK. Never places, modifies, cancels, or resubmits orders.
-    """
-    interval = _get_execution_reconciliation_interval_seconds()
-    max_backoff = _get_execution_reconciliation_max_backoff_seconds(interval)
-    current_backoff = 0.0
-
-    while not stop_event.is_set():
-        try:
-            rec_state = getattr(getattr(app, "state", None), "reconciliation_recovery", None)
-            if not rec_state or not rec_state.get("completed") or not rec_state.get("success"):
-                logger.debug("Scheduled reconciliation skipped: startup recovery not completed successfully.")
-            else:
-                broker = _resolve_reconciliation_broker()
-                if broker is None or not getattr(broker, "is_connected", False):
-                    logger.debug("Scheduled reconciliation skipped: broker unavailable or disconnected.")
-                else:
-                    from config.config import AppConfig
-                    from core.live_risk_engine import DailyRiskTracker
-                    from core.execution_reconciliation_service import ExecutionReconciliationService
-
-                    app_cfg = AppConfig()
-                    expected_client_id = app_cfg.get_paytm_client_id()
-                    if not expected_client_id:
-                        logger.warning("Scheduled reconciliation failed closed: missing configured Paytm client_id.")
-                        current_backoff = min(
-                            max_backoff,
-                            current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
-                        )
-                    else:
-                        tracker = DailyRiskTracker.get_instance()
-                        service = ExecutionReconciliationService(
-                            broker=broker,
-                            tracker=tracker,
-                            config=app_cfg,
-                            expected_client_id=expected_client_id,
-                            enforce_identity=True,
-                        )
-
-                        def _run_scheduled_cycle():
-                            acquired = _RECONCILIATION_LOCK.acquire(blocking=False)
-                            if not acquired:
-                                return None, "LOCKED"
-                            try:
-                                res = service.run_reconciliation_cycle()
-                                return res, None
-                            except Exception as run_err:
-                                return None, run_err
-                            finally:
-                                _RECONCILIATION_LOCK.release()
-
-                        cycle_res, status_flag = await asyncio.to_thread(_run_scheduled_cycle)
-
-                        if status_flag == "LOCKED":
-                            logger.debug("Scheduled reconciliation skipped: _RECONCILIATION_LOCK is occupied.")
-                        elif status_flag is not None:
-                            logger.warning(f"Scheduled reconciliation cycle raised error: {status_flag}")
-                            current_backoff = min(
-                                max_backoff,
-                                current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
-                            )
-                        elif cycle_res is None or not getattr(cycle_res, "success", False):
-                            err_count = len(getattr(cycle_res, "errors", []) or [])
-                            disc_count = len(getattr(cycle_res, "discrepancies", []) or [])
-                            logger.warning(
-                                f"Scheduled reconciliation cycle completed with issues "
-                                f"(errors={err_count}, discrepancies={disc_count})."
-                            )
-                            current_backoff = min(
-                                max_backoff,
-                                current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
-                            )
-                        else:
-                            current_backoff = 0.0
-                            logger.debug(
-                                f"Scheduled reconciliation cycle succeeded "
-                                f"(orders={cycle_res.reconciled_orders_count}, "
-                                f"new_fills={cycle_res.new_fills_count}, "
-                                f"applied_fills={cycle_res.applied_fills_count})."
-                            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as loop_err:
-            logger.error(f"Unexpected error in execution reconciliation scheduler loop: {loop_err}")
-            current_backoff = min(
-                max_backoff,
-                current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
-            )
-
-        wait_seconds = current_backoff if current_backoff > 0 else interval
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=wait_seconds)
-        except asyncio.TimeoutError:
-            pass
-
-
-async def _maybe_start_execution_reconciliation() -> bool:
-    """
-    Starts the single-flight ExecutionReconciliationService background task
-    when EXECUTION_RECONCILIATION_ENABLED is true and startup recovery succeeded.
-    """
-    if not _is_execution_reconciliation_enabled():
-        return False
-
-    global _reconciliation_task, _reconciliation_stop_event
-    lock = _get_reconciliation_startup_lock()
-    async with lock:
-        if not _is_execution_reconciliation_enabled():
-            return False
-
-        rec_state = getattr(getattr(app, "state", None), "reconciliation_recovery", None)
-        if not rec_state or not rec_state.get("completed") or not rec_state.get("success"):
-            logger.warning("Execution reconciliation scheduler not started: startup recovery failed or incomplete.")
-            return False
-
-        running_loop = asyncio.get_running_loop()
-        if (
-            _reconciliation_task is not None
-            and not _reconciliation_task.done()
-            and getattr(_reconciliation_task, "get_loop", lambda: None)() is running_loop
-        ):
-            logger.info("Execution reconciliation scheduler is already running; skipping duplicate startup.")
-            return True
-
-        stop_event = asyncio.Event()
-        _reconciliation_stop_event = stop_event
-        _reconciliation_task = asyncio.create_task(
-            _execution_reconciliation_loop(stop_event),
-            name="execution_reconciliation_scheduler",
-        )
-        if hasattr(app, "state"):
-            app.state.execution_reconciliation_task = _reconciliation_task
-        logger.info("Execution reconciliation background scheduler started.")
-        return True
-
-
-async def _stop_execution_reconciliation():
-    """Gracefully wakes and awaits the execution reconciliation scheduler task on shutdown."""
-    global _reconciliation_task, _reconciliation_stop_event
-    if _reconciliation_stop_event is not None:
-        _reconciliation_stop_event.set()
-    if _reconciliation_task is not None:
-        try:
-            running_loop = asyncio.get_running_loop()
-            if getattr(_reconciliation_task, "get_loop", lambda: None)() is running_loop:
-                if not _reconciliation_task.done():
-                    logger.info("Waiting for execution reconciliation scheduler to finish...")
-                    await asyncio.wait_for(_reconciliation_task, timeout=15.0)
-        except asyncio.TimeoutError:
-            logger.warning("Execution reconciliation scheduler did not stop within timeout; cancelling.")
-            _reconciliation_task.cancel()
-            try:
-                await _reconciliation_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        except (asyncio.CancelledError, Exception) as e:
-            logger.debug(f"Execution reconciliation scheduler stopped during shutdown: {e}")
-        finally:
-            _reconciliation_task = None
-            _reconciliation_stop_event = None
-            if hasattr(app, "state"):
-                app.state.execution_reconciliation_task = None
-    else:
-        _reconciliation_stop_event = None
-        if hasattr(app, "state"):
-            app.state.execution_reconciliation_task = None
-
-
-_INTRADAY_SCHEDULER_LOCK = threading.Lock()
-_intraday_scheduler_thread: Optional[threading.Thread] = None
-_intraday_scheduler_stop_event: Optional[threading.Event] = None
-
-
-def _is_intraday_scheduler_enabled() -> bool:
-    """Checks whether the background Intraday scanner scheduler is enabled (disabled by default)."""
-    return os.getenv("INTRADAY_SCHEDULER_ENABLED", "false").strip().lower() == "true"
-
-
-def _get_intraday_scheduler_interval_seconds() -> float:
-    """Returns the bounded Intraday scheduler interval aligned with CACHE_TTL_SECONDS (300s)."""
-    return float(CACHE_TTL_SECONDS)
-
-
-def _is_intraday_scheduler_market_open() -> bool:
-    """Fail-closed NSE Capital Market OPEN check via official holiday-master & marketStatus validator."""
-    try:
-        from market.nse_provider import get_nse_market_session_validator
-        session = get_nse_market_session_validator().evaluate_market_session()
-    except Exception as exc:
-        logger.warning(f"Intraday scheduler market-status check failed (fail-closed): {exc}")
-        return False
-    if not isinstance(session, dict):
-        return False
-    return (
-        session.get("is_open") is True
-        and str(session.get("market_status", "")).strip().upper() == "OPEN"
-    )
-
-
-def _run_intraday_scheduler_cycle(now_ts: Optional[float] = None) -> bool:
-    """
-    Executes at most one scheduled default Intraday scan if:
-    - NSE market status is confirmed OPEN (fail-closed)
-    - No orchestration or default Intraday scan is already running
-    - Cache age is >= CACHE_TTL_SECONDS (300s)
-    Returns True if a scan was executed, False if skipped.
-    """
-    if not _is_intraday_scheduler_market_open():
-        return False
-
-    current_ts = time.time() if now_ts is None else float(now_ts)
-    interval_sec = _get_intraday_scheduler_interval_seconds()
-
-    with _INTRADAY_LOCK:
-        entry = _get_intraday_cache_entry(_DEFAULT_INTRADAY_CACHE_KEY)
-        if _ORCHESTRATION_IS_RUNNING or entry.get("is_scanning"):
-            logger.info("Intraday scheduler skipped cycle: an Intraday/orchestration scan is already running.")
-            return False
-        last_updated = float(entry.get("last_updated", 0.0) or 0.0)
-        if last_updated > 0.0 and (current_ts - last_updated) < interval_sec:
-            return False
-        entry["is_scanning"] = True
-
-    try:
-        _run_background_intraday_scan("All", "NSE")
-        return True
-    except Exception as exc:
-        logger.error(f"Scheduled Intraday scan cycle failed: {exc}", exc_info=True)
-        return False
-    finally:
-        with _INTRADAY_LOCK:
-            _get_intraday_cache_entry(_DEFAULT_INTRADAY_CACHE_KEY)["is_scanning"] = False
-
-
-def _intraday_scheduler_loop(stop_event: threading.Event, interval_seconds: Optional[float] = None) -> None:
-    """Managed background loop for opt-in Intraday scans during NSE OPEN sessions."""
-    wait_sec = float(interval_seconds) if interval_seconds is not None else _get_intraday_scheduler_interval_seconds()
-    logger.info(f"Intraday scheduler loop started (interval={wait_sec:.0f}s).")
-    while not stop_event.wait(wait_sec):
-        try:
-            _run_intraday_scheduler_cycle()
-        except Exception as exc:
-            logger.error(f"Unexpected error in Intraday scheduler loop: {exc}", exc_info=True)
-    logger.info("Intraday scheduler loop stopped.")
-
-
-def _maybe_start_intraday_scheduler(interval_seconds: Optional[float] = None) -> bool:
-    """Idempotently starts the opt-in Intraday scheduler thread when INTRADAY_SCHEDULER_ENABLED=true."""
-    global _intraday_scheduler_thread, _intraday_scheduler_stop_event
-    if not _is_intraday_scheduler_enabled():
-        return False
-    with _INTRADAY_SCHEDULER_LOCK:
-        if not _is_intraday_scheduler_enabled():
-            return False
-        if _intraday_scheduler_thread is not None and _intraday_scheduler_thread.is_alive():
-            logger.info("Intraday scheduler is already running; skipping duplicate startup.")
-            return True
-        stop_event = threading.Event()
-        thread = threading.Thread(
-            target=_intraday_scheduler_loop,
-            args=(stop_event, interval_seconds),
-            name="intraday_scanner_scheduler",
-            daemon=True,
-        )
-        _intraday_scheduler_stop_event = stop_event
-        _intraday_scheduler_thread = thread
-        thread.start()
-        if hasattr(app, "state"):
-            app.state.intraday_scheduler_thread = thread
-        logger.info("Intraday background scheduler started.")
-        return True
-
-
-def _stop_intraday_scheduler(timeout: float = 5.0) -> None:
-    """Idempotently signals and joins the Intraday scheduler background thread on shutdown."""
-    global _intraday_scheduler_thread, _intraday_scheduler_stop_event
-    with _INTRADAY_SCHEDULER_LOCK:
-        stop_event = _intraday_scheduler_stop_event
-        thread = _intraday_scheduler_thread
-        _intraday_scheduler_stop_event = None
-        _intraday_scheduler_thread = None
-    if stop_event is not None:
-        stop_event.set()
-    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-        thread.join(timeout=timeout)
-    if hasattr(app, "state"):
-        app.state.intraday_scheduler_thread = None
-
-
 # Single-flight concurrency lock for execution reconciliation (PH4C-B)
 _RECONCILIATION_LOCK = threading.Lock()
 
@@ -2756,24 +2417,391 @@ async def _maybe_start_freshness_telemetry() -> bool:
             logger.error(f"Error initializing FreshnessTelemetryWorker during deferred startup: {e}", exc_info=True)
             return False
 
+# ── Execution Reconciliation Background Scheduler (Master Task 4) ─────────────
+_reconciliation_task: Optional[asyncio.Task] = None
+_reconciliation_stop_event: Optional[asyncio.Event] = None
+_reconciliation_lock_guard = threading.Lock()
+_reconciliation_startup_lock: Optional[asyncio.Lock] = None
+_reconciliation_startup_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_reconciliation_startup_lock() -> asyncio.Lock:
+    """Returns an asyncio.Lock bound to the currently running event loop."""
+    global _reconciliation_startup_lock, _reconciliation_startup_lock_loop
+    running_loop = asyncio.get_running_loop()
+    with _reconciliation_lock_guard:
+        if _reconciliation_startup_lock is None or _reconciliation_startup_lock_loop is not running_loop:
+            _reconciliation_startup_lock = asyncio.Lock()
+            _reconciliation_startup_lock_loop = running_loop
+        return _reconciliation_startup_lock
+
+
+def _is_execution_reconciliation_enabled() -> bool:
+    """Checks whether the background execution reconciliation scheduler is enabled (disabled by default)."""
+    return os.getenv("EXECUTION_RECONCILIATION_ENABLED", "false").strip().lower() in (
+        "true", "1", "yes", "t", "enabled", "on"
+    )
+
+
+def _get_execution_reconciliation_interval_seconds() -> float:
+    """Parses EXECUTION_RECONCILIATION_INTERVAL_SECONDS with safe default 20s and min clamp 5s."""
+    raw = os.getenv("EXECUTION_RECONCILIATION_INTERVAL_SECONDS", "20").strip()
+    try:
+        val = float(raw)
+        if math.isnan(val) or math.isinf(val):
+            return 20.0
+        return max(5.0, min(3600.0, val))
+    except (ValueError, TypeError):
+        return 20.0
+
+
+def _get_execution_reconciliation_max_backoff_seconds(interval_seconds: Optional[float] = None) -> float:
+    """Parses EXECUTION_RECONCILIATION_MAX_BACKOFF_SECONDS with safe default 180s."""
+    base_interval = interval_seconds if interval_seconds is not None else _get_execution_reconciliation_interval_seconds()
+    raw = os.getenv("EXECUTION_RECONCILIATION_MAX_BACKOFF_SECONDS", "180").strip()
+    try:
+        val = float(raw)
+        if math.isnan(val) or math.isinf(val):
+            val = 180.0
+    except (ValueError, TypeError):
+        val = 180.0
+    return max(base_interval, min(3600.0, val))
+
+
+def _resolve_reconciliation_broker():
+    """Resolves active broker from app.state.broker or BrokerManager without initiating login."""
+    broker = getattr(getattr(app, "state", None), "broker", None)
+    if broker is not None:
+        return broker
+    try:
+        from broker.broker_manager import BrokerManager
+        bm = BrokerManager()
+        return bm.get_broker()
+    except Exception as b_err:
+        logger.debug(f"Reconciliation scheduler could not resolve broker from BrokerManager: {b_err}")
+        return None
+
+
+async def _execution_reconciliation_loop(stop_event: asyncio.Event):
+    """
+    Single-flight background reconciliation loop.
+    Runs ExecutionReconciliationService.run_reconciliation_cycle() in a worker thread
+    under the shared _RECONCILIATION_LOCK. Never places, modifies, cancels, or resubmits orders.
+    """
+    interval = _get_execution_reconciliation_interval_seconds()
+    max_backoff = _get_execution_reconciliation_max_backoff_seconds(interval)
+    current_backoff = 0.0
+
+    while not stop_event.is_set():
+        try:
+            rec_state = getattr(getattr(app, "state", None), "reconciliation_recovery", None)
+            if not rec_state or not rec_state.get("completed") or not rec_state.get("success"):
+                logger.debug("Scheduled reconciliation skipped: startup recovery not completed successfully.")
+            else:
+                broker = _resolve_reconciliation_broker()
+                if broker is None or not getattr(broker, "is_connected", False):
+                    logger.debug("Scheduled reconciliation skipped: broker unavailable or disconnected.")
+                else:
+                    from config.config import AppConfig
+                    from core.live_risk_engine import DailyRiskTracker
+                    from core.execution_reconciliation_service import ExecutionReconciliationService
+
+                    app_cfg = AppConfig()
+                    expected_client_id = app_cfg.get_paytm_client_id()
+                    if not expected_client_id:
+                        logger.warning("Scheduled reconciliation failed closed: missing configured Paytm client_id.")
+                        current_backoff = min(
+                            max_backoff,
+                            current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
+                        )
+                    else:
+                        tracker = DailyRiskTracker.get_instance()
+                        service = ExecutionReconciliationService(
+                            broker=broker,
+                            tracker=tracker,
+                            config=app_cfg,
+                            expected_client_id=expected_client_id,
+                            enforce_identity=True,
+                        )
+
+                        def _run_scheduled_cycle():
+                            acquired = _RECONCILIATION_LOCK.acquire(blocking=False)
+                            if not acquired:
+                                return None, "LOCKED"
+                            try:
+                                res = service.run_reconciliation_cycle()
+                                return res, None
+                            except Exception as run_err:
+                                return None, run_err
+                            finally:
+                                _RECONCILIATION_LOCK.release()
+
+                        cycle_res, status_flag = await asyncio.to_thread(_run_scheduled_cycle)
+
+                        if status_flag == "LOCKED":
+                            logger.debug("Scheduled reconciliation skipped: _RECONCILIATION_LOCK is occupied.")
+                        elif status_flag is not None:
+                            logger.warning(f"Scheduled reconciliation cycle raised error: {status_flag}")
+                            current_backoff = min(
+                                max_backoff,
+                                current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
+                            )
+                        elif cycle_res is None or not getattr(cycle_res, "success", False):
+                            err_count = len(getattr(cycle_res, "errors", []) or [])
+                            disc_count = len(getattr(cycle_res, "discrepancies", []) or [])
+                            logger.warning(
+                                f"Scheduled reconciliation cycle completed with issues "
+                                f"(errors={err_count}, discrepancies={disc_count})."
+                            )
+                            current_backoff = min(
+                                max_backoff,
+                                current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
+                            )
+                        else:
+                            current_backoff = 0.0
+                            logger.debug(
+                                f"Scheduled reconciliation cycle succeeded "
+                                f"(orders={cycle_res.reconciled_orders_count}, "
+                                f"new_fills={cycle_res.new_fills_count}, "
+                                f"applied_fills={cycle_res.applied_fills_count})."
+                            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as loop_err:
+            logger.error(f"Unexpected error in execution reconciliation scheduler loop: {loop_err}")
+            current_backoff = min(
+                max_backoff,
+                current_backoff * 2.0 if current_backoff > 0 else interval * 2.0,
+            )
+
+        wait_seconds = current_backoff if current_backoff > 0 else interval
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=wait_seconds)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _maybe_start_execution_reconciliation() -> bool:
+    """
+    Starts the single-flight ExecutionReconciliationService background task
+    when EXECUTION_RECONCILIATION_ENABLED is true and startup recovery succeeded.
+    """
+    if not _is_execution_reconciliation_enabled():
+        return False
+
+    global _reconciliation_task, _reconciliation_stop_event
+    lock = _get_reconciliation_startup_lock()
+    async with lock:
+        if not _is_execution_reconciliation_enabled():
+            return False
+
+        rec_state = getattr(getattr(app, "state", None), "reconciliation_recovery", None)
+        if not rec_state or not rec_state.get("completed") or not rec_state.get("success"):
+            logger.warning("Execution reconciliation scheduler not started: startup recovery failed or incomplete.")
+            return False
+
+        running_loop = asyncio.get_running_loop()
+        if (
+            _reconciliation_task is not None
+            and not _reconciliation_task.done()
+            and getattr(_reconciliation_task, "get_loop", lambda: None)() is running_loop
+        ):
+            logger.info("Execution reconciliation scheduler is already running; skipping duplicate startup.")
+            return True
+
+        stop_event = asyncio.Event()
+        _reconciliation_stop_event = stop_event
+        _reconciliation_task = asyncio.create_task(
+            _execution_reconciliation_loop(stop_event),
+            name="execution_reconciliation_scheduler",
+        )
+        if hasattr(app, "state"):
+            app.state.execution_reconciliation_task = _reconciliation_task
+        logger.info("Execution reconciliation background scheduler started.")
+        return True
+
+
+async def _stop_execution_reconciliation():
+    """Gracefully wakes and awaits the execution reconciliation scheduler task on shutdown."""
+    global _reconciliation_task, _reconciliation_stop_event
+    if _reconciliation_stop_event is not None:
+        _reconciliation_stop_event.set()
+    if _reconciliation_task is not None:
+        try:
+            running_loop = asyncio.get_running_loop()
+            if getattr(_reconciliation_task, "get_loop", lambda: None)() is running_loop:
+                if not _reconciliation_task.done():
+                    logger.info("Waiting for execution reconciliation scheduler to finish...")
+                    await asyncio.wait_for(_reconciliation_task, timeout=15.0)
+        except asyncio.TimeoutError:
+            logger.warning("Execution reconciliation scheduler did not stop within timeout; cancelling.")
+            _reconciliation_task.cancel()
+            try:
+                await _reconciliation_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        except (asyncio.CancelledError, Exception) as e:
+            logger.debug(f"Execution reconciliation scheduler stopped during shutdown: {e}")
+        finally:
+            _reconciliation_task = None
+            _reconciliation_stop_event = None
+            if hasattr(app, "state"):
+                app.state.execution_reconciliation_task = None
+    else:
+        _reconciliation_stop_event = None
+        if hasattr(app, "state"):
+            app.state.execution_reconciliation_task = None
+
+
+_INTRADAY_SCHEDULER_LOCK = threading.Lock()
+_intraday_scheduler_thread: Optional[threading.Thread] = None
+_intraday_scheduler_stop_event: Optional[threading.Event] = None
+
+
+def _is_intraday_scheduler_enabled() -> bool:
+    """Checks whether the background Intraday scanner scheduler is enabled (disabled by default)."""
+    return os.getenv("INTRADAY_SCHEDULER_ENABLED", "false").strip().lower() == "true"
+
+
+def _get_intraday_scheduler_interval_seconds() -> float:
+    """Returns the bounded Intraday scheduler interval aligned with CACHE_TTL_SECONDS (300s)."""
+    return float(CACHE_TTL_SECONDS)
+
+
+def _is_intraday_scheduler_market_open() -> bool:
+    """Fail-closed NSE Capital Market OPEN check via official holiday-master & marketStatus validator."""
+    try:
+        from market.nse_provider import get_nse_market_session_validator
+        session = get_nse_market_session_validator().evaluate_market_session()
+    except Exception as exc:
+        logger.warning(f"Intraday scheduler market-status check failed (fail-closed): {exc}")
+        return False
+    if not isinstance(session, dict):
+        return False
+    return (
+        session.get("is_open") is True
+        and str(session.get("market_status", "")).strip().upper() == "OPEN"
+    )
+
+
+def _run_intraday_scheduler_cycle(now_ts: Optional[float] = None) -> bool:
+    """
+    Executes at most one scheduled default Intraday scan if:
+    - NSE market status is confirmed OPEN (fail-closed)
+    - No orchestration or default Intraday scan is already running
+    - Cache age is >= CACHE_TTL_SECONDS (300s)
+    Returns True if a scan was executed, False if skipped.
+    """
+    if not _is_intraday_scheduler_market_open():
+        return False
+
+    current_ts = time.time() if now_ts is None else float(now_ts)
+    interval_sec = _get_intraday_scheduler_interval_seconds()
+
+    with _INTRADAY_LOCK:
+        entry = _get_intraday_cache_entry(_DEFAULT_INTRADAY_CACHE_KEY)
+        if _ORCHESTRATION_IS_RUNNING or entry.get("is_scanning"):
+            logger.info("Intraday scheduler skipped cycle: an Intraday/orchestration scan is already running.")
+            return False
+        last_updated = float(entry.get("last_updated", 0.0) or 0.0)
+        if last_updated > 0.0 and (current_ts - last_updated) < interval_sec:
+            return False
+        entry["is_scanning"] = True
+
+    try:
+        _run_background_intraday_scan("All", "NSE")
+        return True
+    except Exception as exc:
+        logger.error(f"Scheduled Intraday scan cycle failed: {exc}", exc_info=True)
+        return False
+    finally:
+        with _INTRADAY_LOCK:
+            _get_intraday_cache_entry(_DEFAULT_INTRADAY_CACHE_KEY)["is_scanning"] = False
+
+
+def _intraday_scheduler_loop(stop_event: threading.Event, interval_seconds: Optional[float] = None) -> None:
+    """Managed background loop for opt-in Intraday scans during NSE OPEN sessions."""
+    wait_sec = float(interval_seconds) if interval_seconds is not None else _get_intraday_scheduler_interval_seconds()
+    logger.info(f"Intraday scheduler loop started (interval={wait_sec:.0f}s).")
+    while not stop_event.wait(wait_sec):
+        try:
+            _run_intraday_scheduler_cycle()
+        except Exception as exc:
+            logger.error(f"Unexpected error in Intraday scheduler loop: {exc}", exc_info=True)
+    logger.info("Intraday scheduler loop stopped.")
+
+
+def _maybe_start_intraday_scheduler(interval_seconds: Optional[float] = None) -> bool:
+    """Idempotently starts the opt-in Intraday scheduler thread when INTRADAY_SCHEDULER_ENABLED=true."""
+    global _intraday_scheduler_thread, _intraday_scheduler_stop_event
+    if not _is_intraday_scheduler_enabled():
+        return False
+    with _INTRADAY_SCHEDULER_LOCK:
+        if not _is_intraday_scheduler_enabled():
+            return False
+        if _intraday_scheduler_thread is not None and _intraday_scheduler_thread.is_alive():
+            logger.info("Intraday scheduler is already running; skipping duplicate startup.")
+            return True
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=_intraday_scheduler_loop,
+            args=(stop_event, interval_seconds),
+            name="intraday_scanner_scheduler",
+            daemon=True,
+        )
+        _intraday_scheduler_stop_event = stop_event
+        _intraday_scheduler_thread = thread
+        thread.start()
+        if hasattr(app, "state"):
+            app.state.intraday_scheduler_thread = thread
+        logger.info("Intraday background scheduler started.")
+        return True
+
+
+def _stop_intraday_scheduler(timeout: float = 5.0) -> None:
+    """Idempotently signals and joins the Intraday scheduler background thread on shutdown."""
+    global _intraday_scheduler_thread, _intraday_scheduler_stop_event
+    with _INTRADAY_SCHEDULER_LOCK:
+        stop_event = _intraday_scheduler_stop_event
+        thread = _intraday_scheduler_thread
+        _intraday_scheduler_stop_event = None
+        _intraday_scheduler_thread = None
+    if stop_event is not None:
+        stop_event.set()
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=timeout)
+    if hasattr(app, "state"):
+        app.state.intraday_scheduler_thread = None
+
+
 @app.on_event("startup")
 async def startup_event():
-    logger.info("Server booted successfully. Mobile API ready.")
+    logger.info("Server booted successfully. Initializing startup lifecycle...")
     # 1. Startup restart recovery for execution reconciliation (PH4C-B)
     await _run_startup_recovery()
+    # 2. Delayed background startup scan
+    threading.Thread(target=_delayed_startup_scan, daemon=True).start()
     # 3. Freshness Telemetry Worker (Disabled by default via FRESHNESS_TELEMETRY_ENABLED)
     await _maybe_start_freshness_telemetry()
     # 4. Execution Reconciliation Scheduler (Disabled by default via EXECUTION_RECONCILIATION_ENABLED)
     await _maybe_start_execution_reconciliation()
-    threading.Thread(target=_delayed_startup_scan, daemon=True).start()
     # 5. Intraday Scanner Scheduler (Disabled by default via INTRADAY_SCHEDULER_ENABLED)
     _maybe_start_intraday_scheduler()
+
 @app.on_event("shutdown")
 async def shutdown_event():
+    """
+    FastAPI graceful shutdown handler: stops MarketBroadcaster,
+    unregisters callbacks, and cleanly disconnects PaytmLiveBroadcast.
+    """
+    logger.info("Initiating graceful shutdown of real-time market streaming resources...")
+
     # 0. Gracefully stop Execution Reconciliation Scheduler if running
     await _stop_execution_reconciliation()
+
     # 0.1 Gracefully stop Intraday Scanner Scheduler if running
     _stop_intraday_scheduler()
+
     # 0A. Cleanly cancel and await late-attachment watcher task if running
     global _telemetry_watcher_task
     if _telemetry_watcher_task is not None and not _telemetry_watcher_task.done():
@@ -2836,8 +2864,6 @@ async def shutdown_event():
         logger.error(f"Error disconnecting PaytmLiveBroadcast during shutdown: {e}", exc_info=True)
 
     logger.info("Graceful shutdown of market streaming resources complete.")
-
-
 
 def _normalize_scanner_response(
     data: Any,
@@ -4413,7 +4439,7 @@ async def get_quant_backtest_analysis(symbol: Optional[str] = None, request: Req
 # -----------------------------------------------------------------------------
 # Paytm Live Order Engine Endpoints (Sprint M5)
 # -----------------------------------------------------------------------------
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 class OrderPreviewReq(BaseModel):
     symbol: str = Field(..., example="RELIANCE")
@@ -4432,7 +4458,38 @@ class OrderExecutionReq(BaseModel):
     price: float = Field(0.0, ge=0.0)
     trigger_price: float = Field(0.0, ge=0.0)
     product: str = Field("I", example="I")
-    confirmed: bool = Field(True, description="Must be true for live order execution")
+    stop_loss: Optional[float] = Field(
+        None,
+        description="Stop-loss price (mandatory and > 0 for new entry orders)",
+    )
+    confirmed: bool = Field(False, description="Must be true for live order execution")
+
+    @field_validator("stop_loss", mode="before")
+    @classmethod
+    def _validate_stop_loss_value(cls, v: Any) -> Optional[float]:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            raise ValueError("stop_loss must be a finite number, not a boolean")
+        try:
+            val = float(v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("stop_loss must be a valid number") from exc
+        if not math.isfinite(val):
+            raise ValueError("stop_loss must be finite (NaN/Inf not allowed)")
+        if val < 0.0:
+            raise ValueError("stop_loss cannot be negative")
+        return val
+
+    @model_validator(mode="after")
+    def _validate_entry_stop_loss(self) -> "OrderExecutionReq":
+        action_upper = (self.action or "").strip().upper()
+        if action_upper == "BUY":
+            if self.stop_loss is None or self.stop_loss <= 0.0:
+                raise ValueError("stop_loss is required and must be greater than 0 for BUY entry orders")
+        elif self.stop_loss is None:
+            self.stop_loss = 0.0
+        return self
 
 @v1_router.post("/orders/preview", tags=["Orders"])
 async def preview_order(req: OrderPreviewReq, request: Request = None):
@@ -4459,8 +4516,12 @@ async def preview_order(req: OrderPreviewReq, request: Request = None):
         raise HTTPException(status_code=500, detail=f"Preview failed: {str(e)}")
 
 def _is_api_auth_enforced() -> bool:
-    """Returns True if trading API key authentication is strictly enforced."""
-    val = os.getenv("ENFORCE_API_AUTH", "false").strip().lower()
+    """Returns True if trading API key authentication is strictly enforced.
+
+    Fail-closed: unset ENFORCE_API_AUTH is treated as enforced. Explicit false/0/off
+    is required to permit unauthenticated legacy clients.
+    """
+    val = os.getenv("ENFORCE_API_AUTH", "true").strip().lower()
     return val in ("true", "1", "yes", "t", "enabled", "on")
 
 
@@ -4471,7 +4532,8 @@ def _validate_trading_token(request: Request) -> bool:
     Fails closed (HTTP 401) if any supplied credential header is invalid, malformed, empty, or conflicting.
     
     Staged vs Enforced Policy:
-    - Staged mode (ENFORCE_API_AUTH=false) permits the request ONLY when ABSOLUTELY NO credential headers are supplied.
+    - Enforced by default (ENFORCE_API_AUTH unset or true): missing trading credentials -> HTTP 401.
+    - Staged mode (explicit ENFORCE_API_AUTH=false) permits the request ONLY when ABSOLUTELY NO credential headers are supplied.
     - If ANY credential header is supplied (including X-Admin-Token), credentials MUST be fully validated.
     - An Admin Token alone NEVER authorizes trading endpoints (rejects with HTTP 401).
     - If both Admin Token and Trading Key are supplied, both must be valid.
@@ -4654,7 +4716,8 @@ async def execute_order(request: Request):
             order_type_str=req.order_type,
             price=req.price,
             trigger_price=req.trigger_price,
-            product=req.product
+            product=req.product,
+            stop_loss=req.stop_loss if req.stop_loss is not None else 0.0,
         )
         return result
     except HTTPException:
@@ -5313,6 +5376,164 @@ async def get_risk_state(request: Request = None):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _resolve_admin_drawdown_account(request: Optional[Request], body_account_id: Any = None) -> str:
+    """
+    Resolves canonical account_id from the authenticated server-side broker context.
+    Rejects unauthenticated broker state and client-supplied account_id spoofing.
+    """
+    from broker.broker_manager import BrokerManager
+    broker = BrokerManager().get_broker()
+    if broker is None or getattr(broker, "is_connected", False) is not True:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authenticated broker session is required for account-specific drawdown operations.",
+        )
+    resolved_acc = _resolve_broker_account_id(broker)
+    if not resolved_acc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authenticated broker account identity is unavailable.",
+        )
+    if request is not None:
+        q_acc = request.query_params.get("account_id")
+        if q_acc is not None and q_acc.strip() != resolved_acc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: query account_id does not match authenticated broker account.",
+            )
+    if body_account_id is not None:
+        if not isinstance(body_account_id, str) or body_account_id.strip() != resolved_acc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: body account_id does not match authenticated broker account.",
+            )
+    return resolved_acc
+
+
+@v1_router.get("/risk/drawdown/config", tags=["Risk"])
+async def get_drawdown_config(request: Request):
+    """Admin-only endpoint to inspect account-specific Multi-Day Drawdown configuration."""
+    _validate_admin_token(request)
+    account_id = _resolve_admin_drawdown_account(request)
+    from core.live_risk_engine import LiveRiskEngine
+    cfg = LiveRiskEngine.get_instance().tracker.get_account_drawdown_config(account_id)
+    if cfg is None:
+        return {
+            "account_id": account_id,
+            "config_status": "UNCONFIGURED",
+            "enabled": False,
+            "max_drawdown_pct": None,
+            "updated_at": None,
+            "updated_by": None,
+            "audit_reason": None,
+        }
+    return cfg
+
+
+@v1_router.put("/risk/drawdown/config", tags=["Risk"])
+async def update_drawdown_config(request: Request):
+    """Admin-only endpoint to configure account-specific Multi-Day Drawdown limits."""
+    _validate_admin_token(request)
+    try:
+        body = await request.json()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON request body: {e}")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid request body: expected JSON object.")
+
+    account_id = _resolve_admin_drawdown_account(request, body_account_id=body.get("account_id"))
+    if "enabled" not in body or not isinstance(body["enabled"], bool):
+        raise HTTPException(status_code=400, detail="'enabled' must be an explicit boolean.")
+
+    enabled = body["enabled"]
+    max_dd_pct = body.get("max_drawdown_pct")
+    raw_reason = body.get("reason")
+    if raw_reason is None:
+        reason = "Admin API drawdown configuration update"
+    elif not isinstance(raw_reason, str) or not raw_reason.strip():
+        raise HTTPException(status_code=400, detail="'reason' must be a non-empty string.")
+    else:
+        reason = raw_reason.strip()
+
+    from core.live_risk_engine import LiveRiskEngine
+    try:
+        updated = LiveRiskEngine.get_instance().tracker.configure_account_drawdown(
+            account_id,
+            enabled=enabled,
+            max_drawdown_pct=max_dd_pct,
+            updated_by="ADMIN_API",
+            reason=reason,
+        )
+        return {"status": "OK", **updated}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+@v1_router.get("/risk/drawdown/state", tags=["Risk"])
+async def get_drawdown_state(request: Request):
+    """Admin-only endpoint to inspect account-specific Multi-Day Drawdown status and HWM."""
+    _validate_admin_token(request)
+    account_id = _resolve_admin_drawdown_account(request)
+    from core.live_risk_engine import LiveRiskEngine
+    tracker = LiveRiskEngine.get_instance().tracker
+    cfg = tracker.get_account_drawdown_config(account_id)
+    st = tracker.get_account_drawdown_state(account_id)
+
+    if cfg is None:
+        cfg_status = "UNCONFIGURED"
+        enabled = False
+        max_pct = None
+    else:
+        cfg_status = cfg["config_status"]
+        enabled = cfg["enabled"]
+        max_pct = cfg["max_drawdown_pct"]
+
+    if st is None:
+        return {
+            "account_id": account_id,
+            "config_status": cfg_status,
+            "enabled": enabled,
+            "max_drawdown_pct": max_pct,
+            "high_water_mark": None,
+            "current_equity": None,
+            "current_drawdown_pct": None,
+            "drawdown_status": "DISABLED" if (cfg is not None and not enabled) else "UNINITIALIZED",
+            "latest_snapshot_timestamp": None,
+            "equity_source": None,
+            "provenance": None,
+            "updated_at": None,
+        }
+
+    return {
+        "account_id": account_id,
+        "config_status": cfg_status,
+        "enabled": enabled,
+        "max_drawdown_pct": max_pct,
+        "high_water_mark": st["high_water_mark"],
+        "current_equity": st["current_equity"],
+        "current_drawdown_pct": st["current_drawdown_pct"],
+        "drawdown_status": st["drawdown_status"],
+        "latest_snapshot_timestamp": st["latest_snapshot_timestamp"],
+        "equity_source": st["equity_source"],
+        "provenance": st["provenance"],
+        "updated_at": st["updated_at"],
+    }
+
+
+@v1_router.get("/risk/drawdown/audit", tags=["Risk"])
+async def get_drawdown_audit(request: Request):
+    """Admin-only endpoint to inspect account-specific Multi-Day Drawdown audit history."""
+    _validate_admin_token(request)
+    account_id = _resolve_admin_drawdown_account(request)
+    from core.live_risk_engine import LiveRiskEngine
+    rows = LiveRiskEngine.get_instance().tracker.get_account_drawdown_audit(account_id)
+    return {
+        "account_id": account_id,
+        "audit": rows,
+        "count": len(rows),
+    }
+
+
 # -----------------------------------------------------------------------------
 # SPRINT-162 — ENTERPRISE PAPER TRADING ENGINE ENDPOINTS
 # -----------------------------------------------------------------------------
@@ -5746,6 +5967,68 @@ async def reset_paper_account_alias(request: Request):
 
 
 
+def _mask_account_id(raw_id: Any) -> Optional[str]:
+    if raw_id is None:
+        return None
+    s = str(raw_id).strip()
+    if not s:
+        return None
+    if len(s) <= 4:
+        return "*" * len(s)
+    return ("*" * (len(s) - 4)) + s[-4:]
+
+
+def _extract_broker_token_expiry(broker_obj: Any) -> Optional[Any]:
+    if broker_obj is None:
+        return None
+    for attr in ("token_expires_at", "token_expiry"):
+        val = getattr(broker_obj, attr, None)
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)):
+            if math.isfinite(float(val)) and float(val) > 0:
+                return val
+            continue
+        s = str(val).strip()
+        if s:
+            return s
+    return None
+
+
+def _finite_float_or_none(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _broker_adapter_name(broker_obj: Any) -> Optional[str]:
+    if broker_obj is None:
+        return None
+    return type(broker_obj).__name__.lower().replace("broker", "")
+
+
+def _resolve_broker_account_id(broker_obj: Any, provider_label: Optional[str] = None) -> Optional[str]:
+    """Resolves canonical server-side account identity (e.g. PAYTM:<CLIENT_ID>) from authenticated broker."""
+    if broker_obj is None or getattr(broker_obj, "is_connected", False) is not True:
+        return None
+    raw_id = getattr(broker_obj, "expected_client_id", None)
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        raw_id = getattr(broker_obj, "client_id", None)
+    if not isinstance(raw_id, str):
+        return None
+    cid = raw_id.strip()
+    if not cid or cid.upper() in ("PRIMARY", "UNKNOWN", "NONE", "NULL"):
+        return None
+    prefix = (provider_label or _broker_adapter_name(broker_obj) or "BROKER").strip().upper()
+    if prefix.startswith("_FAKE"):
+        prefix = "PAYTM"
+    return f"{prefix}:{cid}"
+
+
 # Multi-Broker Management Endpoints (SPRINT-276)
 @v1_router.get("/brokers", tags=["Brokers"])
 async def get_brokers(request: Request = None):
@@ -5755,61 +6038,107 @@ async def get_brokers(request: Request = None):
     try:
         from broker.broker_manager import BrokerManager
         bm = BrokerManager()
-        active_name = type(bm.active_broker).__name__.lower().replace("broker", "") if bm.active_broker else "paytm"
+        active_broker = bm.get_broker()
+        active_name = _broker_adapter_name(active_broker)
         now_b = time.time()
         paytm_auth = _check_paytm_authenticated(now_b)
-        
+
+        def _broker_token_state(name_key: str, default_auth: bool, default_conn: bool, token_attr: str):
+            if active_broker is not None and active_name == name_key:
+                has_tok = bool(getattr(active_broker, token_attr, None))
+                is_conn = bool(getattr(active_broker, "is_connected", False)) or has_tok
+                is_auth = has_tok or (name_key == "paytm" and paytm_auth)
+                return is_conn, is_auth, active_broker
+            return default_conn, default_auth, None
+
+        paytm_conn, paytm_is_auth, paytm_obj = _broker_adapter_name(active_broker) == "paytm" and (
+            bool(getattr(active_broker, "is_connected", False)) or paytm_auth,
+            paytm_auth,
+            active_broker,
+        ) or (paytm_auth, paytm_auth, None)
+        dhan_conn, dhan_auth, dhan_obj = _broker_token_state("dhan", False, False, "access_token")
+        zerodha_conn, zerodha_auth, zerodha_obj = _broker_token_state("zerodha", False, False, "access_token")
+        angel_conn, angel_auth, angel_obj = _broker_token_state("angel", False, False, "auth_token")
+
         brokers_list = [
             {
                 "name": "paytm",
                 "displayName": "Paytm Money (Primary)",
-                "connected": paytm_auth,
-                "authenticated": paytm_auth,
+                "connected": paytm_conn,
+                "authenticated": paytm_is_auth,
                 "supportedFeatures": ["Orders", "Holdings", "Positions", "Funds", "Option Chain"],
-                "health": "ONLINE" if paytm_auth else "AUTH_REQUIRED",
-                "lastRefresh": now_b
+                "health": "ONLINE" if paytm_is_auth else "AUTH_REQUIRED",
+                "lastRefresh": now_b,
+                "token_expires_at": _extract_broker_token_expiry(paytm_obj),
+                "masked_account_id": _mask_account_id(getattr(paytm_obj, "client_id", None) or getattr(paytm_obj, "account_id", None)),
+                "supports_funds": bool(getattr(paytm_obj, "supports_live_funds", True)) if paytm_obj is not None else False,
             },
             {
                 "name": "dhan",
                 "displayName": "Dhan HQ API",
-                "connected": True if active_name == "dhan" else False,
-                "authenticated": True if (bm.active_broker and active_name == "dhan" and getattr(bm.active_broker, 'access_token', None)) else False,
-                "supportedFeatures": ["Orders", "Holdings", "Positions", "Funds", "Option Chain", "WebSocket"],
-                "health": "ONLINE" if (bm.active_broker and active_name == "dhan" and getattr(bm.active_broker, 'access_token', None)) else "AUTH_REQUIRED",
-                "lastRefresh": now_b
+                "connected": dhan_conn,
+                "authenticated": dhan_auth,
+                "supportedFeatures": ["Orders", "Holdings", "Positions", "Option Chain", "WebSocket"],
+                "health": "ONLINE" if dhan_auth else "AUTH_REQUIRED",
+                "lastRefresh": now_b,
+                "token_expires_at": _extract_broker_token_expiry(dhan_obj),
+                "masked_account_id": _mask_account_id(getattr(dhan_obj, "client_id", None)),
+                "supports_funds": bool(getattr(dhan_obj, "supports_live_funds", False)) if dhan_obj is not None else False,
             },
             {
                 "name": "zerodha",
                 "displayName": "Zerodha Kite Connect",
-                "connected": True if active_name == "zerodha" else False,
-                "authenticated": True if (bm.active_broker and active_name == "zerodha" and getattr(bm.active_broker, 'access_token', None)) else False,
-                "supportedFeatures": ["Orders", "Holdings", "Positions", "Funds", "WebSocket"],
-                "health": "ONLINE" if (bm.active_broker and active_name == "zerodha" and getattr(bm.active_broker, 'access_token', None)) else "AUTH_REQUIRED",
-                "lastRefresh": now_b
+                "connected": zerodha_conn,
+                "authenticated": zerodha_auth,
+                "supportedFeatures": ["Orders", "Holdings", "Positions", "WebSocket"],
+                "health": "ONLINE" if zerodha_auth else "AUTH_REQUIRED",
+                "lastRefresh": now_b,
+                "token_expires_at": _extract_broker_token_expiry(zerodha_obj),
+                "masked_account_id": _mask_account_id(getattr(zerodha_obj, "client_id", None)),
+                "supports_funds": bool(getattr(zerodha_obj, "supports_live_funds", False)) if zerodha_obj is not None else False,
             },
             {
                 "name": "angel",
                 "displayName": "Angel One SmartAPI",
-                "connected": True if active_name == "angel" else False,
-                "authenticated": True if (bm.active_broker and active_name == "angel" and getattr(bm.active_broker, 'auth_token', None)) else False,
-                "supportedFeatures": ["Orders", "Holdings", "Positions", "Funds", "WebSocket"],
-                "health": "ONLINE" if (bm.active_broker and active_name == "angel" and getattr(bm.active_broker, 'auth_token', None)) else "AUTH_REQUIRED",
-                "lastRefresh": now_b
-            }
+                "connected": angel_conn,
+                "authenticated": angel_auth,
+                "supportedFeatures": ["Orders", "Holdings", "Positions", "WebSocket"],
+                "health": "ONLINE" if angel_auth else "AUTH_REQUIRED",
+                "lastRefresh": now_b,
+                "token_expires_at": _extract_broker_token_expiry(angel_obj),
+                "masked_account_id": _mask_account_id(getattr(angel_obj, "client_id", None)),
+                "supports_funds": bool(getattr(angel_obj, "supports_live_funds", False)) if angel_obj is not None else False,
+            },
         ]
+
+        raw_secondary = getattr(bm, "secondary_broker", None)
+        secondary_broker = str(raw_secondary).strip() if raw_secondary and str(raw_secondary).strip() else "NOT_CONFIGURED"
+
         meta = _get_provider_metadata()
         return {
             "status": "ok",
             "activeBroker": active_name,
+            "active_provider": active_name.upper() if active_name else "UNKNOWN",
+            "token_expires_at": _extract_broker_token_expiry(active_broker),
+            "masked_account_id": _mask_account_id(
+                getattr(active_broker, "client_id", None) or getattr(active_broker, "account_id", None)
+            ),
+            "secondary_broker": secondary_broker,
+            "funds_supported": bool(active_broker is not None and getattr(active_broker, "supports_live_funds", False) is True),
             "availableBrokers": brokers_list,
-            **meta
+            **meta,
         }
     except Exception as e:
         logger.error(f"Error fetching brokers: {e}", exc_info=True)
         meta = _get_provider_metadata()
         return {
             "status": "ok",
-            "activeBroker": "paytm",
+            "activeBroker": None,
+            "active_provider": "UNKNOWN",
+            "token_expires_at": None,
+            "masked_account_id": None,
+            "secondary_broker": "NOT_CONFIGURED",
+            "funds_supported": False,
             "availableBrokers": [
                 {
                     "name": "paytm",
@@ -5818,37 +6147,243 @@ async def get_brokers(request: Request = None):
                     "authenticated": False,
                     "supportedFeatures": ["Orders", "Holdings", "Positions", "Funds", "Option Chain"],
                     "health": "AUTH_REQUIRED",
-                    "lastRefresh": time.time()
+                    "lastRefresh": time.time(),
+                    "token_expires_at": None,
+                    "masked_account_id": None,
+                    "supports_funds": False,
                 },
                 {
                     "name": "dhan",
                     "displayName": "Dhan HQ API",
                     "connected": False,
                     "authenticated": False,
-                    "supportedFeatures": ["Orders", "Holdings", "Positions", "Funds", "Option Chain", "WebSocket"],
+                    "supportedFeatures": ["Orders", "Holdings", "Positions", "Option Chain", "WebSocket"],
                     "health": "AUTH_REQUIRED",
-                    "lastRefresh": time.time()
+                    "lastRefresh": time.time(),
+                    "token_expires_at": None,
+                    "masked_account_id": None,
+                    "supports_funds": False,
                 },
                 {
                     "name": "zerodha",
                     "displayName": "Zerodha Kite Connect",
                     "connected": False,
                     "authenticated": False,
-                    "supportedFeatures": ["Orders", "Holdings", "Positions", "Funds", "WebSocket"],
+                    "supportedFeatures": ["Orders", "Holdings", "Positions", "WebSocket"],
                     "health": "AUTH_REQUIRED",
-                    "lastRefresh": time.time()
+                    "lastRefresh": time.time(),
+                    "token_expires_at": None,
+                    "masked_account_id": None,
+                    "supports_funds": False,
                 },
                 {
                     "name": "angel",
                     "displayName": "Angel One SmartAPI",
                     "connected": False,
                     "authenticated": False,
-                    "supportedFeatures": ["Orders", "Holdings", "Positions", "Funds"],
+                    "supportedFeatures": ["Orders", "Holdings", "Positions"],
                     "health": "AUTH_REQUIRED",
-                    "lastRefresh": time.time()
-                }
+                    "lastRefresh": time.time(),
+                    "token_expires_at": None,
+                    "masked_account_id": None,
+                    "supports_funds": False,
+                },
             ],
-            **meta
+            **meta,
+        }
+
+
+@v1_router.get("/brokers/funds", tags=["Brokers"])
+async def get_broker_funds(request: Request = None):
+    """Read-only live broker funds/margin endpoint. Never uses Paper Trading data."""
+    if request is not None:
+        _validate_trading_token(request)
+    from broker.broker_manager import BrokerManager
+    from broker.utils.exceptions import BrokerAuthError, TokenExpiredError
+
+    bm = BrokerManager()
+    broker = bm.get_broker()
+    meta = _get_provider_metadata()
+
+    if broker is None:
+        return {
+            "status": "UNAVAILABLE",
+            "available": False,
+            "provider": None,
+            "account_id": None,
+            "available_cash": None,
+            "used_margin": None,
+            "available_margin": None,
+            "buying_power": None,
+            "total_capital": None,
+            "collateral": None,
+            "currency": "INR",
+            "as_of": None,
+            "retrieved_at": None,
+            "broker_timestamp": None,
+            "data_availability": "UNAVAILABLE",
+            "provenance": None,
+            "reason_code": "NO_ACTIVE_BROKER",
+            "message": "No active broker configured.",
+            **meta,
+        }
+
+    active_name = _broker_adapter_name(broker) or "unknown"
+    provider_label = active_name.upper()
+
+    if getattr(broker, "supports_live_funds", False) is not True:
+        return {
+            "status": "UNSUPPORTED",
+            "available": False,
+            "provider": provider_label,
+            "account_id": None,
+            "available_cash": None,
+            "used_margin": None,
+            "available_margin": None,
+            "buying_power": None,
+            "total_capital": None,
+            "collateral": None,
+            "currency": "INR",
+            "as_of": None,
+            "retrieved_at": None,
+            "broker_timestamp": None,
+            "data_availability": "UNAVAILABLE",
+            "provenance": None,
+            "reason_code": "UNSUPPORTED_BROKER_FUNDS",
+            "message": f"Active broker '{active_name}' does not support live funds.",
+            **meta,
+        }
+
+    if not getattr(broker, "is_connected", False):
+        return {
+            "status": "UNAUTHENTICATED",
+            "available": False,
+            "provider": provider_label,
+            "account_id": None,
+            "available_cash": None,
+            "used_margin": None,
+            "available_margin": None,
+            "buying_power": None,
+            "total_capital": None,
+            "collateral": None,
+            "currency": "INR",
+            "as_of": None,
+            "retrieved_at": None,
+            "broker_timestamp": None,
+            "data_availability": "UNAVAILABLE",
+            "provenance": None,
+            "reason_code": "BROKER_UNAUTHENTICATED",
+            "message": "Active broker is not connected or authenticated.",
+            **meta,
+        }
+
+    try:
+        server_account_id = _resolve_broker_account_id(broker, provider_label)
+        funds_obj = broker.get_funds()
+        if isinstance(funds_obj, dict):
+            avail_cash = _finite_float_or_none(funds_obj.get("available_cash"))
+            used_margin = _finite_float_or_none(funds_obj.get("used_margin"))
+            avail_margin = _finite_float_or_none(funds_obj.get("available_margin"))
+            buying_power = _finite_float_or_none(funds_obj.get("buying_power"))
+            total_capital = _finite_float_or_none(funds_obj.get("total_capital"))
+            collateral = _finite_float_or_none(funds_obj.get("collateral"))
+            currency = str(funds_obj.get("currency") or "INR")
+            as_of = funds_obj.get("as_of") or time.time()
+            retrieved_at = funds_obj.get("retrieved_at") or datetime.now(IST_TZ).isoformat()
+            broker_timestamp = funds_obj.get("broker_timestamp")
+            data_availability = funds_obj.get("data_availability")
+            provenance = funds_obj.get("provenance")
+            payload_account_id = funds_obj.get("account_id")
+        else:
+            avail_cash = _finite_float_or_none(getattr(funds_obj, "available_cash", None))
+            used_margin = _finite_float_or_none(getattr(funds_obj, "used_margin", None))
+            avail_margin = _finite_float_or_none(getattr(funds_obj, "available_margin", None))
+            buying_power = _finite_float_or_none(getattr(funds_obj, "buying_power", None))
+            total_capital = _finite_float_or_none(getattr(funds_obj, "total_capital", None))
+            collateral = _finite_float_or_none(getattr(funds_obj, "collateral", None))
+            currency = "INR"
+            as_of = time.time()
+            retrieved_at = getattr(funds_obj, "retrieved_at", None) or datetime.now(IST_TZ).isoformat()
+            broker_timestamp = getattr(funds_obj, "broker_timestamp", None)
+            data_availability = getattr(funds_obj, "data_availability", None)
+            provenance = getattr(funds_obj, "provenance", None)
+            payload_account_id = getattr(funds_obj, "account_id", None)
+
+        if payload_account_id and server_account_id and str(payload_account_id).strip() != server_account_id:
+            return {
+                "status": "ERROR",
+                "available": False,
+                "provider": provider_label,
+                "account_id": None,
+                "available_cash": None,
+                "used_margin": None,
+                "available_margin": None,
+                "buying_power": None,
+                "total_capital": None,
+                "collateral": None,
+                "currency": currency,
+                "as_of": None,
+                "retrieved_at": None,
+                "broker_timestamp": None,
+                "data_availability": "UNAVAILABLE",
+                "provenance": None,
+                "reason_code": "ACCOUNT_IDENTITY_MISMATCH",
+                "message": "Broker funds account_id mismatch with authenticated broker identity.",
+                **meta,
+            }
+
+        resolved_acc = payload_account_id or server_account_id
+        return {
+            "status": "OK",
+            "available": True,
+            "provider": provider_label,
+            "account_id": resolved_acc,
+            "available_cash": avail_cash,
+            "used_margin": used_margin,
+            "available_margin": avail_margin,
+            "buying_power": buying_power,
+            "total_capital": total_capital,
+            "collateral": collateral,
+            "currency": currency,
+            "as_of": as_of,
+            "retrieved_at": retrieved_at,
+            "broker_timestamp": broker_timestamp,
+            "data_availability": data_availability,
+            "provenance": provenance,
+            "reason_code": None,
+            **meta,
+        }
+    except (BrokerAuthError, TokenExpiredError) as e:
+        logger.warning(f"Live funds auth error for broker '{active_name}': {e}")
+        return {
+            "status": "UNAUTHENTICATED",
+            "available": False,
+            "provider": provider_label,
+            "available_cash": None,
+            "used_margin": None,
+            "available_margin": None,
+            "buying_power": None,
+            "currency": "INR",
+            "as_of": None,
+            "reason_code": "BROKER_AUTH_ERROR",
+            "message": str(e),
+            **meta,
+        }
+    except Exception as e:
+        logger.warning(f"Live funds fetch error for broker '{active_name}': {e}")
+        return {
+            "status": "ERROR",
+            "available": False,
+            "provider": provider_label,
+            "available_cash": None,
+            "used_margin": None,
+            "available_margin": None,
+            "buying_power": None,
+            "currency": "INR",
+            "as_of": None,
+            "reason_code": "FUNDS_FETCH_ERROR",
+            "message": str(e),
+            **meta,
         }
 
 
@@ -5899,17 +6434,55 @@ async def get_broker_holdings(request: Request = None):
         }
 
     try:
+        server_account_id = _resolve_broker_account_id(broker, active_name.upper())
+        default_retrieved_at = datetime.now(IST_TZ).isoformat()
         holdings = broker.get_holdings()
         serialized = []
+        top_broker_ts = None
+        top_retrieved_at = None
         for h in holdings:
+            item_acc = getattr(h, "account_id", None)
+            if item_acc and server_account_id and str(item_acc).strip() != server_account_id:
+                return {
+                    "holdings": [],
+                    "broker_connected": False,
+                    "active_broker": active_name,
+                    "account_id": None,
+                    "status": "BROKER_ERROR",
+                    "message": "Broker holdings account_id mismatch with authenticated broker identity.",
+                    **meta,
+                    "provider_health": "DEGRADED",
+                }
+            ltp_val = _finite_float_or_none(getattr(h, "ltp", None))
+            avg_val = _finite_float_or_none(getattr(h, "avg_price", None))
+            unreal_val = _finite_float_or_none(getattr(h, "unrealized_pnl", None))
+            real_val = _finite_float_or_none(getattr(h, "realized_pnl", None))
+            total_val = _finite_float_or_none(getattr(h, "total_pnl", None))
+            price_avail = getattr(h, "price_available", ltp_val is not None)
+            data_avail = getattr(h, "data_availability", "AVAILABLE" if price_avail else "PRICE_UNAVAILABLE")
+            item_ret = getattr(h, "retrieved_at", None) or default_retrieved_at
+            item_bts = getattr(h, "broker_timestamp", None)
+            if top_retrieved_at is None:
+                top_retrieved_at = item_ret
+            if top_broker_ts is None and item_bts is not None:
+                top_broker_ts = item_bts
+
             entry = {
+                "account_id": item_acc or server_account_id,
                 "symbol": h.symbol,
                 "qty": h.qty,
-                "avg_price": h.avg_price,
-                "ltp": h.ltp,
-                "realized_pnl": h.realized_pnl,
-                "unrealized_pnl": h.unrealized_pnl,
-                "total_pnl": h.total_pnl,
+                "quantity": h.qty,
+                "avg_price": avg_val,
+                "ltp": ltp_val,
+                "current_price": ltp_val,
+                "realized_pnl": real_val,
+                "unrealized_pnl": unreal_val,
+                "total_pnl": total_val,
+                "price_available": bool(price_avail),
+                "data_availability": data_avail,
+                "retrieved_at": item_ret,
+                "broker_timestamp": item_bts,
+                "provenance": getattr(h, "provenance", None),
             }
             exch = getattr(h, "exchange", None)
             if exch is not None and str(exch).strip():
@@ -5920,9 +6493,12 @@ async def get_broker_holdings(request: Request = None):
             "holdings": serialized,
             "broker_connected": True,
             "active_broker": active_name,
+            "account_id": server_account_id,
             "status": "OK",
             "source": "LIVE_BROKER",
             "timestamp": time.time(),
+            "retrieved_at": top_retrieved_at or default_retrieved_at,
+            "broker_timestamp": top_broker_ts,
             **meta,
             "provider_health": "HEALTHY",
         }
@@ -5943,6 +6519,158 @@ async def get_broker_holdings(request: Request = None):
             "holdings": [],
             "broker_connected": False,
             "active_broker": active_name,
+            "status": "BROKER_ERROR",
+            "message": str(e),
+            **meta,
+            "provider_health": "DEGRADED",
+        }
+
+
+@v1_router.get("/brokers/positions", tags=["Brokers"])
+async def get_broker_positions(request: Request = None):
+    """Read-only account-specific live broker positions endpoint. Never uses Paper Trading data."""
+    if request is not None:
+        _validate_trading_token(request)
+    from broker.broker_manager import BrokerManager
+    from broker.utils.exceptions import BrokerAuthError, TokenExpiredError
+
+    bm = BrokerManager()
+    broker = bm.get_broker()
+    meta = _get_provider_metadata()
+
+    if broker is None:
+        return {
+            "positions": [],
+            "broker_connected": False,
+            "active_broker": None,
+            "account_id": None,
+            "status": "BROKER_UNCONFIGURED",
+            "message": "No active broker configured.",
+            **meta,
+            "provider_health": "DEGRADED",
+        }
+
+    active_name = _broker_adapter_name(broker) or "unknown"
+    supports_pos = getattr(
+        broker,
+        "supports_live_positions",
+        getattr(broker, "supports_live_holdings", False),
+    )
+    if supports_pos is not True:
+        return {
+            "positions": [],
+            "broker_connected": False,
+            "active_broker": active_name,
+            "account_id": None,
+            "status": "BROKER_UNSUPPORTED",
+            "message": f"Active broker '{active_name}' does not support live positions.",
+            **meta,
+            "provider_health": "DEGRADED",
+        }
+
+    if not getattr(broker, "is_connected", False):
+        return {
+            "positions": [],
+            "broker_connected": False,
+            "active_broker": active_name,
+            "account_id": None,
+            "status": "BROKER_AUTH_ERROR",
+            "message": "Active broker is not connected or authenticated.",
+            **meta,
+            "provider_health": "DEGRADED",
+        }
+
+    try:
+        server_account_id = _resolve_broker_account_id(broker, active_name.upper())
+        default_retrieved_at = datetime.now(IST_TZ).isoformat()
+        positions = broker.get_positions()
+        serialized = []
+        top_broker_ts = None
+        top_retrieved_at = None
+        for p in positions:
+            item_acc = getattr(p, "account_id", None)
+            if item_acc and server_account_id and str(item_acc).strip() != server_account_id:
+                return {
+                    "positions": [],
+                    "broker_connected": False,
+                    "active_broker": active_name,
+                    "account_id": None,
+                    "status": "BROKER_ERROR",
+                    "message": "Broker positions account_id mismatch with authenticated broker identity.",
+                    **meta,
+                    "provider_health": "DEGRADED",
+                }
+            ltp_val = _finite_float_or_none(getattr(p, "ltp", None))
+            buy_val = _finite_float_or_none(getattr(p, "avg_price", None))
+            real_val = _finite_float_or_none(getattr(p, "realized_pnl", None))
+            unreal_val = _finite_float_or_none(getattr(p, "unrealized_pnl", None))
+            total_val = _finite_float_or_none(getattr(p, "total_pnl", None))
+            price_avail = getattr(p, "price_available", ltp_val is not None)
+            data_avail = getattr(p, "data_availability", "AVAILABLE" if price_avail else "PRICE_UNAVAILABLE")
+            item_ret = getattr(p, "retrieved_at", None) or default_retrieved_at
+            item_bts = getattr(p, "broker_timestamp", None)
+            if top_retrieved_at is None:
+                top_retrieved_at = item_ret
+            if top_broker_ts is None and item_bts is not None:
+                top_broker_ts = item_bts
+
+            entry = {
+                "account_id": item_acc or server_account_id,
+                "symbol": p.symbol,
+                "qty": p.qty,
+                "quantity": p.qty,
+                "buy_price": buy_val,
+                "avg_price": buy_val,
+                "ltp": ltp_val,
+                "realized_pnl": real_val,
+                "unrealized_pnl": unreal_val,
+                "total_pnl": total_val,
+                "price_available": bool(price_avail),
+                "data_availability": data_avail,
+                "retrieved_at": item_ret,
+                "broker_timestamp": item_bts,
+                "provenance": getattr(p, "provenance", None),
+            }
+            prod = getattr(p, "product", None)
+            if prod is not None and str(prod).strip():
+                entry["product"] = str(prod).strip().upper()
+            exch = getattr(p, "exchange", None)
+            if exch is not None and str(exch).strip():
+                entry["exchange"] = str(exch).strip().upper()
+            serialized.append(entry)
+
+        return {
+            "positions": serialized,
+            "broker_connected": True,
+            "active_broker": active_name,
+            "account_id": server_account_id,
+            "status": "OK",
+            "source": "LIVE_BROKER",
+            "timestamp": time.time(),
+            "retrieved_at": top_retrieved_at or default_retrieved_at,
+            "broker_timestamp": top_broker_ts,
+            **meta,
+            "provider_health": "HEALTHY",
+        }
+    except (BrokerAuthError, TokenExpiredError) as e:
+        logger.warning(f"Live positions auth error for broker '{active_name}': {e}")
+        return {
+            "positions": [],
+            "broker_connected": False,
+            "active_broker": active_name,
+            "account_id": None,
+            "status": "BROKER_AUTH_ERROR",
+            "message": str(e),
+            **meta,
+            "provider_health": "DEGRADED",
+        }
+    except Exception as e:
+        logger.warning(f"Live positions fetch error for broker '{active_name}': {e}")
+        return {
+            "positions": [],
+            "broker_connected": False,
+            "active_broker": active_name,
+            "account_id": None,
             "status": "BROKER_ERROR",
             "message": str(e),
             **meta,
@@ -5976,6 +6704,8 @@ async def switch_broker(request: Request):
         logger.error(f"Error switching broker: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
+
+# ---------------------------------------------------------------------------
 # Paytm Money OAuth Endpoints (Mobile / Web Callback Flow)
 # Note: Single-worker deployment assumed (ops/gunicorn_conf.py workers=1).
 # ---------------------------------------------------------------------------
@@ -6147,6 +6877,13 @@ async def start_paytm_oauth(request: Request):
             "expires_at": expires_at_iso,
         }
         _PAYTM_OAUTH_STATE_INDEX[state] = transaction_id
+        active_tx_count = len(_PAYTM_OAUTH_TRANSACTIONS)
+
+    logger.info(
+        "Paytm OAuth session_created | ttl_seconds=%d active_transactions=%d",
+        _PAYTM_OAUTH_TTL_SECONDS,
+        active_tx_count,
+    )
 
     query = _paytm_oauth_urllib_parse.urlencode({"apiKey": api_key, "state": state})
     login_url = f"https://login.paytmmoney.com/merchant-login?{query}"
@@ -6171,11 +6908,53 @@ async def paytm_oauth_callback(
     """Handle Paytm Money OAuth redirect callback using single-use expiring state."""
     now = _paytm_oauth_time.time()
     state_clean = (state or "").strip()
+    has_state = bool(state_clean)
+    req_token = (requestToken or request_token or "").strip()
+    has_request_token = bool(req_token)
 
     with _PAYTM_OAUTH_LOCK:
-        tx_id = _PAYTM_OAUTH_STATE_INDEX.get(state_clean) if state_clean else None
+        tx_id = _PAYTM_OAUTH_STATE_INDEX.get(state_clean) if has_state else None
         tx = _PAYTM_OAUTH_TRANSACTIONS.get(tx_id) if tx_id else None
         if tx is None or tx.get("state_consumed"):
+            session_found = False
+            state_consumed = False
+            session_age_seconds: _PaytmOAuthOptional[float] = None
+            if tx is not None:
+                session_found = True
+                state_consumed = bool(tx.get("state_consumed"))
+                created_at = tx.get("created_at_epoch")
+                if isinstance(created_at, (int, float)):
+                    session_age_seconds = round(max(0.0, now - float(created_at)), 2)
+                rejection_reason = "already_consumed" if state_consumed else "invalid_callback_session"
+            elif not has_state:
+                rejection_reason = "missing_state"
+            else:
+                consumed_tx = next(
+                    (
+                        t for t in _PAYTM_OAUTH_TRANSACTIONS.values()
+                        if t.get("state") == state_clean and t.get("state_consumed")
+                    ),
+                    None,
+                )
+                if consumed_tx is not None:
+                    session_found = True
+                    state_consumed = True
+                    created_at = consumed_tx.get("created_at_epoch")
+                    if isinstance(created_at, (int, float)):
+                        session_age_seconds = round(max(0.0, now - float(created_at)), 2)
+                    rejection_reason = "already_consumed"
+                else:
+                    rejection_reason = "unknown_or_expired_state"
+
+            logger.warning(
+                "Paytm OAuth callback_rejected | has_state=%s has_request_token=%s session_found=%s state_consumed=%s rejection_reason=%s session_age_seconds=%s",
+                has_state,
+                has_request_token,
+                session_found,
+                state_consumed,
+                rejection_reason,
+                session_age_seconds,
+            )
             return _safe_oauth_html(
                 "Paytm Login Failed",
                 "Invalid or Expired Session",
@@ -6186,10 +6965,25 @@ async def paytm_oauth_callback(
         # Consume state atomically before any external network calls.
         tx["state_consumed"] = True
         _PAYTM_OAUTH_STATE_INDEX.pop(state_clean, None)
+        created_at = tx.get("created_at_epoch")
+        session_age_seconds = (
+            round(max(0.0, now - float(created_at)), 2)
+            if isinstance(created_at, (int, float))
+            else None
+        )
 
         if now > tx["expires_at_epoch"]:
             tx["status"] = "FAILED"
             tx["message"] = "OAuth session expired. Please try again."
+            logger.warning(
+                "Paytm OAuth callback_rejected | has_state=%s has_request_token=%s session_found=%s state_consumed=%s rejection_reason=%s session_age_seconds=%s",
+                has_state,
+                has_request_token,
+                True,
+                True,
+                "unknown_or_expired_state",
+                session_age_seconds,
+            )
             return _safe_oauth_html(
                 "Paytm Login Expired",
                 "Session Expired",
@@ -6201,6 +6995,15 @@ async def paytm_oauth_callback(
         with _PAYTM_OAUTH_LOCK:
             tx["status"] = "FAILED"
             tx["message"] = "Paytm authorization was declined or failed."
+        logger.warning(
+            "Paytm OAuth callback_rejected | has_state=%s has_request_token=%s session_found=%s state_consumed=%s rejection_reason=%s session_age_seconds=%s",
+            has_state,
+            has_request_token,
+            True,
+            True,
+            "oauth_provider_error",
+            session_age_seconds,
+        )
         return _safe_oauth_html(
             "Paytm Login Cancelled",
             "Authorization Not Completed",
@@ -6208,11 +7011,19 @@ async def paytm_oauth_callback(
             status_code=400,
         )
 
-    req_token = (requestToken or request_token or "").strip()
     if not req_token:
         with _PAYTM_OAUTH_LOCK:
             tx["status"] = "FAILED"
             tx["message"] = "Missing request token from Paytm callback."
+        logger.warning(
+            "Paytm OAuth callback_rejected | has_state=%s has_request_token=%s session_found=%s state_consumed=%s rejection_reason=%s session_age_seconds=%s",
+            has_state,
+            False,
+            True,
+            True,
+            "missing_request_token",
+            session_age_seconds,
+        )
         return _safe_oauth_html(
             "Paytm Login Failed",
             "Missing Authorization Token",
@@ -6280,6 +7091,15 @@ async def paytm_oauth_callback(
             tx["has_expected_client_id"] = has_client_id
             tx["message"] = "Paytm Money authentication completed."
 
+        logger.info(
+            "Paytm OAuth callback_completed | has_state=%s has_request_token=%s session_found=%s state_consumed=%s has_expected_client_id=%s session_age_seconds=%s",
+            has_state,
+            has_request_token,
+            True,
+            True,
+            has_client_id,
+            session_age_seconds,
+        )
         return _safe_oauth_html(
             "Paytm Login Complete",
             "Paytm Money Connected",

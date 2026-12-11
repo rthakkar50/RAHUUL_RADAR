@@ -30,14 +30,31 @@ class UnifiedScannerCard extends StatelessWidget {
   });
 
   Color get sigColor {
-    final sig = item.signal.toUpperCase();
+    final sig = item.signal?.trim().toUpperCase() ?? '';
     if (sig.contains('BUY')) return Colors.greenAccent;
     if (sig.contains('SELL')) return Colors.redAccent;
     return Colors.amberAccent;
   }
 
+  String _fmtCurrency(double? val) {
+    if (val == null || !val.isFinite) return '--';
+    return '₹${val.toStringAsFixed(2)}';
+  }
+
   @override
   Widget build(BuildContext context) {
+    final String sigLabel =
+        (item.signal != null && item.signal!.trim().isNotEmpty)
+        ? item.signal!.trim().toUpperCase()
+        : '--';
+    final String scoreStr = (item.score != null && item.score!.isFinite)
+        ? item.score!.toStringAsFixed(1)
+        : '--';
+    final String confStr =
+        (item.confidence != null && item.confidence!.isFinite)
+        ? '${item.confidence!.toStringAsFixed(0)}%'
+        : '--';
+
     final String footerNote;
     final Color footerColor;
     if (isStale) {
@@ -47,13 +64,14 @@ class UnifiedScannerCard extends StatelessWidget {
       footerNote = '⚠️ Fallback Feed • Verify Broker LTP Before Entry';
       footerColor = Colors.amberAccent;
     } else if (marketStatus.toUpperCase() == 'CLOSED') {
-      footerNote = 'Market Closed • Last Recorded Setup (${item.riskGrade} Risk)';
+      footerNote =
+          'Market Closed • Last Recorded Setup (${item.riskGrade} Risk)';
       footerColor = Colors.white70;
     } else if (item.entryDecision.isNotEmpty) {
       footerNote = 'Decision: ${item.entryDecision} • Risk: ${item.riskGrade}';
       footerColor = sigColor;
     } else {
-      footerNote = 'Signal: ${item.signal} • Risk Grade: ${item.riskGrade}';
+      footerNote = 'Signal: $sigLabel • Risk Grade: ${item.riskGrade}';
       footerColor = sigColor;
     }
 
@@ -85,9 +103,16 @@ class UnifiedScannerCard extends StatelessWidget {
                       children: [
                         Text(
                           item.symbol,
-                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 16,
+                          ),
                         ),
-                        _badge(isStale ? '${item.signal} (CACHED)' : item.signal, isStale ? Colors.amberAccent : sigColor),
+                        _badge(
+                          isStale ? '$sigLabel (CACHED)' : sigLabel,
+                          isStale ? Colors.amberAccent : sigColor,
+                        ),
                         if (isHeld)
                           _badge('Holding', Colors.purpleAccent)
                         else if (isPending)
@@ -100,15 +125,24 @@ class UnifiedScannerCard extends StatelessWidget {
                   Row(
                     children: [
                       Text(
-                        'Score: ${item.score.toStringAsFixed(1)} (${item.confidence.toStringAsFixed(0)}%)',
-                        style: TextStyle(color: sigColor, fontWeight: FontWeight.bold, fontSize: 12),
+                        'Score: $scoreStr ($confStr)',
+                        style: TextStyle(
+                          color: sigColor,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 12,
+                        ),
                       ),
                       const SizedBox(width: 4),
                       IconButton(
-                        icon: const Icon(Icons.info_outline, size: 16, color: Colors.cyanAccent),
+                        icon: const Icon(
+                          Icons.info_outline,
+                          size: 16,
+                          color: Colors.cyanAccent,
+                        ),
                         padding: EdgeInsets.zero,
                         constraints: const BoxConstraints(),
-                        onPressed: () => ScannerInspectorDialog.show(context, item),
+                        onPressed: () =>
+                            ScannerInspectorDialog.show(context, item),
                       ),
                     ],
                   ),
@@ -120,8 +154,14 @@ class UnifiedScannerCard extends StatelessWidget {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  _chip('Trend: ${item.trend}', item.signal == 'SELL' ? Colors.redAccent : Colors.greenAccent),
-                  _chip('Grade: ${item.tradeGrade} | Risk: ${item.riskGrade}', Colors.lightGreenAccent),
+                  _chip(
+                    'Trend: ${item.trend}',
+                    sigLabel == 'SELL' ? Colors.redAccent : Colors.greenAccent,
+                  ),
+                  _chip(
+                    'Grade: ${item.tradeGrade} | Risk: ${item.riskGrade}',
+                    Colors.lightGreenAccent,
+                  ),
                   _chip('R:R ${item.riskReward}', Colors.cyanAccent),
                 ],
               ),
@@ -129,11 +169,11 @@ class UnifiedScannerCard extends StatelessWidget {
 
               // Trade Metrics Grid
               Text(
-                'Entry: ₹${item.entry.toStringAsFixed(2)} • Price: ₹${item.price.toStringAsFixed(2)} • SL: ₹${item.stopLoss.toStringAsFixed(2)}',
+                'Entry: ${_fmtCurrency(item.entry)} • Price: ${_fmtCurrency(item.price)} • SL: ${_fmtCurrency(item.stopLoss)}',
                 style: const TextStyle(color: Colors.white, fontSize: 12),
               ),
               Text(
-                'T1: ₹${item.target1.toStringAsFixed(2)} • T2: ₹${item.target2.toStringAsFixed(2)} • Vol: ${item.volume} • Data: ${item.timestamp}',
+                'T1: ${_fmtCurrency(item.target1)} • T2: ${_fmtCurrency(item.target2)} • Vol: ${item.volume} • Data: ${item.timestamp}',
                 style: const TextStyle(color: Colors.white70, fontSize: 11),
               ),
               const SizedBox(height: 6),
@@ -146,33 +186,64 @@ class UnifiedScannerCard extends StatelessWidget {
                     child: Text(
                       footerNote,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: footerColor, fontSize: 10, fontWeight: FontWeight.bold),
+                      style: TextStyle(
+                        color: footerColor,
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                   ),
                   Row(
                     children: [
                       GestureDetector(
                         onTap: () => ScannerInspectorDialog.show(context, item),
-                        child: const Text('🔍 Inspect', style: TextStyle(color: Colors.blueAccent, fontSize: 10, fontWeight: FontWeight.bold)),
+                        child: const Text(
+                          '🔍 Inspect',
+                          style: TextStyle(
+                            color: Colors.blueAccent,
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
                       ),
                       const SizedBox(width: 10),
                       if (onCompareSelect != null) ...[
                         GestureDetector(
                           onTap: () => onCompareSelect!(item),
-                          child: const Text('⚡ Compare', style: TextStyle(color: Colors.cyanAccent, fontSize: 10, fontWeight: FontWeight.bold)),
+                          child: const Text(
+                            '⚡ Compare',
+                            style: TextStyle(
+                              color: Colors.cyanAccent,
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
                         ),
                         const SizedBox(width: 10),
                       ],
                       GestureDetector(
                         onTap: () => _showPaperTradeModal(context),
                         child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
                           decoration: BoxDecoration(
                             color: Colors.green.withValues(alpha: 0.2),
                             borderRadius: BorderRadius.circular(4),
-                            border: Border.all(color: Colors.greenAccent, width: 0.8),
+                            border: Border.all(
+                              color: Colors.greenAccent,
+                              width: 0.8,
+                            ),
                           ),
-                          child: const Text('▶ Paper Trade', style: TextStyle(color: Colors.greenAccent, fontSize: 10, fontWeight: FontWeight.bold)),
+                          child: const Text(
+                            '▶ Paper Trade',
+                            style: TextStyle(
+                              color: Colors.greenAccent,
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
                         ),
                       ),
                     ],
@@ -200,7 +271,11 @@ class UnifiedScannerCard extends StatelessWidget {
       ),
       child: Text(
         text,
-        style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.bold),
+        style: TextStyle(
+          color: color,
+          fontSize: 10,
+          fontWeight: FontWeight.bold,
+        ),
       ),
     );
   }
@@ -214,7 +289,11 @@ class UnifiedScannerCard extends StatelessWidget {
       ),
       child: Text(
         text,
-        style: TextStyle(color: color, fontSize: 9, fontWeight: FontWeight.w600),
+        style: TextStyle(
+          color: color,
+          fontSize: 9,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     );
   }

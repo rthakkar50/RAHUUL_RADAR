@@ -66,6 +66,7 @@ class AmbiguousEventsHarness:
         # Mock broker
         self.mock_broker = MagicMock(spec=PaytmBroker)
         self.mock_broker.is_connected = True
+        self.mock_broker.expected_client_id = "TEST_CLIENT_01"
         self.mock_broker.place_order.return_value = "BROKER_ORD_TEST_2001"
 
         # Initialize PaytmOrderEngine

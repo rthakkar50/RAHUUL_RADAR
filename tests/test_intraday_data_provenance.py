@@ -185,6 +185,81 @@ class TestIntradayDataProvenance(unittest.TestCase):
         self.assertEqual(res_bse.payload["latest_candle_timestamp"], "2026-11-26T15:25:00+05:30")
         self.assertEqual(res_bse.payload["scanner_health"]["primary_provider"], "Yahoo Finance (Cached Historical)")
 
+    def test_10_forwards_self_config_and_preserves_di_and_angel_provenance(self):
+        # 1. Default path forwards exact self.config to MarketDataManager
+        service = IntradayScannerService()
+        service.config.market_provider = "angel"
+        service.intraday_engine = MagicMock()
+        service.intraday_engine.evaluate.return_value = {"status": "WAIT", "signal": "WAIT", "reason": "Insufficient Intraday Data"}
+
+        mgr_default = MagicMock()
+        mgr_default.market_provider = "angel"
+        mgr_default.is_connected.return_value = True
+        mgr_default.connect.return_value = True
+        mgr_default.paytm = None
+        mgr_default.yahoo = None
+        mgr_default.last_ohlcv_status = {}
+        mgr_default.ohlcv_provenance_by_key = {
+            ("RELIANCE.NS", "5m"): {
+                "symbol": "RELIANCE.NS",
+                "canonical_symbol": "RELIANCE.NS",
+                "interval": "5m",
+                "provider": "AngelOne",
+                "fallback_used": False,
+                "candle_count": 0,
+            }
+        }
+        mgr_default.pre_cache.return_value = False
+        mgr_default.get_history.return_value = []
+        mgr_default.get_ohlcv.return_value = []
+
+        mock_scanner = MagicMock()
+        mock_scanner.scan_market.return_value = [
+            SimpleNamespace(
+                symbol="RELIANCE.NS",
+                signal=SimpleNamespace(value="WATCH"),
+                sector="Energy",
+                price=0.0,
+                volume=0,
+                confidence=0.0,
+                adjusted_score=0,
+                total_score=0.0,
+                trend_direction="N/A",
+                status="NO_DATA",
+                timestamp=None,
+                breakdown_detail={"atr": 0.0},
+            )
+        ]
+
+        with patch("market.market_data_manager.MarketDataManager", return_value=mgr_default) as mock_mdm_cls, \
+             patch("application.intraday_scanner_service.get_fno_symbols", return_value=[{"symbol": "RELIANCE.NS", "sector": "Energy"}]), \
+             patch("application.intraday_scanner_service.ScannerEngine", return_value=mock_scanner):
+            res = service.execute_intraday_scan(timeframe="5m", index="All", exchange="NSE")
+
+        mock_mdm_cls.assert_called_once_with(config=service.config)
+        self.assertEqual(res.payload["qualified_count"], 0)
+        self.assertEqual(res.payload["qualified_results"], [])
+
+        # 2. Explicitly injected manager (via execute_intraday_scan and __init__) is reused without constructing a new one
+        injected_mgr = MagicMock()
+        injected_mgr.market_provider = "angel"
+        injected_mgr.is_connected.return_value = True
+        injected_mgr.connect.return_value = True
+        injected_mgr.paytm = None
+        injected_mgr.yahoo = None
+        injected_mgr.last_ohlcv_status = {}
+        injected_mgr.ohlcv_provenance_by_key = {}
+        injected_mgr.pre_cache.return_value = False
+        injected_mgr.get_history.return_value = []
+
+        with patch("market.market_data_manager.MarketDataManager") as mock_mdm_cls, \
+             patch("application.intraday_scanner_service.get_fno_symbols", return_value=[{"symbol": "RELIANCE.NS", "sector": "Energy"}]), \
+             patch("application.intraday_scanner_service.ScannerEngine", return_value=mock_scanner):
+            service_di = IntradayScannerService(market_data_manager=injected_mgr)
+            service_di.execute_intraday_scan(timeframe="5m", index="All", exchange="NSE")
+            service.execute_intraday_scan(timeframe="5m", market_data_manager=injected_mgr, index="All", exchange="NSE")
+        mock_mdm_cls.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

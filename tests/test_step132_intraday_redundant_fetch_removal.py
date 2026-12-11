@@ -1,4 +1,5 @@
 import unittest
+import socket
 from unittest.mock import MagicMock, patch, call
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any
@@ -27,6 +28,25 @@ class TestStep132IntradayRedundantFetchRemoval(unittest.TestCase):
     def setUp(self):
         self.ist_tz = timezone(timedelta(hours=5, minutes=30))
         self.base_time = datetime(2026, 10, 30, 10, 15, tzinfo=self.ist_tz)
+        orig_connect = socket.socket.connect
+
+        def _offline_connect(sock_self, address):
+            host = address[0] if isinstance(address, tuple) else str(address)
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                raise RuntimeError(f"External network call blocked in offline test: {host}")
+            return orig_connect(sock_self, address)
+
+        self._net_patchers = [
+            patch.object(socket.socket, "connect", _offline_connect),
+            patch("requests.get", side_effect=RuntimeError("External requests.get blocked in offline test")),
+            patch("requests.Session.request", side_effect=RuntimeError("External requests.Session.request blocked in offline test")),
+        ]
+        for p in self._net_patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self._net_patchers):
+            p.stop()
 
     def _create_mock_candles(self, count: int = 25, interval_minutes: int = 5, timeframe: str = "5m") -> List[OHLCV]:
         candles = []

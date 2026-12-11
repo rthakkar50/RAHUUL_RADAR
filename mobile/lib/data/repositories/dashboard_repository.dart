@@ -85,6 +85,49 @@ class DashboardRepository {
     }
   }
 
+  static String buildProviderStatusLabel({
+    required String provider,
+    required String providerHealth,
+    required bool fallbackUsed,
+    required bool paytmAuthenticated,
+  }) {
+    final p = provider.trim().toUpperCase();
+    final h = providerHealth.trim().toUpperCase();
+    final healthSuffix = (h.isNotEmpty && h != 'UNKNOWN') ? ' ($h)' : '';
+
+    if (p.contains('PAYTM')) {
+      if (paytmAuthenticated) {
+        return fallbackUsed
+            ? 'Provider: Paytm Money (Fallback Active)'
+            : 'Broker: Paytm Money (Authenticated)';
+      }
+      return fallbackUsed
+          ? 'Broker: Paytm Unauthenticated (Fallback Active)'
+          : 'Broker: Paytm Unauthenticated';
+    }
+    if (p.contains('ANGEL')) {
+      return fallbackUsed
+          ? 'Provider: Angel One (Fallback Active)'
+          : 'Provider: Angel One$healthSuffix';
+    }
+    if (p.contains('DHAN')) {
+      return fallbackUsed
+          ? 'Provider: Dhan (Fallback Active)'
+          : 'Provider: Dhan$healthSuffix';
+    }
+    if (p.contains('YAHOO') || p.contains('YFINANCE')) {
+      return fallbackUsed
+          ? 'Provider: Yahoo Finance (Fallback Active)'
+          : 'Provider: Yahoo Finance';
+    }
+    if (p.isEmpty || p == 'UNKNOWN') {
+      return fallbackUsed ? 'Provider: Fallback Active' : 'Provider: Unknown';
+    }
+    return fallbackUsed
+        ? 'Provider: ${provider.trim()} (Fallback Active)'
+        : 'Provider: ${provider.trim()}$healthSuffix';
+  }
+
   Future<DashboardDataModel> getDashboardData() async {
     final serverStatus = await checkServerHealth();
     String marketStatus = getMarketStatus();
@@ -96,12 +139,16 @@ class DashboardRepository {
     String providerHealth = NetworkManager.instance.providerHealth;
     bool fallbackUsed = NetworkManager.instance.fallbackUsed;
     bool paytmAuthenticated = NetworkManager.instance.paytmAuthenticated;
-    String brokerStatusLabel = paytmAuthenticated
-        ? 'Broker: Paytm Money (Authenticated)'
-        : 'Broker: Paytm Unauthenticated (Fallback Active)';
-    String actualBrokerFundsLabel = paytmAuthenticated
-        ? 'UNAVAILABLE (Live Funds Endpoint Not Queried)'
-        : 'UNAVAILABLE (Paytm 401 Unauthenticated)';
+    String brokerStatusLabel = buildProviderStatusLabel(
+      provider: provider,
+      providerHealth: providerHealth,
+      fallbackUsed: fallbackUsed,
+      paytmAuthenticated: paytmAuthenticated,
+    );
+    String actualBrokerFundsLabel =
+        (provider.trim().toUpperCase().contains('PAYTM') && !paytmAuthenticated)
+        ? 'UNAVAILABLE (Paytm 401 Unauthenticated)'
+        : 'UNAVAILABLE (Live Funds Endpoint Not Queried)';
     String virtualRiskCapitalLabel = 'UNAVAILABLE';
     String paperEquityLabel = 'UNAVAILABLE';
     String paperAvailableCashLabel = 'UNAVAILABLE';
@@ -134,19 +181,36 @@ class DashboardRepository {
             scanResponse.marketStatus != 'UNKNOWN') {
           marketStatus = scanResponse.marketStatus;
         }
-        brokerStatusLabel = paytmAuthenticated
-            ? 'Broker: Paytm Money (Authenticated)'
-            : 'Broker: Paytm Unauthenticated (Yahoo Fallback)';
-        actualBrokerFundsLabel = paytmAuthenticated
-            ? 'UNAVAILABLE (Check Paytm Live Funds)'
-            : 'UNAVAILABLE (Paytm 401 Unauth)';
+        brokerStatusLabel = buildProviderStatusLabel(
+          provider: provider,
+          providerHealth: providerHealth,
+          fallbackUsed: fallbackUsed,
+          paytmAuthenticated: paytmAuthenticated,
+        );
+        actualBrokerFundsLabel =
+            (provider.trim().toUpperCase().contains('PAYTM') &&
+                !paytmAuthenticated)
+            ? 'UNAVAILABLE (Paytm 401 Unauth)'
+            : 'UNAVAILABLE (Check Live Broker Funds)';
 
-        final buyCandidates = qualifiedResults.where((r) {
-          final sig = r.signal.toUpperCase();
-          return sig == 'BUY' ||
-              sig == 'STRONG_BUY' ||
-              sig == 'INSTITUTIONAL_BUY';
-        }).toList()..sort((a, b) => b.score.compareTo(a.score));
+        final buyCandidates =
+            qualifiedResults.where((r) {
+              final status = r.status?.trim().toUpperCase() ?? '';
+              if (status == 'NO_DATA' || status == 'INSUFFICIENT_DATA') {
+                return false;
+              }
+              final sig = r.signal?.trim().toUpperCase() ?? '';
+              return sig == 'BUY' ||
+                  sig == 'STRONG_BUY' ||
+                  sig == 'INSTITUTIONAL_BUY';
+            }).toList()..sort((a, b) {
+              final sa = a.score;
+              final sb = b.score;
+              if (sa == null && sb == null) return 0;
+              if (sa == null) return 1;
+              if (sb == null) return -1;
+              return sb.compareTo(sa);
+            });
         if (buyCandidates.isNotEmpty) {
           topPick = buyCandidates.first;
         }

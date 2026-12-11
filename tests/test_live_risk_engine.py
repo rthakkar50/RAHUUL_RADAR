@@ -70,6 +70,9 @@ def engine(tmp_config, tmp_path, monkeypatch):
     eng = LiveRiskEngine(config_path=tmp_config)
     # Override tracker to use temp DB
     eng.tracker = DailyRiskTracker(db_path=str(tmp_path / "risk.db"))
+    eng.tracker.configure_account_drawdown(
+        "PAYTM:TEST_LIVE_01", enabled=False, updated_by="TEST_FIXTURE", reason="Non-drawdown unit test fixture"
+    )
     yield eng
 
     LiveRiskEngine._instance = None
@@ -95,6 +98,7 @@ def make_req(symbol="RELIANCE", action="BUY", qty=10, price=2500.0, **kwargs):
         product=kwargs.get("product", "I"),
         order_type=kwargs.get("order_type", "MARKET"),
         sizing_method=kwargs.get("sizing_method", SizingMethod.FIXED_QUANTITY),
+        account_id=kwargs.get("account_id", "PAYTM:TEST_LIVE_01"),
     )
 
 
@@ -152,37 +156,45 @@ class TestPositionSizing:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestDailyProtection:
+    ACC = "PAYTM:TEST_LIVE_01"
+
     def test_blocks_when_daily_loss_limit_hit(self, engine):
-        engine.tracker.daily_realized_pnl = -5001.0
+        with engine.tracker._lock:
+            engine.tracker._get_or_init_account_daily_locked(self.ACC)["daily_realized_pnl"] = -5001.0
         result = engine.validate_order(make_req())
         assert result.decision == "REJECTED"
         assert any("Daily Loss Limit" in r for r in result.reasons)
 
     def test_passes_before_loss_limit(self, engine):
-        engine.tracker.daily_realized_pnl = -2000.0
+        with engine.tracker._lock:
+            engine.tracker._get_or_init_account_daily_locked(self.ACC)["daily_realized_pnl"] = -2000.0
         result = engine.validate_order(make_req())
         assert result.is_approved
 
     def test_warns_on_profit_target_reached(self, engine):
-        engine.tracker.daily_realized_pnl = 16000.0
+        with engine.tracker._lock:
+            engine.tracker._get_or_init_account_daily_locked(self.ACC)["daily_realized_pnl"] = 16000.0
         result = engine.validate_order(make_req())
         assert result.is_approved
         assert any("Profit Target" in w for w in result.warnings)
 
     def test_blocks_max_consecutive_losses(self, engine):
-        engine.tracker.consecutive_losses = 3
+        with engine.tracker._lock:
+            engine.tracker._get_or_init_account_daily_locked(self.ACC)["consecutive_losses"] = 3
         result = engine.validate_order(make_req())
         assert result.decision == "REJECTED"
         assert any("Consecutive" in r for r in result.reasons)
 
     def test_passes_under_consecutive_losses(self, engine):
-        engine.tracker.consecutive_losses = 2
+        with engine.tracker._lock:
+            engine.tracker._get_or_init_account_daily_locked(self.ACC)["consecutive_losses"] = 2
         result = engine.validate_order(make_req())
         assert result.is_approved
 
     def test_blocks_max_open_trades(self, engine):
+        acc_pos = engine.tracker._account_open_positions.setdefault(self.ACC, {})
         for i in range(5):
-            engine.tracker.open_positions[f"STOCK{i}"] = {
+            acc_pos[f"STOCK{i}"] = {
                 "qty": 1, "entry_price": 100, "stop_loss": 90, "sector": "IT", "product": "I"
             }
         result = engine.validate_order(make_req(symbol="NEWSTOCK"))
@@ -190,7 +202,8 @@ class TestDailyProtection:
         assert any("Max Open Trades" in r for r in result.reasons)
 
     def test_blocks_max_orders_per_day(self, engine):
-        engine.tracker.orders_today = 20
+        with engine.tracker._lock:
+            engine.tracker._get_or_init_account_daily_locked(self.ACC)["orders_today"] = 20
         result = engine.validate_order(make_req())
         assert result.decision == "REJECTED"
         assert any("Max Orders" in r for r in result.reasons)
@@ -201,9 +214,11 @@ class TestDailyProtection:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestExposureControl:
+    ACC = "PAYTM:TEST_LIVE_01"
+
     def test_rejects_beyond_total_exposure(self, engine):
         # Fill up 75% of ₹10L = ₹7.5L exposure
-        engine.tracker.open_positions["EXISTING"] = {
+        engine.tracker._account_open_positions.setdefault(self.ACC, {})["EXISTING"] = {
             "qty": 750, "entry_price": 1000, "stop_loss": 950, "sector": "BANK", "product": "I"
         }
         # New order of ₹1L → total ₹8.5L > ₹8L limit (80%)
@@ -214,7 +229,7 @@ class TestExposureControl:
 
     def test_rejects_beyond_sector_exposure(self, engine):
         # Fill ENERGY sector with ₹2.5L (25%) already
-        engine.tracker.open_positions["ONGC"] = {
+        engine.tracker._account_open_positions.setdefault(self.ACC, {})["ONGC"] = {
             "qty": 500, "entry_price": 500, "stop_loss": 480, "sector": "ENERGY", "product": "I"
         }
         # New ENERGY trade adding ₹1L → sector total ₹3.5L > ₹3L limit (30%)
@@ -229,17 +244,19 @@ class TestExposureControl:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestDuplicateProtection:
+    ACC = "PAYTM:TEST_LIVE_01"
+
     def test_duplicate_order_rejected(self, engine):
         req = make_req(symbol="TCS", action="BUY", qty=10, price=3500.0)
         # Lock the key manually
-        engine.tracker.lock_order("TCS", "BUY", 10, 3500.0)
+        engine.tracker.lock_order("TCS", "BUY", 10, 3500.0, account_id=self.ACC)
         result = engine.validate_order(req)
         assert result.decision == "REJECTED"
         assert any("Duplicate" in r for r in result.reasons)
 
     def test_repeated_buy_same_symbol_rejected(self, engine):
         # Already have open long in TCS
-        engine.tracker.open_positions["TCS"] = {
+        engine.tracker._account_open_positions.setdefault(self.ACC, {})["TCS"] = {
             "qty": 5, "entry_price": 3500, "stop_loss": 3400, "sector": "IT", "product": "I"
         }
         req = make_req(symbol="TCS", action="BUY", qty=5, price=3510.0)
@@ -248,7 +265,7 @@ class TestDuplicateProtection:
         assert any("Repeated BUY" in r for r in result.reasons)
 
     def test_different_symbol_allowed(self, engine):
-        engine.tracker.open_positions["TCS"] = {
+        engine.tracker._account_open_positions.setdefault(self.ACC, {})["TCS"] = {
             "qty": 5, "entry_price": 3500, "stop_loss": 3400, "sector": "IT", "product": "I"
         }
         req = make_req(symbol="INFY", action="BUY", qty=5, price=1500.0)
@@ -257,7 +274,7 @@ class TestDuplicateProtection:
 
     def test_lock_released_allows_resubmit(self, engine):
         req = make_req(symbol="WIPRO", action="BUY", qty=10, price=400.0)
-        key = engine.tracker.lock_order("WIPRO", "BUY", 10, 400.0)
+        key = engine.tracker.lock_order("WIPRO", "BUY", 10, 400.0, account_id=self.ACC)
         # Release the lock
         engine.tracker.release_order_lock(key)
         result = engine.validate_order(req)

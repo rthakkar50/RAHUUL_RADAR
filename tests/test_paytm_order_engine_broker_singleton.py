@@ -81,6 +81,7 @@ class BaseOrderEngineSingletonTestCase(unittest.TestCase):
         # 4. Canonical mock broker
         self.mock_broker = MagicMock(spec=PaytmBroker)
         self.mock_broker.is_connected = True
+        self.mock_broker.expected_client_id = "PM_TEST_001"
         self.mock_broker.client_id = "PM_TEST_001"
         self.mock_broker.place_order.return_value = "BROKER_ORD_1001"
         self.mock_broker.get_orders.return_value = []

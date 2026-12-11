@@ -332,7 +332,7 @@ class SwingScannerService:
         try:
             manager = market_data_manager or self.market_data_manager
             if manager is None:
-                manager = MarketDataManager()
+                manager = MarketDataManager(config=self.config)
             self.market_data_manager = manager
             self.data_manager = manager
 
@@ -1486,10 +1486,14 @@ class SwingScannerService:
             except Exception as csv_err:
                 logger.warning(f"Failed to write scanner_audit.csv: {csv_err}")
 
-            # Provider Statistics (SPRINT-185 STEP 33: Read authentic stats from data_provider.yahoo.stats)
+            # Provider Statistics (SPRINT-185 STEP 33 + Angel One Stage 08)
             yahoo_p = getattr(data_provider, 'yahoo', None)
             paytm_p = getattr(data_provider, 'paytm', None)
+            angel_p = getattr(data_provider, 'angel', None)
             paytm_fallback = getattr(paytm_p, 'fallback', None) if paytm_p else None
+            active_provider = str(getattr(data_provider, 'market_provider', '') or '').strip().lower()
+            if not active_provider:
+                active_provider = "angel" if angel_p is not None else ("paytm" if paytm_p is not None else "yahoo")
 
             # Read Yahoo statistics directly from the Yahoo provider instance
             raw_yahoo_stats = getattr(yahoo_p, 'stats', None) if yahoo_p else None
@@ -1520,21 +1524,92 @@ class SwingScannerService:
                     "average_latency_ms": round((exec_time * 1000) / max(1, configured_universe), 1)
                 }
 
-            paytm_stats = getattr(paytm_p, 'stats', {
+            if active_provider == "angel":
+                paytm_stats = getattr(paytm_p, 'stats', {
+                    "success": 0,
+                    "fallback_count": 0,
+                    "cache_hits": 0,
+                    "cache_misses": 0
+                }) if paytm_p else {
+                    "success": 0,
+                    "fallback_count": 0,
+                    "cache_hits": 0,
+                    "cache_misses": 0
+                }
+            else:
+                paytm_stats = getattr(paytm_p, 'stats', {
+                    "success": 0,
+                    "fallback_count": configured_universe if paytm_p is None else 0,
+                    "cache_hits": 0,
+                    "cache_misses": 0
+                }) if paytm_p else {
+                    "success": 0,
+                    "fallback_count": configured_universe,
+                    "cache_hits": 0,
+                    "cache_misses": 0
+                }
+
+            # Inspect Angel One OHLCV provenance from MarketDataManager
+            ohlcv_prov_map = getattr(data_provider, 'ohlcv_provenance_by_key', None)
+            angel_provenance: Dict[str, Dict[str, Any]] = {}
+            angel_fallback_count = 0
+            angel_empty_count = 0
+            angel_daily_count = 0
+            angel_weekly_count = 0
+
+            if isinstance(ohlcv_prov_map, dict):
+                for key, rec in ohlcv_prov_map.items():
+                    if not isinstance(rec, dict):
+                        continue
+                    prov_name = str(rec.get("provider") or "").strip()
+                    if "angel" not in prov_name.lower():
+                        continue
+                    iv = str(rec.get("interval") or (key[1] if isinstance(key, tuple) and len(key) > 1 else "")).strip().lower()
+                    canon_sym = str(rec.get("canonical_symbol") or (key[0] if isinstance(key, tuple) and len(key) > 0 else "")).strip()
+                    fb_used = bool(rec.get("fallback_used", False))
+                    c_count = int(rec.get("candle_count") or 0)
+                    if fb_used:
+                        angel_fallback_count += 1
+                    if c_count == 0:
+                        angel_empty_count += 1
+                    if iv == "1d":
+                        angel_daily_count += 1
+                    elif iv == "1wk":
+                        angel_weekly_count += 1
+                    angel_provenance[f"{canon_sym}:{iv}"] = {
+                        "symbol": rec.get("symbol") or canon_sym,
+                        "canonical_symbol": canon_sym,
+                        "interval": iv,
+                        "provider": prov_name,
+                        "fallback_used": fb_used,
+                        "candle_count": c_count,
+                        "verified_open": False,
+                        "newest_candle_timestamp": rec.get("newest_candle_timestamp"),
+                        "status": "NO_DATA" if c_count == 0 else "OK",
+                    }
+
+            raw_angel_stats = getattr(angel_p, 'stats', None) if angel_p else None
+            angel_stats = dict(raw_angel_stats) if isinstance(raw_angel_stats, dict) else {
+                "total_requests": 0,
                 "success": 0,
-                "fallback_count": configured_universe if paytm_p is None else 0,
+                "failure": 0,
+                "rate_limit_hits": 0,
                 "cache_hits": 0,
-                "cache_misses": 0
-            }) if paytm_p else {
-                "success": 0,
-                "fallback_count": configured_universe,
-                "cache_hits": 0,
-                "cache_misses": 0
+                "cache_misses": 0,
             }
+            angel_stats["fallback_count"] = angel_fallback_count
+            angel_stats["provenance_count"] = len(angel_provenance)
+            angel_stats["empty_count"] = angel_empty_count
+            angel_stats["daily_count"] = angel_daily_count
+            angel_stats["weekly_count"] = angel_weekly_count
+            angel_stats["verified_open"] = False
+            angel_stats["provenance"] = angel_provenance
 
             provider_statistics = {
+                "active_provider": active_provider,
                 "yahoo": yahoo_stats,
-                "paytm": paytm_stats
+                "paytm": paytm_stats,
+                "angel": angel_stats,
             }
 
             # SELL Signal Audit

@@ -6,6 +6,7 @@ class BaseBroker(ABC):
     """Abstract interface defining the contract for all broker integrations."""
 
     supports_live_holdings: bool = False
+    supports_live_funds: bool = False
     
     @abstractmethod
     def connect(self) -> bool:

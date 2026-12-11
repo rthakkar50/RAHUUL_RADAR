@@ -51,8 +51,98 @@ class ApiConfig {
 
   static String get baseUrl => NetworkManager.instance.baseUrl;
 
+  /// Dynamically derives the secure WebSocket URL (WSS/WS) from the active REST baseUrl.
+  /// Converts HTTPS -> WSS and HTTP -> WS while preserving host and port.
+  /// Maps to the STEP 224-B endpoint (/api/v1/ws or /ws/v1).
+  /// Rejects remote plaintext ws:// connections in production/release mode.
+  /// Never appends credentials, tokens, or query parameters.
+  static String get wsUrl {
+    final rawBase = baseUrl.trim();
+    if (rawBase.isEmpty) {
+      return '';
+    }
+    final uri = Uri.tryParse(rawBase);
+    if (uri == null || !uri.hasScheme || uri.host.trim().isEmpty) {
+      return '';
+    }
+
+    final String targetScheme;
+    if (uri.scheme == 'https') {
+      targetScheme = 'wss';
+    } else if (uri.scheme == 'http') {
+      final host = uri.host.toLowerCase();
+      final isLocal = host == 'localhost' ||
+          host == '127.0.0.1' ||
+          host == '10.0.2.2' ||
+          host.startsWith('192.168.') ||
+          host == '::1';
+
+      if (NetworkManager.instance.isProduction() && !isLocal) {
+        logProductionEvent('WARNING', 'Insecure plaintext WebSocket rejected on remote host in production: ${uri.host}');
+        return '';
+      }
+      targetScheme = 'ws';
+    } else if (uri.scheme == 'wss') {
+      targetScheme = 'wss';
+    } else if (uri.scheme == 'ws') {
+      final host = uri.host.toLowerCase();
+      final isLocal = host == 'localhost' ||
+          host == '127.0.0.1' ||
+          host == '10.0.2.2' ||
+          host.startsWith('192.168.') ||
+          host == '::1';
+
+      if (NetworkManager.instance.isProduction() && !isLocal) {
+        logProductionEvent('WARNING', 'Insecure plaintext ws:// rejected on remote host in production: ${uri.host}');
+        return '';
+      }
+      targetScheme = 'ws';
+    } else {
+      return '';
+    }
+
+    final rawPath = uri.path.replaceAll(RegExp(r'/+$'), '');
+    final String targetPath;
+    if (rawPath.endsWith('/api/v1')) {
+      targetPath = '$rawPath/ws';
+    } else if (rawPath.isEmpty || rawPath == '/') {
+      targetPath = '/ws/v1';
+    } else {
+      targetPath = '$rawPath/ws';
+    }
+
+    final wsUri = uri.replace(
+      scheme: targetScheme,
+      path: targetPath,
+      query: null,
+      fragment: null,
+      userInfo: '',
+    );
+    return wsUri.toString();
+  }
+
   static Map<String, String> defaultHeaders({Map<String, String>? extraHeaders}) {
     return NetworkManager.instance.defaultHeaders(extraHeaders: extraHeaders);
+  }
+
+  static Map<String, String> adminHeaders({Map<String, String>? extraHeaders, String? targetUrl}) {
+    return NetworkManager.instance.adminHeaders(extraHeaders: extraHeaders, targetUrl: targetUrl);
+  }
+
+  static bool isTrustedAdminTarget(String url) {
+    return NetworkManager.instance.isTrustedAdminTarget(url);
+  }
+
+  static Map<String, String> sanitizeHeadersForRedirectWithAdmin({
+    required Map<String, String> headers,
+    required Uri originalUri,
+    required Uri redirectUri,
+  }) {
+    return NetworkManager.instance.sanitizeHeadersForRedirectWithAdmin(
+      headers: headers,
+      originalUri: originalUri,
+      redirectUri: redirectUri,
+    );
   }
 
   static Future<void> init() async {

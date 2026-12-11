@@ -22,7 +22,7 @@ class DeploymentManager:
 
         return {
             "deployment_platform": "Dedicated Linux VPS (Ubuntu 24.04 LTS)",
-            "service_url": "https://api.rahuulradar.com",
+            "service_url": "https://rahuulradar.duckdns.org",
             "health_endpoint": "/api/v1/health",
             "health_status": "200 OK",
             "version_metadata": cfg_report.version_metadata,

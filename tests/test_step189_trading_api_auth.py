@@ -89,6 +89,7 @@ class TestStep189TradingApiAuth(unittest.TestCase):
             "price": 0.0,
             "trigger_price": 0.0,
             "product": "I",
+            "stop_loss": 2400.0,
             "confirmed": True,
         }
 
@@ -109,20 +110,32 @@ class TestStep189TradingApiAuth(unittest.TestCase):
 
         if "ENFORCE_API_AUTH" in os.environ:
             del os.environ["ENFORCE_API_AUTH"]
-        self.assertFalse(_is_api_auth_enforced(), "Unset ENFORCE_API_AUTH should default to False")
+        self.assertTrue(_is_api_auth_enforced(), "Unset ENFORCE_API_AUTH should default to True")
 
     # -------------------------------------------------------------------------
     # 1. Enforcement disabled allows legacy client requests
     # -------------------------------------------------------------------------
+    def test_01a_unset_enforcement_rejects_unauthenticated_requests(self):
+        """1a. When ENFORCE_API_AUTH is unset, unauthenticated live order requests are rejected."""
+        req_exec = self._make_request(method="POST", path="/api/v1/orders/execute", json_body=self._valid_order_body())
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(execute_order(req_exec))
+        self.assertEqual(ctx.exception.status_code, 401)
+
+        req_cancel = self._make_request(method="POST", path="/api/v1/orders/cancel/LEGACY_001")
+        with self.assertRaises(HTTPException) as ctx_cancel:
+            asyncio.run(cancel_order(req_cancel, "LEGACY_001"))
+        self.assertEqual(ctx_cancel.exception.status_code, 401)
+
     @patch("core.paytm_order_engine.PaytmOrderEngine")
     def test_01_enforcement_disabled_allows_legacy_requests(self, mock_engine_cls):
-        """1. When ENFORCE_API_AUTH is false or unset, unauthenticated legacy client requests are allowed."""
+        """1. When ENFORCE_API_AUTH is explicitly false, unauthenticated legacy client requests are allowed."""
         mock_engine = MagicMock()
         mock_engine.execute_live_order.return_value = {"order_id": "LEGACY_001", "status": "SUBMITTED"}
         mock_engine.cancel_live_order.return_value = True
         mock_engine_cls.return_value = mock_engine
 
-        # Test with unset ENFORCE_API_AUTH
+        os.environ["ENFORCE_API_AUTH"] = "false"
         req_exec = self._make_request(method="POST", path="/api/v1/orders/execute", json_body=self._valid_order_body())
         res_exec = asyncio.run(execute_order(req_exec))
         self.assertEqual(res_exec["order_id"], "LEGACY_001")
@@ -132,14 +145,6 @@ class TestStep189TradingApiAuth(unittest.TestCase):
         res_cancel = asyncio.run(cancel_order(req_cancel, "LEGACY_001"))
         self.assertTrue(res_cancel["success"])
         self.assertEqual(res_cancel["order_id"], "LEGACY_001")
-
-        # Test with explicit ENFORCE_API_AUTH=false
-        os.environ["ENFORCE_API_AUTH"] = "false"
-        res_exec2 = asyncio.run(execute_order(req_exec))
-        self.assertEqual(res_exec2["order_id"], "LEGACY_001")
-
-        res_cancel2 = asyncio.run(cancel_order(req_cancel, "LEGACY_001"))
-        self.assertTrue(res_cancel2["success"])
 
     # -------------------------------------------------------------------------
     # 2. Enforcement disabled logs a warning without exposing secrets

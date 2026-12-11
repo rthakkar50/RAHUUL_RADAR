@@ -65,7 +65,8 @@ class TradeBookResponseModel {
           .toList(),
       brokerConnected: connected,
       status: statusStr,
-      providerHealth: json['provider_health']?.toString() ??
+      providerHealth:
+          json['provider_health']?.toString() ??
           (connected ? 'HEALTHY' : 'DEGRADED'),
       message: json['message']?.toString(),
     );
@@ -120,13 +121,12 @@ class OrderRepository {
     });
 
     final response = await _post(
-          url,
-          headers: ApiConfig.defaultHeaders(
-            extraHeaders: {'Content-Type': 'application/json'},
-          ),
-          body: body,
-        )
-        .timeout(Duration(seconds: ApiConfig.timeoutSeconds));
+      url,
+      headers: ApiConfig.defaultHeaders(
+        extraHeaders: {'Content-Type': 'application/json'},
+      ),
+      body: body,
+    ).timeout(Duration(seconds: ApiConfig.timeoutSeconds));
 
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
@@ -144,13 +144,23 @@ class OrderRepository {
     required String orderType,
     double price = 0.0,
     double triggerPrice = 0.0,
+    double? stopLoss,
     String product = 'I',
     bool confirmed = true,
   }) async {
+    if (stopLoss != null) {
+      if (!stopLoss.isFinite || stopLoss < 0) {
+        throw ArgumentError('stopLoss must be a finite non-negative number');
+      }
+      if (action.trim().toUpperCase() == 'BUY' && stopLoss <= 0) {
+        throw ArgumentError('stopLoss must be greater than 0 for BUY orders');
+      }
+    }
+
     final baseUrl = ApiConfig.baseUrl;
     final url = Uri.parse('$baseUrl/orders/execute');
 
-    final body = jsonEncode({
+    final payload = <String, dynamic>{
       'symbol': symbol,
       'action': action,
       'quantity': quantity,
@@ -159,48 +169,68 @@ class OrderRepository {
       'trigger_price': triggerPrice,
       'product': product,
       'confirmed': confirmed,
-    });
+    };
+    if (stopLoss != null) {
+      payload['stop_loss'] = stopLoss;
+    }
+    final body = jsonEncode(payload);
 
     final response = await _post(
-          url,
-          headers: ApiConfig.defaultHeaders(
-            extraHeaders: {'Content-Type': 'application/json'},
-          ),
-          body: body,
-        )
-        .timeout(Duration(seconds: ApiConfig.timeoutSeconds));
+      url,
+      headers: ApiConfig.defaultHeaders(
+        extraHeaders: {'Content-Type': 'application/json'},
+      ),
+      body: body,
+    ).timeout(Duration(seconds: ApiConfig.timeoutSeconds));
 
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
       return OrderExecutionResultModel.fromJson(data);
     } else {
-      final err = jsonDecode(response.body);
-      throw Exception(err['detail'] ?? 'Order execution rejected');
+      String detail = 'Order execution rejected';
+      try {
+        final err = jsonDecode(response.body);
+        if (err is Map && err['detail'] != null) {
+          detail = err['detail'].toString();
+        }
+      } catch (_) {}
+      throw Exception(detail);
+    }
+  }
+
+  Future<OrderBookResponseModel> fetchOrderBookWithStatus() async {
+    final baseUrl = ApiConfig.baseUrl;
+    final url = Uri.parse('$baseUrl/orders/book');
+
+    final response = await _get(
+      url,
+      headers: ApiConfig.defaultHeaders(),
+    ).timeout(Duration(seconds: ApiConfig.timeoutSeconds));
+
+    if (response.statusCode == 200) {
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Invalid order book response envelope');
+      }
+      return OrderBookResponseModel.fromJson(decoded);
+    } else {
+      throw Exception('Failed to fetch order book: ${response.body}');
     }
   }
 
   Future<List<OrderBookItemModel>> fetchOrderBook() async {
-    final baseUrl = ApiConfig.baseUrl;
-    final url = Uri.parse('$baseUrl/orders/book');
-
-    final response = await _get(url, headers: ApiConfig.defaultHeaders())
-        .timeout(Duration(seconds: ApiConfig.timeoutSeconds));
-
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      final List list = data['orders'] ?? [];
-      return list.map((item) => OrderBookItemModel.fromJson(item)).toList();
-    } else {
-      throw Exception('Failed to fetch order book: ${response.body}');
-    }
+    final envelope = await fetchOrderBookWithStatus();
+    return envelope.orders;
   }
 
   Future<TradeBookResponseModel> fetchTradeBook() async {
     final baseUrl = ApiConfig.baseUrl;
     final url = Uri.parse('$baseUrl/orders/trades');
 
-    final response = await _get(url, headers: ApiConfig.defaultHeaders())
-        .timeout(Duration(seconds: ApiConfig.timeoutSeconds));
+    final response = await _get(
+      url,
+      headers: ApiConfig.defaultHeaders(),
+    ).timeout(Duration(seconds: ApiConfig.timeoutSeconds));
 
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body) as Map<String, dynamic>;
@@ -214,8 +244,10 @@ class OrderRepository {
     final baseUrl = ApiConfig.baseUrl;
     final url = Uri.parse('$baseUrl/orders/cancel/$orderId');
 
-    final response = await _post(url, headers: ApiConfig.defaultHeaders())
-        .timeout(Duration(seconds: ApiConfig.timeoutSeconds));
+    final response = await _post(
+      url,
+      headers: ApiConfig.defaultHeaders(),
+    ).timeout(Duration(seconds: ApiConfig.timeoutSeconds));
 
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);

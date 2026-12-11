@@ -14,7 +14,9 @@ class OrderPreviewModal extends StatefulWidget {
       context: context,
       isScrollControlled: true,
       backgroundColor: const Color(0xFF161B22),
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
       builder: (ctx) => OrderPreviewModal(item: item),
     );
   }
@@ -30,7 +32,10 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
   @override
   void initState() {
     super.initState();
-    int recommended = (10000.0 / widget.item.entry).floor();
+    final entry = widget.item.entry;
+    final int recommended = (entry != null && entry.isFinite && entry > 0)
+        ? (10000.0 / entry).floor()
+        : 1;
     _quantity = recommended > 0 ? recommended : 1;
     _runValidation();
   }
@@ -47,13 +52,30 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
   @override
   Widget build(BuildContext context) {
     final item = widget.item;
-    final sigColor = item.signal.toUpperCase().contains('BUY')
+    final sig = item.signal?.trim() ?? '';
+    final sigUpper = sig.toUpperCase();
+    final sigColor = sigUpper.contains('BUY')
         ? Colors.greenAccent
-        : (item.signal.toUpperCase().contains('SELL') ? Colors.redAccent : Colors.amberAccent);
+        : (sigUpper.contains('SELL') ? Colors.redAccent : Colors.amberAccent);
 
-    final requiredCapital = item.entry * _quantity;
-    final riskAmount = (item.entry - item.stopLoss).abs() * _quantity;
-    final expectedProfit = (item.target1 - item.entry).abs() * _quantity;
+    final entry = item.entry;
+    final stopLoss = item.stopLoss;
+    final target1 = item.target1;
+
+    final double? requiredCapital = (entry != null && entry.isFinite)
+        ? entry * _quantity
+        : null;
+    final double? riskAmount =
+        (entry != null &&
+            stopLoss != null &&
+            entry.isFinite &&
+            stopLoss.isFinite)
+        ? (entry - stopLoss).abs() * _quantity
+        : null;
+    final double? expectedProfit =
+        (entry != null && target1 != null && entry.isFinite && target1.isFinite)
+        ? (target1 - entry).abs() * _quantity
+        : null;
 
     return Padding(
       padding: EdgeInsets.only(
@@ -72,11 +94,19 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
             children: [
               Row(
                 children: [
-                  const Icon(Icons.shield_outlined, color: Colors.cyanAccent, size: 20),
+                  const Icon(
+                    Icons.shield_outlined,
+                    color: Colors.cyanAccent,
+                    size: 20,
+                  ),
                   const SizedBox(width: 8),
                   Text(
                     'Order Safety Preview (${item.symbol})',
-                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 16,
+                    ),
                   ),
                 ],
               ),
@@ -92,18 +122,38 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             decoration: BoxDecoration(
-              color: _validation.isValid ? Colors.green.withValues(alpha: 0.15) : Colors.red.withValues(alpha: 0.15),
+              color: _validation.isValid
+                  ? Colors.green.withValues(alpha: 0.15)
+                  : Colors.red.withValues(alpha: 0.15),
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: _validation.isValid ? Colors.greenAccent : Colors.redAccent),
+              border: Border.all(
+                color: _validation.isValid
+                    ? Colors.greenAccent
+                    : Colors.redAccent,
+              ),
             ),
             child: Row(
               children: [
-                Icon(_validation.isValid ? Icons.check_circle : Icons.warning_amber_rounded, color: _validation.isValid ? Colors.greenAccent : Colors.redAccent, size: 18),
+                Icon(
+                  _validation.isValid
+                      ? Icons.check_circle
+                      : Icons.warning_amber_rounded,
+                  color: _validation.isValid
+                      ? Colors.greenAccent
+                      : Colors.redAccent,
+                  size: 18,
+                ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     _validation.message,
-                    style: TextStyle(color: _validation.isValid ? Colors.greenAccent : Colors.redAccent, fontWeight: FontWeight.bold, fontSize: 12),
+                    style: TextStyle(
+                      color: _validation.isValid
+                          ? Colors.greenAccent
+                          : Colors.redAccent,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 12,
+                    ),
                   ),
                 ),
               ],
@@ -115,10 +165,22 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              _metricPill('Signal Side', item.signal, sigColor),
-              _metricPill('Entry Price', '₹${item.entry}', Colors.white),
-              _metricPill('Stop Loss', '₹${item.stopLoss}', Colors.redAccent),
-              _metricPill('Target 1', '₹${item.target1}', Colors.greenAccent),
+              _metricPill('Signal Side', sig.isNotEmpty ? sig : '--', sigColor),
+              _metricPill(
+                'Entry Price',
+                entry != null ? '₹${entry.toStringAsFixed(2)}' : '--',
+                Colors.white,
+              ),
+              _metricPill(
+                'Stop Loss',
+                stopLoss != null ? '₹${stopLoss.toStringAsFixed(2)}' : '--',
+                Colors.redAccent,
+              ),
+              _metricPill(
+                'Target 1',
+                target1 != null ? '₹${target1.toStringAsFixed(2)}' : '--',
+                Colors.greenAccent,
+              ),
             ],
           ),
           const SizedBox(height: 12),
@@ -127,21 +189,39 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text('Order Quantity:', style: TextStyle(color: Colors.white70, fontSize: 13)),
+              const Text(
+                'Order Quantity:',
+                style: TextStyle(color: Colors.white70, fontSize: 13),
+              ),
               Row(
                 children: [
                   IconButton(
-                    icon: const Icon(Icons.remove_circle_outline, color: Colors.cyanAccent),
-                    onPressed: _quantity > 1 ? () {
-                      setState(() {
-                        _quantity--;
-                        _runValidation();
-                      });
-                    } : null,
+                    icon: const Icon(
+                      Icons.remove_circle_outline,
+                      color: Colors.cyanAccent,
+                    ),
+                    onPressed: _quantity > 1
+                        ? () {
+                            setState(() {
+                              _quantity--;
+                              _runValidation();
+                            });
+                          }
+                        : null,
                   ),
-                  Text('$_quantity', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
+                  Text(
+                    '$_quantity',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 16,
+                    ),
+                  ),
                   IconButton(
-                    icon: const Icon(Icons.add_circle_outline, color: Colors.cyanAccent),
+                    icon: const Icon(
+                      Icons.add_circle_outline,
+                      color: Colors.cyanAccent,
+                    ),
                     onPressed: () {
                       setState(() {
                         _quantity++;
@@ -167,24 +247,60 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text('Required Capital:', style: TextStyle(color: Colors.grey, fontSize: 12)),
-                    Text('₹${requiredCapital.toStringAsFixed(2)}', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
+                    const Text(
+                      'Required Capital:',
+                      style: TextStyle(color: Colors.grey, fontSize: 12),
+                    ),
+                    Text(
+                      requiredCapital != null
+                          ? '₹${requiredCapital.toStringAsFixed(2)}'
+                          : '--',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13,
+                      ),
+                    ),
                   ],
                 ),
                 const SizedBox(height: 4),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text('Expected Profit (T1):', style: TextStyle(color: Colors.grey, fontSize: 12)),
-                    Text('+₹${expectedProfit.toStringAsFixed(2)}', style: const TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 13)),
+                    const Text(
+                      'Expected Profit (T1):',
+                      style: TextStyle(color: Colors.grey, fontSize: 12),
+                    ),
+                    Text(
+                      expectedProfit != null
+                          ? '+₹${expectedProfit.toStringAsFixed(2)}'
+                          : '--',
+                      style: const TextStyle(
+                        color: Colors.greenAccent,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13,
+                      ),
+                    ),
                   ],
                 ),
                 const SizedBox(height: 4),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text('Max Risk (SL):', style: TextStyle(color: Colors.grey, fontSize: 12)),
-                    Text('-₹${riskAmount.toStringAsFixed(2)}', style: const TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold, fontSize: 13)),
+                    const Text(
+                      'Max Risk (SL):',
+                      style: TextStyle(color: Colors.grey, fontSize: 12),
+                    ),
+                    Text(
+                      riskAmount != null
+                          ? '-₹${riskAmount.toStringAsFixed(2)}'
+                          : '--',
+                      style: const TextStyle(
+                        color: Colors.redAccent,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13,
+                      ),
+                    ),
                   ],
                 ),
               ],
@@ -200,8 +316,8 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
                   onPressed: () async {
                     await ExecutionAuditEngine.instance.recordAudit(
                       symbol: item.symbol,
-                      signal: item.signal,
-                      entry: item.entry,
+                      signal: sig.isNotEmpty ? sig : 'UNKNOWN',
+                      entry: entry ?? 0.0,
                       quantity: _quantity,
                       validationPassed: _validation.isValid,
                       validationMessage: _validation.message,
@@ -209,40 +325,54 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
                     );
                     if (context.mounted) Navigator.pop(context);
                   },
-                  style: OutlinedButton.styleFrom(side: const BorderSide(color: Colors.grey)),
-                  child: const Text('Cancel', style: TextStyle(color: Colors.white)),
+                  style: OutlinedButton.styleFrom(
+                    side: const BorderSide(color: Colors.grey),
+                  ),
+                  child: const Text(
+                    'Cancel',
+                    style: TextStyle(color: Colors.white),
+                  ),
                 ),
               ),
               const SizedBox(width: 12),
               Expanded(
                 flex: 2,
                 child: ElevatedButton.icon(
-                  onPressed: _validation.isValid ? () async {
-                    await ExecutionAuditEngine.instance.recordAudit(
-                      symbol: item.symbol,
-                      signal: item.signal,
-                      entry: item.entry,
-                      quantity: _quantity,
-                      validationPassed: true,
-                      validationMessage: _validation.message,
-                      userAction: 'CONFIRMED',
-                    );
+                  onPressed: _validation.isValid
+                      ? () async {
+                          await ExecutionAuditEngine.instance.recordAudit(
+                            symbol: item.symbol,
+                            signal: sig.isNotEmpty ? sig : 'UNKNOWN',
+                            entry: entry ?? 0.0,
+                            quantity: _quantity,
+                            validationPassed: true,
+                            validationMessage: _validation.message,
+                            userAction: 'CONFIRMED',
+                          );
 
-                    final success = await PaperTradingEngine.instance.executePaperTradeFromScanner(
-                      item,
-                      requestedQty: _quantity,
-                    );
+                          final success = await PaperTradingEngine.instance
+                              .executePaperTradeFromScanner(
+                                item,
+                                requestedQty: _quantity,
+                              );
 
-                    if (context.mounted) {
-                      Navigator.pop(context);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(success ? 'Safety Verified! Paper Order Executed (${item.symbol})' : 'Execution Failed: Insufficient Capital'),
-                          backgroundColor: success ? Colors.green : Colors.red,
-                        ),
-                      );
-                    }
-                  } : null,
+                          if (context.mounted) {
+                            Navigator.pop(context);
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  success
+                                      ? 'Safety Verified! Paper Order Executed (${item.symbol})'
+                                      : 'Execution Failed: Insufficient Capital',
+                                ),
+                                backgroundColor: success
+                                    ? Colors.green
+                                    : Colors.red,
+                              ),
+                            );
+                          }
+                        }
+                      : null,
                   icon: const Icon(Icons.check, size: 18),
                   label: const Text('Confirm Virtual Order'),
                   style: ElevatedButton.styleFrom(
@@ -264,7 +394,14 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
       children: [
         Text(label, style: const TextStyle(color: Colors.grey, fontSize: 10)),
         const SizedBox(height: 2),
-        Text(value, style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 12)),
+        Text(
+          value,
+          style: TextStyle(
+            color: color,
+            fontWeight: FontWeight.bold,
+            fontSize: 12,
+          ),
+        ),
       ],
     );
   }

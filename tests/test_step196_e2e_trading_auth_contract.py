@@ -80,6 +80,7 @@ class TestStep196E2ETradingAuthContract(unittest.TestCase):
             "price": 0.0,
             "trigger_price": 0.0,
             "product": "I",
+            "stop_loss": 2400.0,
             "confirmed": True,
         }
 

@@ -29,6 +29,10 @@ class ScanResponseModel {
   final String marketStatus;
   final double? providerLatency;
   final String status;
+  final String? marketDataFreshness;
+  final String? marketDataTimestamp;
+  final String? marketDataFreshnessDetail;
+  final bool? candleCoverageVerified;
   final Map<String, int> rejectionAnalytics;
   final List<Map<String, dynamic>> pipelineStages;
   final Map<String, dynamic> scannerHealth;
@@ -65,6 +69,10 @@ class ScanResponseModel {
     this.marketStatus = 'UNKNOWN',
     this.providerLatency,
     this.status = 'UNKNOWN',
+    this.marketDataFreshness,
+    this.marketDataTimestamp,
+    this.marketDataFreshnessDetail,
+    this.candleCoverageVerified,
     this.rejectionAnalytics = const {},
     this.pipelineStages = const [],
     this.scannerHealth = const {},
@@ -126,7 +134,10 @@ class ScanResponseModel {
   }
 
   factory ScanResponseModel.fromJson(Map<String, dynamic> json) {
-    var list = (json['qualified_results'] ?? json['results'] ?? json['data']) as List? ?? [];
+    var list =
+        (json['qualified_results'] ?? json['results'] ?? json['data'])
+            as List? ??
+        [];
     List<ScanResultModel> results = list
         .whereType<Map>()
         .map((i) => ScanResultModel.fromJson(Map<String, dynamic>.from(i)))
@@ -157,19 +168,24 @@ class ScanResponseModel {
     int totProcessed = (json['total_processed'] as num?)?.toInt() ?? totScanned;
     int totRanked = (json['total_ranked'] as num?)?.toInt() ?? totScanned;
 
-    int qualCount = (json['qualified_count'] as num?)?.toInt() ?? results.length;
-    int filterRej = (json['filter_rejected_count'] as num?)?.toInt() ??
+    int qualCount =
+        (json['qualified_count'] as num?)?.toInt() ?? results.length;
+    int filterRej =
+        (json['filter_rejected_count'] as num?)?.toInt() ??
         (totProcessed >= qualCount ? (totProcessed - qualCount) : 0);
-    int totalRej = (json['rejected_count'] as num?)?.toInt() ?? (filterRej + noData);
+    int totalRej =
+        (json['rejected_count'] as num?)?.toInt() ?? (filterRej + noData);
 
     final double? serverTs = _parseEpochSeconds(json['server_timestamp']);
-    double? scanTs = _parseEpochSeconds(json['scan_timestamp']) ??
+    double? scanTs =
+        _parseEpochSeconds(json['scan_timestamp']) ??
         _parseEpochSeconds(json['cache_timestamp']);
     if (scanTs == null &&
         !json.containsKey('scan_timestamp') &&
         !json.containsKey('cache_timestamp')) {
       final rawTs = _parseEpochSeconds(json['timestamp']);
-      if (rawTs != null && (serverTs == null || (rawTs - serverTs).abs() > 0.001)) {
+      if (rawTs != null &&
+          (serverTs == null || (rawTs - serverTs).abs() > 0.001)) {
         scanTs = rawTs;
       }
     }
@@ -195,11 +211,15 @@ class ScanResponseModel {
     if (cacheAge != null && (!cacheAge.isFinite || cacheAge < 0)) {
       cacheAge = null;
     }
-    if (cacheAge == null && scanTs != null && serverTs != null && serverTs >= scanTs) {
+    if (cacheAge == null &&
+        scanTs != null &&
+        serverTs != null &&
+        serverTs >= scanTs) {
       cacheAge = serverTs - scanTs;
     }
 
-    final bool isScanning = (json['is_scanning'] == true) ||
+    final bool isScanning =
+        (json['is_scanning'] == true) ||
         (json['status']?.toString().toUpperCase() == 'SCANNING');
 
     final bool isStale = (json['is_stale'] is bool)
@@ -213,23 +233,51 @@ class ScanResponseModel {
       formattedLastUpdated = dataTs;
     }
 
-    final String provider = (json['provider']?.toString().trim().isNotEmpty ?? false)
+    final String provider =
+        (json['provider']?.toString().trim().isNotEmpty ?? false)
         ? json['provider'].toString().trim()
         : 'UNKNOWN';
-    final String providerHealth = (json['provider_health']?.toString().trim().isNotEmpty ?? false)
+    final String providerHealth =
+        (json['provider_health']?.toString().trim().isNotEmpty ?? false)
         ? json['provider_health'].toString().trim().toUpperCase()
         : 'UNKNOWN';
-    final bool fallbackUsed = json['fallback_used'] == true ||
+    final bool fallbackUsed =
+        json['fallback_used'] == true ||
         provider.toUpperCase().contains('FALLBACK') ||
         provider.toUpperCase().contains('YAHOO');
     final bool paytmAuthenticated = json['paytm_authenticated'] == true;
-    final String marketStatus = (json['market_status']?.toString().trim().isNotEmpty ?? false)
+    final String marketStatus =
+        (json['market_status']?.toString().trim().isNotEmpty ?? false)
         ? json['market_status'].toString().trim().toUpperCase()
         : 'UNKNOWN';
-    final double? providerLatency = (json['provider_latency'] as num?)?.toDouble();
-    final String status = (json['status']?.toString().trim().isNotEmpty ?? false)
+    final double? providerLatency = (json['provider_latency'] as num?)
+        ?.toDouble();
+    final String status =
+        (json['status']?.toString().trim().isNotEmpty ?? false)
         ? json['status'].toString().trim().toUpperCase()
         : 'UNKNOWN';
+
+    final rawFreshness = json['market_data_freshness']?.toString().trim();
+    final String? marketDataFreshness =
+        (rawFreshness != null && rawFreshness.isNotEmpty)
+        ? rawFreshness.toUpperCase()
+        : null;
+    final rawFreshnessTs = json['market_data_timestamp']?.toString().trim();
+    final String? marketDataTimestamp =
+        (rawFreshnessTs != null && rawFreshnessTs.isNotEmpty)
+        ? rawFreshnessTs
+        : null;
+    final rawFreshnessDetail = json['market_data_freshness_detail']
+        ?.toString()
+        .trim();
+    final String? marketDataFreshnessDetail =
+        (rawFreshnessDetail != null && rawFreshnessDetail.isNotEmpty)
+        ? rawFreshnessDetail
+        : null;
+    final bool? candleCoverageVerified =
+        json['candle_coverage_verified'] is bool
+        ? json['candle_coverage_verified'] as bool
+        : null;
 
     return ScanResponseModel(
       totalScanned: totScanned,
@@ -260,11 +308,21 @@ class ScanResponseModel {
       marketStatus: marketStatus,
       providerLatency: providerLatency,
       status: status,
+      marketDataFreshness: marketDataFreshness,
+      marketDataTimestamp: marketDataTimestamp,
+      marketDataFreshnessDetail: marketDataFreshnessDetail,
+      candleCoverageVerified: candleCoverageVerified,
       rejectionAnalytics: rejMap,
       pipelineStages: stagesList,
-      scannerHealth: Map<String, dynamic>.from(json['scanner_health'] as Map? ?? {}),
-      marketSummary: Map<String, dynamic>.from(json['market_summary'] as Map? ?? {}),
-      performanceMetrics: Map<String, dynamic>.from(json['performance_metrics'] as Map? ?? {}),
+      scannerHealth: Map<String, dynamic>.from(
+        json['scanner_health'] as Map? ?? {},
+      ),
+      marketSummary: Map<String, dynamic>.from(
+        json['market_summary'] as Map? ?? {},
+      ),
+      performanceMetrics: Map<String, dynamic>.from(
+        json['performance_metrics'] as Map? ?? {},
+      ),
       symbolDecisionTraces: tracesList,
     );
   }

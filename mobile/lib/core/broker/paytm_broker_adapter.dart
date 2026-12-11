@@ -112,7 +112,7 @@ class PaytmBrokerAdapter extends ChangeNotifier {
         'entry': 1980.0,
         'cmp': 2000.0,
         'pnl': 200.0,
-      }
+      },
     ];
   }
 
@@ -126,7 +126,7 @@ class PaytmBrokerAdapter extends ChangeNotifier {
         'price': 2420.0,
         'status': 'COMPLETED',
         'time': '09:32 AM',
-      }
+      },
     ];
   }
 
@@ -134,24 +134,54 @@ class PaytmBrokerAdapter extends ChangeNotifier {
     required ScanResultModel item,
     required int quantity,
   }) {
-    final side = item.signal.toUpperCase().contains('SELL') ? 'SELL' : 'BUY';
-    final product = item.signal.toUpperCase().contains('INTRADAY') ? 'MIS' : 'CNC';
-    final reqMargin = item.entry * quantity;
+    final sig = item.signal?.trim().toUpperCase() ?? '';
+    if (!sig.contains('BUY') && !sig.contains('SELL')) {
+      throw StateError(
+        'Cannot prepare broker order preview for ${item.symbol}: missing or non-directional signal.',
+      );
+    }
+    final entry = item.entry;
+    final stopLoss = item.stopLoss;
+    final target1 = item.target1;
+    if (entry == null ||
+        !entry.isFinite ||
+        entry <= 0 ||
+        stopLoss == null ||
+        !stopLoss.isFinite ||
+        stopLoss <= 0 ||
+        target1 == null ||
+        !target1.isFinite ||
+        target1 <= 0) {
+      throw StateError(
+        'Cannot prepare broker order preview for ${item.symbol}: missing entry, stop loss, or target.',
+      );
+    }
+    if (quantity <= 0) {
+      throw ArgumentError.value(
+        quantity,
+        'quantity',
+        'Quantity must be positive.',
+      );
+    }
+
+    final side = sig.contains('SELL') ? 'SELL' : 'BUY';
+    final product = sig.contains('INTRADAY') ? 'MIS' : 'CNC';
+    final reqMargin = entry * quantity;
     final estimatedBrokerage = 20.0;
     final estimatedStt = reqMargin * 0.001;
     final charges = estimatedBrokerage + estimatedStt + 5.50;
-    final maxRisk = (item.entry - item.stopLoss).abs() * quantity;
+    final maxRisk = (entry - stopLoss).abs() * quantity;
 
     return PaytmOrderPreviewModel(
       symbol: item.symbol,
-      exchange: 'NSE',
+      exchange: item.exchange ?? 'NSE',
       product: product,
       orderType: 'LIMIT',
       side: side,
       quantity: quantity,
-      price: item.entry,
-      stopLoss: item.stopLoss,
-      target: item.target1,
+      price: entry,
+      stopLoss: stopLoss,
+      target: target1,
       requiredMargin: reqMargin,
       estimatedCharges: charges,
       maxExpectedRisk: maxRisk,

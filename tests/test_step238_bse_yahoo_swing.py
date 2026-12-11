@@ -120,12 +120,34 @@ class BaseBSEYahooTestCase(unittest.TestCase):
         )
         self._urlretrieve_patcher.start()
 
-        # 2. Block direct socket creation
+        # 2. Block direct socket creation and non-loopback socket.connect
         self._socket_patcher = patch(
             "socket.create_connection",
             side_effect=RuntimeError("Socket creation blocked in offline unit tests"),
         )
         self._socket_patcher.start()
+
+        import socket as _socket
+        _orig_connect = _socket.socket.connect
+
+        def _offline_connect(sock_self, address):
+            host = address[0] if isinstance(address, tuple) else str(address)
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                raise RuntimeError(f"External network call blocked in offline unit tests: {host}")
+            return _orig_connect(sock_self, address)
+
+        self._connect_patcher = patch.object(_socket.socket, "connect", _offline_connect)
+        self._connect_patcher.start()
+        self._requests_get_patcher = patch(
+            "requests.get",
+            side_effect=RuntimeError("External requests.get blocked in offline unit tests"),
+        )
+        self._requests_get_patcher.start()
+        self._requests_session_patcher = patch(
+            "requests.Session.request",
+            side_effect=RuntimeError("External requests.Session.request blocked in offline unit tests"),
+        )
+        self._requests_session_patcher.start()
 
         # 3. Instantiate fresh YahooFinanceProvider with cleared memory caches
         self.provider = YahooFinanceProvider()
@@ -135,6 +157,9 @@ class BaseBSEYahooTestCase(unittest.TestCase):
         self.provider._in_flight.clear()
 
     def tearDown(self):
+        self._requests_session_patcher.stop()
+        self._requests_get_patcher.stop()
+        self._connect_patcher.stop()
         self._urlretrieve_patcher.stop()
         self._socket_patcher.stop()
         self.provider._cache.clear()

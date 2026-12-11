@@ -26,6 +26,16 @@ from ..utils.exceptions import (
 logger = logging.getLogger("PaytmBroker")
 
 
+class _PaytmPosition(Position):
+    """Position subclass preserving None-safe total_pnl when market price is unavailable."""
+
+    @property
+    def total_pnl(self) -> Optional[float]:
+        if self.realized_pnl is None or self.unrealized_pnl is None:
+            return None
+        return self.realized_pnl + self.unrealized_pnl
+
+
 @dataclass(frozen=True)
 class BrokerQuote:
     """
@@ -52,6 +62,7 @@ class PaytmBroker(BaseBroker):
     BASE_URL_POSITIONS = "https://developer.paytmmoney.com/positions/v1"
     BASE_URL_DATA = "https://developer.paytmmoney.com/data/v1"
     supports_live_holdings: bool = True
+    supports_live_funds: bool = True
 
     def __init__(self, config: Optional[Any] = None):
         self.logger = logging.getLogger(self.__class__.__name__)
@@ -669,23 +680,122 @@ class PaytmBroker(BaseBroker):
         except requests.exceptions.Timeout:
             raise NetworkTimeoutError("Paytm profile request timed out.")
 
+    @staticmethod
+    def _parse_optional_finite_float(raw_val: Any, field_name: str = "value") -> Optional[float]:
+        if raw_val is None:
+            return None
+        if isinstance(raw_val, bool):
+            raise BrokerException(f"Malformed Paytm funds field '{field_name}': boolean not allowed.")
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError) as e:
+            raise BrokerException(f"Malformed Paytm funds field '{field_name}': non-numeric value.") from e
+        if not math.isfinite(val):
+            return None
+        return val
+
+    @staticmethod
+    def _extract_broker_timestamp(*sources: Any) -> tuple[Optional[str], Optional[str]]:
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            for key in ("timestamp", "as_of", "updated_at", "last_updated", "server_time", "ts"):
+                val = src.get(key)
+                if val is not None and not isinstance(val, bool) and str(val).strip():
+                    return str(val).strip(), key
+        return None, None
+
     def get_funds(self) -> Funds:
         if not self.is_connected:
             raise BrokerAuthError("Cannot fetch funds: Not connected to Paytm Money.")
-        
+
         url = f"{self.BASE_URL_ACCOUNTS}/funds/summary"
         try:
             res = requests.get(url, headers=self._headers, timeout=5)
+            retrieved_at = datetime.now(timezone.utc).isoformat()
             if res.status_code == 401:
                 self.is_connected = False
                 raise TokenExpiredError("Paytm session token expired (HTTP 401).")
             elif res.status_code == 200:
                 body = res.json() if res.content else {}
-                data = (body or {}).get("data", {})
-                avail = float(data.get("available_balance", 0.0))
-                used = float(data.get("used_margin", 0.0))
-                total = float(data.get("total_capital", avail + used))
-                return Funds(available_margin=avail, used_margin=used, available_cash=avail, collateral=0.0)
+                if not isinstance(body, dict):
+                    raise BrokerException("Paytm funds response must be a JSON object.")
+                data = body.get("data")
+                if not isinstance(data, dict):
+                    raise BrokerException("Paytm funds response missing required 'data' object.")
+
+                nested_summary = data.get("funds_summary")
+                if isinstance(nested_summary, dict):
+                    funds_src = nested_summary
+                    field_prefix = "data.funds_summary."
+                else:
+                    funds_src = data
+                    field_prefix = "data."
+
+                avail = self._parse_optional_finite_float(funds_src.get("available_balance"), "available_balance")
+                used = self._parse_optional_finite_float(funds_src.get("used_margin"), "used_margin")
+                total_capital = self._parse_optional_finite_float(funds_src.get("total_capital"), "total_capital")
+                collateral = self._parse_optional_finite_float(funds_src.get("collateral"), "collateral")
+
+                sdk_field_names = (
+                    "adhoc_limit",
+                    "funds_added",
+                    "opening_balance",
+                    "trade_balance",
+                    "utilised_amount",
+                    "withdrawal_balance",
+                    "collaterals",
+                )
+                funds_summary_parsed: Dict[str, Optional[float]] = {
+                    fname: self._parse_optional_finite_float(funds_src.get(fname), fname)
+                    for fname in sdk_field_names
+                }
+
+                broker_ts, broker_ts_key = self._extract_broker_timestamp(funds_src, data, body)
+
+                if avail is not None and used is not None and total_capital is not None:
+                    availability = "COMPLETE"
+                elif isinstance(nested_summary, dict) and all(v is not None for v in funds_summary_parsed.values()):
+                    availability = "COMPLETE"
+                elif any(v is not None for v in (avail, used, total_capital, collateral)) or any(
+                    v is not None for v in funds_summary_parsed.values()
+                ):
+                    availability = "PARTIAL"
+                else:
+                    availability = "UNAVAILABLE"
+
+                funds_obj = Funds(
+                    available_margin=avail,
+                    used_margin=used,
+                    available_cash=avail,
+                    collateral=collateral,
+                )
+                setattr(funds_obj, "total_capital", total_capital)
+                setattr(funds_obj, "funds_summary", funds_summary_parsed)
+                for fname, fval in funds_summary_parsed.items():
+                    setattr(funds_obj, fname, fval)
+                setattr(funds_obj, "retrieved_at", retrieved_at)
+                setattr(funds_obj, "broker_timestamp", broker_ts)
+                setattr(funds_obj, "data_availability", availability)
+                setattr(
+                    funds_obj,
+                    "account_id",
+                    f"PAYTM:{self.expected_client_id}" if self.expected_client_id else None,
+                )
+                provenance: Dict[str, Any] = {
+                    "source": "paytm_funds_summary_api",
+                    "available_cash_field": f"{field_prefix}available_balance" if avail is not None else None,
+                    "used_margin_field": f"{field_prefix}used_margin" if used is not None else None,
+                    "total_capital_field": f"{field_prefix}total_capital" if total_capital is not None else None,
+                    "collateral_field": f"{field_prefix}collateral" if collateral is not None else None,
+                    "broker_timestamp_field": broker_ts_key,
+                    "retrieved_at_source": "local_retrieval_clock",
+                }
+                for fname, fval in funds_summary_parsed.items():
+                    if fval is not None:
+                        provenance[f"{fname}_field"] = f"{field_prefix}{fname}"
+                setattr(funds_obj, "provenance", provenance)
+                return funds_obj
             else:
                 raise BrokerException(f"Failed to fetch Paytm funds: HTTP {res.status_code} - {res.text}")
         except requests.exceptions.Timeout:
@@ -704,7 +814,7 @@ class PaytmBroker(BaseBroker):
         if not self.is_connected:
             raise BrokerAuthError("Cannot fetch holdings: Not connected to Paytm Money.")
 
-        url = f"{self.BASE_URL_HOLDINGS}/user/holdings"
+        url = f"{self.BASE_URL_HOLDINGS}/get-user-holdings-data"
         headers_snapshot = dict(self._headers)
         try:
             res = requests.get(url, headers=headers_snapshot, timeout=5)
@@ -722,19 +832,36 @@ class PaytmBroker(BaseBroker):
             if not isinstance(body, dict) or "data" not in body or body["data"] is None:
                 raise BrokerException("Paytm holdings response missing required 'data' field.")
 
-            data = body["data"]
-            if not isinstance(data, list):
-                raise BrokerException("Paytm holdings 'data' must be a list.")
+            raw_data = body["data"]
+            if isinstance(raw_data, dict):
+                if "results" not in raw_data or not isinstance(raw_data["results"], list):
+                    raise BrokerException("Paytm holdings 'data.results' must be a list.")
+                data = raw_data["results"]
+                top_broker_ts, top_broker_ts_key = self._extract_broker_timestamp(raw_data, body)
+            elif isinstance(raw_data, list):
+                data = raw_data
+                top_broker_ts, top_broker_ts_key = self._extract_broker_timestamp(body)
+            else:
+                raise BrokerException("Paytm holdings 'data' must be a dict with 'results' or a list.")
+
+            retrieved_at = datetime.now(timezone.utc).isoformat()
+            account_id = f"PAYTM:{self.expected_client_id}" if self.expected_client_id else None
 
             positions: List[Position] = []
             for item in data:
                 if not isinstance(item, dict):
                     raise BrokerException(f"Malformed Paytm holding entry: expected dict, got {type(item).__name__}.")
-                symbol = str(item.get("symbol") or "").strip()
+                symbol = str(
+                    item.get("symbol")
+                    or item.get("nse_symbol")
+                    or item.get("bse_symbol")
+                    or item.get("security_id")
+                    or ""
+                ).strip()
                 if not symbol:
                     raise BrokerException("Malformed Paytm holding entry: missing symbol.")
 
-                raw_qty = item.get("quantity")
+                raw_qty = item.get("quantity") if "quantity" in item else item.get("qty")
                 if raw_qty is None or isinstance(raw_qty, bool):
                     raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid quantity.")
                 try:
@@ -742,33 +869,66 @@ class PaytmBroker(BaseBroker):
                 except (TypeError, ValueError) as e:
                     raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid quantity.") from e
 
-                raw_avg = item.get("avg_price", 0.0)
-                if raw_avg is None or isinstance(raw_avg, bool):
-                    raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid avg_price.")
-                try:
-                    avg_p = float(raw_avg)
-                except (TypeError, ValueError) as e:
-                    raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid avg_price.") from e
-
-                raw_curr = item.get("current_price")
-                if raw_curr is None:
-                    curr_p = avg_p
-                elif isinstance(raw_curr, bool):
-                    raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid current_price.")
+                if "cost_price" in item:
+                    avg_field = "cost_price"
+                    avg_p = self._parse_optional_finite_float(item.get("cost_price"), "cost_price")
+                elif "avg_price" in item:
+                    avg_field = "avg_price"
+                    avg_p = self._parse_optional_finite_float(item.get("avg_price"), "avg_price")
                 else:
-                    try:
-                        curr_p = float(raw_curr)
-                    except (TypeError, ValueError) as e:
-                        raise BrokerException(f"Malformed Paytm holding entry for '{symbol}': invalid current_price.") from e
+                    avg_field = None
+                    avg_p = None
 
-                unreal = (curr_p - avg_p) * qty
-                pos_obj = Position(
+                if "last_traded_price" in item:
+                    ltp_field = "last_traded_price"
+                    curr_p = self._parse_optional_finite_float(item.get("last_traded_price"), "last_traded_price")
+                elif "current_price" in item:
+                    ltp_field = "current_price"
+                    curr_p = self._parse_optional_finite_float(item.get("current_price"), "current_price")
+                elif "ltp" in item:
+                    ltp_field = "ltp"
+                    curr_p = self._parse_optional_finite_float(item.get("ltp"), "ltp")
+                else:
+                    ltp_field = None
+                    curr_p = None
+
+                price_available = curr_p is not None
+                unreal: Optional[float] = (
+                    (curr_p - avg_p) * qty if (price_available and avg_p is not None) else None
+                )
+                item_broker_ts, item_broker_ts_key = self._extract_broker_timestamp(item)
+                broker_ts = item_broker_ts if item_broker_ts is not None else top_broker_ts
+                broker_ts_key = item_broker_ts_key if item_broker_ts_key is not None else top_broker_ts_key
+
+                pos_obj = _PaytmPosition(
                     symbol=symbol,
                     qty=qty,
                     avg_price=avg_p,
                     ltp=curr_p,
                     realized_pnl=0.0,
                     unrealized_pnl=unreal,
+                )
+                setattr(pos_obj, "price_available", price_available)
+                setattr(pos_obj, "data_availability", "AVAILABLE" if price_available else "PRICE_UNAVAILABLE")
+                setattr(pos_obj, "retrieved_at", retrieved_at)
+                setattr(pos_obj, "broker_timestamp", broker_ts)
+                setattr(pos_obj, "account_id", account_id)
+                setattr(pos_obj, "cost_price", avg_p)
+                setattr(pos_obj, "last_traded_price", curr_p)
+                if item.get("isin") is not None:
+                    setattr(pos_obj, "isin", str(item.get("isin")).strip())
+                if item.get("security_id") is not None:
+                    setattr(pos_obj, "security_id", str(item.get("security_id")).strip())
+                setattr(
+                    pos_obj,
+                    "provenance",
+                    {
+                        "source": "paytm_holdings_api",
+                        "avg_price_field": avg_field if avg_p is not None else None,
+                        "ltp_field": ltp_field if price_available else None,
+                        "broker_timestamp_field": broker_ts_key,
+                        "retrieved_at_source": "local_retrieval_clock",
+                    },
                 )
                 raw_exch = item.get("exchange")
                 if raw_exch is not None and str(raw_exch).strip():
@@ -780,33 +940,194 @@ class PaytmBroker(BaseBroker):
         except requests.exceptions.RequestException as e:
             raise BrokerException(f"Paytm holdings network error: {e}") from e
 
+    def get_holdings_value(self) -> Dict[str, Any]:
+        if not self.is_connected:
+            raise BrokerAuthError("Cannot fetch holdings value: Not connected to Paytm Money.")
+
+        url = f"{self.BASE_URL_HOLDINGS}/get-holdings-value"
+        headers_snapshot = dict(self._headers)
+        try:
+            res = requests.get(url, headers=headers_snapshot, timeout=5)
+            retrieved_at = datetime.now(timezone.utc).isoformat()
+            if res.status_code == 401:
+                self.is_connected = False
+                raise TokenExpiredError("Paytm session token expired (HTTP 401).")
+            if res.status_code != 200:
+                raise BrokerException(f"Failed to fetch Paytm holdings value: HTTP {res.status_code} - {res.text}")
+
+            try:
+                body = res.json() if res.content else None
+            except Exception as e:
+                raise BrokerException(f"Invalid JSON from Paytm holdings value: {e}") from e
+
+            if not isinstance(body, dict) or not isinstance(body.get("data"), dict):
+                raise BrokerException("Paytm holdings value response missing required 'data' object.")
+
+            data = body["data"]
+            raw_results = data.get("results")
+            if not isinstance(raw_results, list):
+                raise BrokerException("Paytm holdings value 'data.results' must be a list.")
+
+            parsed_results: List[Dict[str, Any]] = []
+            for item in raw_results:
+                if not isinstance(item, dict):
+                    raise BrokerException("Malformed Paytm holdings value entry: expected dict.")
+                parsed_results.append({
+                    "cv": self._parse_optional_finite_float(item.get("cv"), "cv"),
+                    "iv": self._parse_optional_finite_float(item.get("iv"), "iv"),
+                    "timestamp": item.get("timestamp"),
+                })
+
+            broker_ts, broker_ts_key = self._extract_broker_timestamp(
+                *(parsed_results[:1] + [data, body])
+            )
+            account_id = f"PAYTM:{self.expected_client_id}" if self.expected_client_id else None
+            return {
+                "account_id": account_id,
+                "results": parsed_results,
+                "retrieved_at": retrieved_at,
+                "broker_timestamp": broker_ts,
+                "data_availability": "AVAILABLE" if parsed_results else "EMPTY",
+                "provenance": {
+                    "source": "paytm_holdings_value_api",
+                    "results_path": "data.results",
+                    "broker_timestamp_field": broker_ts_key,
+                    "retrieved_at_source": "local_retrieval_clock",
+                },
+            }
+        except requests.exceptions.Timeout:
+            raise NetworkTimeoutError("Paytm holdings value request timed out.")
+        except requests.exceptions.RequestException as e:
+            raise BrokerException(f"Paytm holdings value network error: {e}") from e
+
     def get_positions(self) -> List[Position]:
         if not self.is_connected:
             raise BrokerAuthError("Cannot fetch positions: Not connected to Paytm Money.")
-        
-        url = f"{self.BASE_URL_POSITIONS}/user/positions"
+
+        url = f"{self.BASE_URL_ORDERS}/position"
         try:
             res = requests.get(url, headers=self._headers, timeout=5)
+            retrieved_at = datetime.now(timezone.utc).isoformat()
             if res.status_code == 401:
                 self.is_connected = False
                 raise TokenExpiredError("Paytm session token expired (HTTP 401).")
             elif res.status_code == 200:
-                body = res.json() if res.content else {}
-                data = (body or {}).get("data", [])
-                positions = []
+                try:
+                    body = res.json() if res.content else None
+                except Exception as e:
+                    raise BrokerException(f"Invalid JSON from Paytm positions: {e}") from e
+
+                if not isinstance(body, dict) or "data" not in body or body["data"] is None:
+                    raise BrokerException("Paytm positions response missing required 'data' field.")
+
+                data = body["data"]
+                if not isinstance(data, list):
+                    raise BrokerException("Paytm positions 'data' must be a list.")
+
+                top_broker_ts, top_broker_ts_key = self._extract_broker_timestamp(body)
+                account_id = f"PAYTM:{self.expected_client_id}" if self.expected_client_id else None
+
+                positions: List[Position] = []
                 for item in data:
-                    qty = int(item.get("net_qty", 0))
-                    buy_p = float(item.get("buy_price", 0.0))
-                    ltp = float(item.get("ltp", buy_p))
-                    unreal = float(item.get("unrealized_pnl", (ltp - buy_p) * qty))
-                    real = float(item.get("realized_pnl", 0.0))
-                    pos_obj = Position(
-                        symbol=item.get("symbol", ""),
+                    if not isinstance(item, dict):
+                        raise BrokerException(f"Malformed Paytm position entry: expected dict, got {type(item).__name__}.")
+                    symbol = str(item.get("symbol") or item.get("security_id") or "").strip()
+                    if not symbol:
+                        raise BrokerException("Malformed Paytm position entry: missing symbol.")
+
+                    raw_qty = item.get("net_qty")
+                    if raw_qty is None or isinstance(raw_qty, bool):
+                        raise BrokerException(f"Malformed Paytm position entry for '{symbol}': invalid net_qty.")
+                    try:
+                        qty = int(raw_qty)
+                    except (TypeError, ValueError) as e:
+                        raise BrokerException(f"Malformed Paytm position entry for '{symbol}': invalid net_qty.") from e
+
+                    if "buy_price" in item:
+                        buy_field = "buy_price"
+                        buy_p = self._parse_optional_finite_float(item.get("buy_price"), "buy_price")
+                    elif "buy_avg" in item:
+                        buy_field = "buy_avg"
+                        buy_p = self._parse_optional_finite_float(item.get("buy_avg"), "buy_avg")
+                    else:
+                        buy_field = None
+                        buy_p = None
+
+                    if "last_traded_price" in item:
+                        ltp_field = "last_traded_price"
+                        ltp = self._parse_optional_finite_float(item.get("last_traded_price"), "last_traded_price")
+                    elif "ltp" in item:
+                        ltp_field = "ltp"
+                        ltp = self._parse_optional_finite_float(item.get("ltp"), "ltp")
+                    else:
+                        ltp_field = None
+                        ltp = None
+                    price_available = ltp is not None
+
+                    if "realised_profit" in item:
+                        real_field = "realised_profit"
+                        real = self._parse_optional_finite_float(item.get("realised_profit"), "realised_profit")
+                    elif "realized_pnl" in item:
+                        real_field = "realized_pnl"
+                        real = self._parse_optional_finite_float(item.get("realized_pnl"), "realized_pnl")
+                    else:
+                        real_field = None
+                        real = None
+
+                    raw_unreal = item.get("unrealized_pnl") if "unrealized_pnl" in item else item.get("mtm")
+                    unreal = self._parse_optional_finite_float(raw_unreal, "unrealized_pnl")
+                    unreal_source: Optional[str] = (
+                        "unrealized_pnl" if ("unrealized_pnl" in item and unreal is not None)
+                        else ("mtm" if ("mtm" in item and unreal is not None) else None)
+                    )
+                    if raw_unreal is None and ltp is not None and buy_p is not None:
+                        unreal = (ltp - buy_p) * qty
+                        unreal_source = "computed_from_ltp_and_buy_price"
+
+                    net_val = self._parse_optional_finite_float(item.get("net_val"), "net_val")
+
+                    if not price_available:
+                        availability = "PRICE_UNAVAILABLE"
+                    elif real is not None and unreal is not None:
+                        availability = "AVAILABLE"
+                    else:
+                        availability = "PARTIAL"
+
+                    item_broker_ts, item_broker_ts_key = self._extract_broker_timestamp(item)
+                    broker_ts = item_broker_ts if item_broker_ts is not None else top_broker_ts
+                    broker_ts_key = item_broker_ts_key if item_broker_ts_key is not None else top_broker_ts_key
+
+                    pos_obj = _PaytmPosition(
+                        symbol=symbol,
                         qty=qty,
                         avg_price=buy_p,
                         ltp=ltp,
                         realized_pnl=real,
-                        unrealized_pnl=unreal
+                        unrealized_pnl=unreal,
+                    )
+                    setattr(pos_obj, "price_available", price_available)
+                    setattr(pos_obj, "data_availability", availability)
+                    setattr(pos_obj, "retrieved_at", retrieved_at)
+                    setattr(pos_obj, "broker_timestamp", broker_ts)
+                    setattr(pos_obj, "account_id", account_id)
+                    setattr(pos_obj, "net_val", net_val)
+                    setattr(pos_obj, "last_traded_price", ltp)
+                    setattr(pos_obj, "realised_profit", real)
+                    if item.get("client_id") is not None:
+                        setattr(pos_obj, "broker_client_id", str(item.get("client_id")).strip())
+                    setattr(
+                        pos_obj,
+                        "provenance",
+                        {
+                            "source": "paytm_positions_api",
+                            "avg_price_field": buy_field if buy_p is not None else None,
+                            "ltp_field": ltp_field if price_available else None,
+                            "realized_pnl_field": real_field if real is not None else None,
+                            "unrealized_pnl_field": unreal_source,
+                            "net_val_field": "net_val" if net_val is not None else None,
+                            "broker_timestamp_field": broker_ts_key,
+                            "retrieved_at_source": "local_retrieval_clock",
+                        },
                     )
                     raw_prod = item.get("product")
                     if raw_prod is not None and str(raw_prod).strip():
@@ -820,6 +1141,8 @@ class PaytmBroker(BaseBroker):
                 raise BrokerException(f"Failed to fetch Paytm positions: HTTP {res.status_code} - {res.text}")
         except requests.exceptions.Timeout:
             raise NetworkTimeoutError("Paytm positions request timed out.")
+        except requests.exceptions.RequestException as e:
+            raise BrokerException(f"Paytm positions network error: {e}") from e
 
     def get_orders(self) -> List[Order]:
         if not self.is_connected:

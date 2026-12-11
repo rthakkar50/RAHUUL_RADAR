@@ -9,7 +9,8 @@ class ScannerResultCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isBuy = result.signal.toUpperCase().contains('BUY');
+    final sig = result.signal?.trim().toUpperCase() ?? '';
+    final isBuy = sig.contains('BUY');
     final sigColor = isBuy ? Colors.greenAccent : Colors.redAccent;
     final target3 = result.target3;
 
@@ -77,7 +78,7 @@ class ScannerResultCard extends StatelessWidget {
                       border: Border.all(color: sigColor, width: 1.2),
                     ),
                     child: Text(
-                      result.signal.toUpperCase(),
+                      sig.isNotEmpty ? sig : '--',
                       style: TextStyle(
                         color: sigColor,
                         fontWeight: FontWeight.bold,
@@ -97,22 +98,30 @@ class ScannerResultCard extends StatelessWidget {
                 children: [
                   _stat(
                     'Price',
-                    '₹${result.price.toStringAsFixed(2)}',
+                    result.price != null
+                        ? '₹${result.price!.toStringAsFixed(2)}'
+                        : '--',
                     Colors.white,
                   ),
                   _stat(
                     'AI Score',
-                    result.score.toStringAsFixed(1),
+                    result.score != null
+                        ? result.score!.toStringAsFixed(1)
+                        : '--',
                     Colors.cyanAccent,
                   ),
                   _stat(
                     'Confidence',
-                    '${result.confidence.toStringAsFixed(1)}%',
+                    result.confidence != null
+                        ? '${result.confidence!.toStringAsFixed(1)}%'
+                        : '--',
                     Colors.purpleAccent,
                   ),
                   _stat(
                     'RS Score',
-                    result.rsScore.toStringAsFixed(1),
+                    result.rsScore != null
+                        ? result.rsScore!.toStringAsFixed(1)
+                        : '--',
                     Colors.amberAccent,
                   ),
                 ],
@@ -134,27 +143,35 @@ class ScannerResultCard extends StatelessWidget {
                   children: [
                     _level(
                       'Entry',
-                      '₹${result.entry.toStringAsFixed(1)}',
+                      result.entry != null
+                          ? '₹${result.entry!.toStringAsFixed(1)}'
+                          : '--',
                       Colors.blueAccent,
                     ),
                     _level(
                       'SL',
-                      '₹${result.stopLoss.toStringAsFixed(1)}',
+                      result.stopLoss != null
+                          ? '₹${result.stopLoss!.toStringAsFixed(1)}'
+                          : '--',
                       Colors.redAccent,
                     ),
                     _level(
                       'T1',
-                      '₹${result.target1.toStringAsFixed(1)}',
+                      result.target1 != null
+                          ? '₹${result.target1!.toStringAsFixed(1)}'
+                          : '--',
                       Colors.greenAccent,
                     ),
                     _level(
                       'T2',
-                      '₹${result.target2.toStringAsFixed(1)}',
+                      result.target2 != null
+                          ? '₹${result.target2!.toStringAsFixed(1)}'
+                          : '--',
                       Colors.greenAccent,
                     ),
                     _level(
                       'T3',
-                      '₹${target3.toStringAsFixed(1)}',
+                      target3 != null ? '₹${target3.toStringAsFixed(1)}' : '--',
                       Colors.amberAccent,
                     ),
                   ],

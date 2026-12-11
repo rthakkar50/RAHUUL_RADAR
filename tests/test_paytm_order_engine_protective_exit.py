@@ -56,20 +56,26 @@ class TestPaytmOrderEngineProtectiveExit(unittest.TestCase):
 
         self.risk_engine = LiveRiskEngine(config_path=cfg_path)
         self.risk_engine.tracker = DailyRiskTracker(db_path=os.path.join(self.tmp_dir.name, "risk.db"))
+        self.risk_engine.tracker.configure_account_drawdown(
+            "PAYTM:TEST_CLIENT_01", enabled=False, updated_by="TEST_FIXTURE", reason="Non-drawdown unit test fixture"
+        )
         LiveRiskEngine._instance = self.risk_engine
         DailyRiskTracker._instance = self.risk_engine.tracker
 
         # Seed confirmed long position (10 shares RELIANCE)
-        self.risk_engine.tracker.open_positions["RELIANCE"] = {
-            "qty": 10,
-            "entry_price": 2500.0,
-            "stop_loss": 2450.0,
-            "sector": "ENERGY",
-            "product": "I",
+        self.risk_engine.tracker._account_open_positions["PAYTM:TEST_CLIENT_01"] = {
+            "RELIANCE": {
+                "qty": 10,
+                "entry_price": 2500.0,
+                "stop_loss": 2450.0,
+                "sector": "ENERGY",
+                "product": "I",
+            }
         }
 
         self.mock_broker = MagicMock(spec=PaytmBroker)
         self.mock_broker.is_connected = True
+        self.mock_broker.expected_client_id = "TEST_CLIENT_01"
         self.mock_broker.get_funds.return_value = SimpleNamespace(available_margin=500000.0)
         self.mock_broker.get_verified_quote.return_value = BrokerQuote(
             price=2480.0,
@@ -82,12 +88,18 @@ class TestPaytmOrderEngineProtectiveExit(unittest.TestCase):
         )
         self.mock_broker.place_order.return_value = "ORD-EXIT-1001"
 
+        from broker.broker_manager import BrokerManager
+        self._orig_broker = BrokerManager().active_broker
+        BrokerManager().active_broker = self.mock_broker
+
         self.engine = PaytmOrderEngine(
             broker=self.mock_broker,
             db_path=os.path.join(self.tmp_dir.name, "audit.db"),
         )
 
     def tearDown(self):
+        from broker.broker_manager import BrokerManager
+        BrokerManager().active_broker = self._orig_broker
         LiveRiskEngine._instance = self._orig_re
         DailyRiskTracker._instance = self._orig_tr
         self.tmp_dir.cleanup()
@@ -152,7 +164,9 @@ class TestPaytmOrderEngineProtectiveExit(unittest.TestCase):
             self.risk_engine.tracker.release_order_lock(token)
 
     def test_5_pending_sell_reservation_blocks_oversell(self):
-        self.risk_engine.reserve_order_intent("RELIANCE", "SELL", 7, 0.0, "MARKET", "I")
+        self.risk_engine.reserve_order_intent(
+            "RELIANCE", "SELL", 7, 0.0, "MARKET", "I", account_id="PAYTM:TEST_CLIENT_01"
+        )
         with self.assertRaises(ValueError) as ctx:
             self.engine.execute_protective_exit("RELIANCE", 4, "MARKET")
         self.assertIn("RISK_REJECTED", str(ctx.exception))

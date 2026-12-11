@@ -80,6 +80,9 @@ def engine(tmp_path, tmp_db_path):
 
     eng = LiveRiskEngine(config_path=str(cfg_file))
     eng.tracker = DailyRiskTracker(db_path=tmp_db_path)
+    eng.tracker.configure_account_drawdown(
+        "PAYTM:TEST_INT_01", enabled=False, updated_by="TEST_FIXTURE", reason="Non-drawdown unit test fixture"
+    )
     yield eng
 
     DailyRiskTracker._instance = None
@@ -397,10 +400,12 @@ class TestPositionAccountingAndSellRules:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestLiveRiskEngineIntegration:
+    ACC = "PAYTM:TEST_INT_01"
+
     def test_validate_order_rejects_conflicting_pending_buy(self, engine):
         """validate_order() rejects BUY when active pending BUY exists."""
-        engine.reserve_order_intent("TCS", "BUY", 10, 3500.0)
-        req = OrderRiskRequest(symbol="TCS", action="BUY", quantity=5, price=3500.0)
+        engine.reserve_order_intent("TCS", "BUY", 10, 3500.0, account_id=self.ACC)
+        req = OrderRiskRequest(symbol="TCS", action="BUY", quantity=5, price=3500.0, account_id=self.ACC)
         res = engine.validate_order(req)
         assert not res.is_approved
         assert res.decision == RiskDecision.REJECTED
@@ -408,7 +413,7 @@ class TestLiveRiskEngineIntegration:
 
     def test_validate_order_rejects_sell_with_no_confirmed_position(self, engine):
         """validate_order() rejects SELL when no confirmed position exists."""
-        req = OrderRiskRequest(symbol="WIPRO", action="SELL", quantity=10, price=400.0)
+        req = OrderRiskRequest(symbol="WIPRO", action="SELL", quantity=10, price=400.0, account_id=self.ACC)
         res = engine.validate_order(req)
         assert not res.is_approved
         assert res.decision == RiskDecision.REJECTED
@@ -416,8 +421,8 @@ class TestLiveRiskEngineIntegration:
 
     def test_validate_order_rejects_sell_against_unfilled_pending_buy(self, engine):
         """validate_order() rejects SELL when BUY is still pending."""
-        engine.reserve_order_intent("INFY", "BUY", 10, 1500.0)
-        req = OrderRiskRequest(symbol="INFY", action="SELL", quantity=10, price=1500.0)
+        engine.reserve_order_intent("INFY", "BUY", 10, 1500.0, account_id=self.ACC)
+        req = OrderRiskRequest(symbol="INFY", action="SELL", quantity=10, price=1500.0, account_id=self.ACC)
         res = engine.validate_order(req)
         assert not res.is_approved
         assert res.decision == RiskDecision.REJECTED
@@ -425,11 +430,13 @@ class TestLiveRiskEngineIntegration:
 
     def test_validate_order_rejects_overselling(self, engine):
         """validate_order() rejects SELL exceeding available shares after subtracting pending sells."""
-        engine.tracker.register_order_executed("SBIN", "BUY", 100, 500.0)
-        engine.reserve_order_intent("SBIN", "SELL", 80, 510.0)
+        engine.tracker._account_open_positions[self.ACC] = {
+            "SBIN": {"qty": 100, "entry_price": 500.0, "stop_loss": 490.0, "sector": "BANK", "product": "I"}
+        }
+        engine.reserve_order_intent("SBIN", "SELL", 80, 510.0, account_id=self.ACC)
 
         # 20 shares available, requesting 25 should fail
-        req = OrderRiskRequest(symbol="SBIN", action="SELL", quantity=25, price=510.0)
+        req = OrderRiskRequest(symbol="SBIN", action="SELL", quantity=25, price=510.0, account_id=self.ACC)
         res = engine.validate_order(req)
         assert not res.is_approved
         assert res.decision == RiskDecision.REJECTED
@@ -441,7 +448,7 @@ class TestLiveRiskEngineIntegration:
             raise sqlite3.OperationalError("Simulated database failure")
 
         monkeypatch.setattr(engine.tracker, "get_active_pending_order_for_symbol", broken_lookup)
-        req = OrderRiskRequest(symbol="TCS", action="BUY", quantity=10, price=3500.0)
+        req = OrderRiskRequest(symbol="TCS", action="BUY", quantity=10, price=3500.0, account_id=self.ACC)
         res = engine.validate_order(req)
         assert not res.is_approved
         assert res.decision == RiskDecision.REJECTED

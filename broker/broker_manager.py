@@ -35,13 +35,21 @@ class BrokerManager:
             "angel": AngelBroker,
             "fyers": FyersBroker
         }
+        self._live_unsupported_brokers = frozenset({"dhan", "zerodha", "angel", "fyers"})
         # Auto-initialize Paytm Money as default primary adapter if credentials exist
         if not self.initialize_broker("paytm"):
             logger.info("Default Paytm broker initialization deferred (credentials not configured).")
         
     def initialize_broker(self, broker_name: str) -> bool:
         """Initializes a broker instance without logging in yet."""
-        broker_class = self.broker_map.get(broker_name.lower())
+        name = broker_name.lower()
+        if name in getattr(self, "_live_unsupported_brokers", frozenset()):
+            logger.error(
+                f"Broker '{broker_name}' cannot be activated for live trading. "
+                "Only Paytm Money is supported."
+            )
+            return False
+        broker_class = self.broker_map.get(name)
         if not broker_class:
             logger.error(f"Broker {broker_name} not supported.")
             return False

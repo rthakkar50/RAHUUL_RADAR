@@ -1,4 +1,5 @@
 import logging
+import math
 import time
 from typing import Any, Dict, Tuple, List, Optional
 
@@ -74,6 +75,17 @@ class MasterSignalPipeline:
         entry_data = self._run_entry(
             collected_results, kwargs, decision, weighted_score, confidence, alignment_score, alignment_report, mapped_input
         )
+        if entry_data.get("entry_rejected"):
+            return {
+                "status": "REJECTED",
+                "decision": entry_data["decision"],
+                "score": entry_data["weighted_score"],
+                "confidence": entry_data["confidence"],
+                "stop_loss": entry_data["sl_level"],
+                "reason": entry_data.get("rejection_reason"),
+                "rejection_reasons": list(self.rejection_reasons),
+                "report": alignment_report,
+            }
         weighted_score = entry_data["weighted_score"]
         confidence = entry_data["confidence"]
         decision = entry_data["decision"]
@@ -231,6 +243,35 @@ class MasterSignalPipeline:
             "confidence": confidence
         }
 
+    @staticmethod
+    def _validate_entry_stop_loss(decision: str, rec_entry: Any, sl_level: Any) -> Tuple[bool, Optional[float], str]:
+        """Validate that an entry Stop Loss is finite, positive, and directionally valid."""
+        if sl_level is None or isinstance(sl_level, bool):
+            return False, None, f"Invalid entry Stop Loss ({sl_level!r}): must be a finite positive number."
+        try:
+            sl_val = float(sl_level)
+        except (TypeError, ValueError):
+            return False, None, f"Invalid entry Stop Loss ({sl_level!r}): non-numeric value."
+        if not math.isfinite(sl_val) or sl_val <= 0.0:
+            return False, None, f"Invalid entry Stop Loss ({sl_level!r}): must be finite and greater than zero."
+
+        if rec_entry is None or isinstance(rec_entry, bool):
+            return False, None, f"Invalid entry price ({rec_entry!r}) for Stop Loss validation."
+        try:
+            entry_val = float(rec_entry)
+        except (TypeError, ValueError):
+            return False, None, f"Invalid entry price ({rec_entry!r}) for Stop Loss validation."
+        if not math.isfinite(entry_val) or entry_val <= 0.0:
+            return False, None, f"Invalid entry price ({rec_entry!r}): must be finite and greater than zero."
+
+        decision_upper = str(decision or "").strip().upper()
+        if decision_upper == "BUY" and sl_val >= entry_val:
+            return False, None, f"Invalid BUY Stop Loss ({sl_val}): must be strictly below entry price ({entry_val})."
+        if decision_upper == "SELL" and sl_val <= entry_val:
+            return False, None, f"Invalid SELL Stop Loss ({sl_val}): must be strictly above entry price ({entry_val})."
+
+        return True, sl_val, ""
+
     def _run_entry(self, collected_results: dict, kwargs: dict, decision: str, weighted_score: float,
                    confidence: float, alignment_score: float, alignment_report: list, mapped_input: dict) -> dict:
         """Private helper: Evaluates smart entry optimization and risk-reward calculation."""
@@ -241,10 +282,13 @@ class MasterSignalPipeline:
         srre = RiskRewardEngine()
         entry_score = 0.0
         rec_entry = 0.0
-        sl_level = 0.0
+        sl_level: Optional[float] = 0.0
         t1, t2, t3 = 0.0, 0.0, 0.0
         rr_ratio = kwargs.get("risk_reward", DEFAULT_RISK_REWARD_RATIO)
         srre_result = None
+        entry_rejected = False
+        rejection_reason = ""
+        is_entry_signal = str(decision or "").strip().upper() in ("BUY", "SELL")
         
         try:
             optimizer.evaluate_entry()
@@ -293,6 +337,34 @@ class MasterSignalPipeline:
             structure_details = struct_dict.get("details", {}) if isinstance(struct_dict, dict) else {}
             
             sl_level = optimizer.recommend_stop_loss(candidate, rec_entry, rr_ratio, atr=atr_val, structure_details=structure_details)
+
+            if is_entry_signal:
+                sl_ok, validated_sl, sl_err = self._validate_entry_stop_loss(decision, rec_entry, sl_level)
+                if not sl_ok:
+                    entry_rejected = True
+                    rejection_reason = f"Entry rejected: {sl_err}"
+                    self.rejection_reasons.append(rejection_reason)
+                    alignment_report.append(f"⛔ {rejection_reason}")
+                    weighted_score = 0.0
+                    confidence = 0.0
+                    decision = "WAIT"
+                    sl_level = None
+                    mapped_input["confidence"] = confidence
+                    return {
+                        "weighted_score": weighted_score,
+                        "confidence": confidence,
+                        "decision": decision,
+                        "entry_score": entry_score,
+                        "rec_entry": rec_entry,
+                        "sl_level": sl_level,
+                        "t1": t1, "t2": t2, "t3": t3,
+                        "rr_ratio": 0.0,
+                        "srre_result": None,
+                        "entry_rejected": True,
+                        "rejection_reason": rejection_reason,
+                    }
+                sl_level = validated_sl
+
             t1, t2, t3 = optimizer.recommend_targets(candidate, rec_entry, sl_level, structure_details=structure_details)
             
             srre_result = srre.evaluate(
@@ -315,14 +387,31 @@ class MasterSignalPipeline:
                 alignment_report.append("⛔ TRADE REJECTED BY SMART RISK REWARD ENGINE (POOR R/R).")
                 mapped_input["confidence"] = confidence
             
-        except Exception:
-            logger.exception("SmartEntryOptimizer/SRRE failed. Continuing pipeline using previous behavior.")
-            entry_score = 0.0
-            rec_entry = float(kwargs.get("price", DEFAULT_PRICE))
-            sl_level = 0.0
-            t1, t2, t3 = 0.0, 0.0, 0.0
-            rr_ratio = 0.0
-            srre_result = None
+        except Exception as opt_err:
+            if is_entry_signal:
+                rejection_reason = f"Entry rejected: Stop Loss optimizer failed ({type(opt_err).__name__}: {opt_err})"
+                logger.exception(rejection_reason)
+                self.rejection_reasons.append(rejection_reason)
+                alignment_report.append(f"⛔ {rejection_reason}")
+                entry_score = 0.0
+                rec_entry = float(kwargs.get("price", DEFAULT_PRICE))
+                sl_level = None
+                t1, t2, t3 = 0.0, 0.0, 0.0
+                rr_ratio = 0.0
+                srre_result = None
+                weighted_score = 0.0
+                confidence = 0.0
+                decision = "WAIT"
+                mapped_input["confidence"] = confidence
+                entry_rejected = True
+            else:
+                logger.exception("SmartEntryOptimizer/SRRE failed for non-entry signal. Continuing WATCH/non-entry flow.")
+                entry_score = 0.0
+                rec_entry = float(kwargs.get("price", DEFAULT_PRICE))
+                sl_level = 0.0
+                t1, t2, t3 = 0.0, 0.0, 0.0
+                rr_ratio = 0.0
+                srre_result = None
 
         return {
             "weighted_score": weighted_score,
@@ -333,7 +422,9 @@ class MasterSignalPipeline:
             "sl_level": sl_level,
             "t1": t1, "t2": t2, "t3": t3,
             "rr_ratio": rr_ratio,
-            "srre_result": srre_result
+            "srre_result": srre_result,
+            "entry_rejected": entry_rejected,
+            "rejection_reason": rejection_reason,
         }
 
     def _run_exit(self, kwargs: dict, decision: str) -> dict:

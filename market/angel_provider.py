@@ -13,6 +13,7 @@ Strict Architectural Constraints:
 - Zero secret logging.
 """
 import calendar
+import copy
 import json
 import logging
 import math
@@ -36,6 +37,11 @@ CANDLE_URL: str = f"{SMARTAPI_BASE_URL}/rest/secure/angelbroking/historical/v1/g
 INSTRUMENT_MASTER_URL: str = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
 
 DEFAULT_HTTP_TIMEOUT: float = 10.0
+HISTORICAL_MIN_INTERVAL_SECONDS: float = 1.0
+HISTORICAL_RATE_LIMIT_COOLDOWN_SECONDS: float = 2.0
+HISTORICAL_OHLCV_CACHE_TTL_SECONDS: float = 30.0
+HISTORICAL_DAILY_WEEKLY_CACHE_TTL_SECONDS: float = 300.0
+HISTORICAL_OHLCV_CACHE_MAX_ENTRIES: int = 512
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 # Timeframe mapping from project internal representations to SmartAPI intervals
@@ -100,11 +106,245 @@ class AngelOneProvider(MarketDataProvider):
     and historical OHLCV candle data with automatic window chunking.
     """
 
+    _WS_EXCHANGE_TO_SEG: Dict[Any, str] = {
+        1: "NSE",
+        "NSE_CM": "NSE",
+        "NSE": "NSE",
+        2: "NFO",
+        "NSE_FO": "NFO",
+        "NFO": "NFO",
+        3: "BSE",
+        "BSE_CM": "BSE",
+        "BSE": "BSE",
+        4: "BFO",
+        "BSE_FO": "BFO",
+        "BFO": "BFO",
+        5: "MCX",
+        "MCX_FO": "MCX",
+        "MCX": "MCX",
+        13: "CDS",
+        "CDE_FO": "CDS",
+        "CDS": "CDS",
+    }
+
+    # Process-wide thread-safe serialized gate for SmartAPI historical candle endpoint
+    _historical_rate_lock = threading.RLock()
+    _last_historical_request_monotonic: Optional[float] = None
+    _historical_cooldown_until_monotonic: Optional[float] = None
+
+    # Process-wide thread-safe short-TTL in-memory OHLCV cache
+    _ohlcv_cache_lock = threading.Lock()
+    _ohlcv_cache: Dict[Tuple[Any, ...], Tuple[float, List[Any]]] = {}
+
+    @staticmethod
+    def _resolve_ohlcv_cache_ttl(interval: str) -> float:
+        """Returns 300s TTL for daily/weekly/monthly intervals and 30s for intraday."""
+        norm = str(interval or "1d").strip().lower()
+        if norm in ("1d", "day", "daily", "d", "1w", "1wk", "weekly", "1mo", "monthly"):
+            return HISTORICAL_DAILY_WEEKLY_CACHE_TTL_SECONDS
+        return HISTORICAL_OHLCV_CACHE_TTL_SECONDS
+
+    @staticmethod
+    def _build_ohlcv_cache_key(
+        symbol: str,
+        exch_seg: str,
+        token: str,
+        interval: str,
+        period: str,
+        from_dt: datetime,
+        to_dt: datetime,
+        *,
+        is_explicit_range: bool = False,
+    ) -> Tuple[str, str, str, str, str, str, str, str]:
+        """
+        Builds a normalized cache key.
+        Relative period requests use session-date (YYYY-MM-DD) identity so minute
+        rollovers do not cause cache misses; explicit date ranges retain minute precision.
+        """
+        norm_sym = str(symbol or "").strip().upper()
+        norm_exch = str(exch_seg or "").strip().upper()
+        norm_tok = str(token or "").strip()
+        norm_int = str(interval or "1d").strip().lower()
+        norm_per = str(period or "3mo").strip().lower()
+        if is_explicit_range:
+            return (
+                norm_sym,
+                norm_exch,
+                norm_tok,
+                norm_int,
+                "explicit",
+                "explicit",
+                from_dt.strftime("%Y-%m-%d %H:%M"),
+                to_dt.strftime("%Y-%m-%d %H:%M"),
+            )
+        return (
+            norm_sym,
+            norm_exch,
+            norm_tok,
+            norm_int,
+            norm_per,
+            "period",
+            from_dt.strftime("%Y-%m-%d"),
+            to_dt.strftime("%Y-%m-%d"),
+        )
+
+    @classmethod
+    def reset_historical_rate_limiter_for_testing(cls) -> None:
+        """Resets shared historical rate-limiter state for deterministic unit tests."""
+        with cls._historical_rate_lock:
+            cls._last_historical_request_monotonic = None
+            cls._historical_cooldown_until_monotonic = None
+
+    @classmethod
+    def reset_ohlcv_cache_for_testing(cls) -> None:
+        """Clears shared historical OHLCV cache for deterministic unit tests."""
+        with cls._ohlcv_cache_lock:
+            cls._ohlcv_cache.clear()
+
+    @staticmethod
+    def _clone_ohlcv_items(items: List[Any]) -> List[Any]:
+        """Returns safe copies of cached OHLCV/DataFrame items to prevent caller mutation."""
+        cloned: List[Any] = []
+        for item in items:
+            copy_fn = getattr(item, "copy", None)
+            if callable(copy_fn):
+                try:
+                    cloned.append(copy_fn(deep=True))
+                    continue
+                except TypeError:
+                    cloned.append(copy_fn())
+                    continue
+            cloned.append(copy.copy(item))
+        return cloned
+
+    def _get_cached_ohlcv(
+        self,
+        cache_key: Tuple[Any, ...],
+    ) -> Optional[List[Any]]:
+        """Returns a safe copy of a fresh cached OHLCV result, or None on miss/expiry."""
+        now = time.monotonic()
+        cached_copy: Optional[List[Any]] = None
+        with self._ohlcv_cache_lock:
+            entry = self._ohlcv_cache.get(cache_key)
+            if entry is not None:
+                expires_at, cached_items = entry
+                if now < expires_at:
+                    cached_copy = self._clone_ohlcv_items(cached_items)
+                else:
+                    del self._ohlcv_cache[cache_key]
+
+        with self._stats_lock:
+            if cached_copy is not None:
+                self.stats["cache_hits"] += 1
+            else:
+                self.stats["cache_misses"] += 1
+        return cached_copy
+
+    def _store_cached_ohlcv(
+        self,
+        cache_key: Tuple[Any, ...],
+        items: List[Any],
+        ttl_seconds: Optional[float] = None,
+    ) -> None:
+        """Stores a validated, non-empty historical OHLCV result with bounded capacity."""
+        if not items:
+            return
+        ttl = HISTORICAL_OHLCV_CACHE_TTL_SECONDS if ttl_seconds is None else max(0.0, float(ttl_seconds))
+        now = time.monotonic()
+        expires_at = now + ttl
+        snapshot = self._clone_ohlcv_items(items)
+        with self._ohlcv_cache_lock:
+            if len(self._ohlcv_cache) >= HISTORICAL_OHLCV_CACHE_MAX_ENTRIES and cache_key not in self._ohlcv_cache:
+                expired_keys = [
+                    k for k, (exp_ts, _) in self._ohlcv_cache.items()
+                    if now >= exp_ts
+                ]
+                for k in expired_keys:
+                    del self._ohlcv_cache[k]
+                while len(self._ohlcv_cache) >= HISTORICAL_OHLCV_CACHE_MAX_ENTRIES:
+                    oldest_key = next(iter(self._ohlcv_cache))
+                    del self._ohlcv_cache[oldest_key]
+            self._ohlcv_cache[cache_key] = (expires_at, snapshot)
+
+    @classmethod
+    def _wait_for_historical_gate_locked(cls) -> None:
+        """
+        Blocks while holding _historical_rate_lock until both minimum pacing
+        interval and any active cooldown window have elapsed.
+        Re-checks monotonic time after sleeping so newly activated cooldowns
+        cannot be bypassed.
+        """
+        while True:
+            now = time.monotonic()
+            earliest_allowed = now
+            if cls._last_historical_request_monotonic is not None:
+                earliest_allowed = max(
+                    earliest_allowed,
+                    cls._last_historical_request_monotonic + HISTORICAL_MIN_INTERVAL_SECONDS,
+                )
+            if cls._historical_cooldown_until_monotonic is not None:
+                earliest_allowed = max(earliest_allowed, cls._historical_cooldown_until_monotonic)
+
+            wait_seconds = earliest_allowed - now
+            if wait_seconds <= 0.0:
+                return
+            time.sleep(wait_seconds)
+
+    @classmethod
+    def _record_historical_rate_limit_cooldown_locked(cls) -> None:
+        """Sets a shared cooldown window after a historical rate-limit rejection."""
+        cooldown_until = time.monotonic() + HISTORICAL_RATE_LIMIT_COOLDOWN_SECONDS
+        if cls._historical_cooldown_until_monotonic is None:
+            cls._historical_cooldown_until_monotonic = cooldown_until
+        else:
+            cls._historical_cooldown_until_monotonic = max(
+                cls._historical_cooldown_until_monotonic,
+                cooldown_until,
+            )
+
+    @staticmethod
+    def _is_http_403_rate_limit(response: Any) -> bool:
+        """Detects HTTP 403 responses caused by SmartAPI access-rate throttling."""
+        fragments: List[str] = []
+        raw_text = getattr(response, "text", None)
+        if isinstance(raw_text, str) and raw_text.strip():
+            fragments.append(raw_text)
+        try:
+            body = response.json()
+            if isinstance(body, dict):
+                for key in ("message", "errorcode", "error", "detail"):
+                    val = body.get(key)
+                    if isinstance(val, str) and val.strip():
+                        fragments.append(val)
+        except Exception:
+            pass
+        combined = " ".join(fragments).lower()
+        return (
+            "exceeding access rate" in combined
+            or "too many requests" in combined
+            or "ab1021" in combined
+        )
+
+    @staticmethod
+    def _is_api_rate_limit_rejection(err_code: str, err_msg: str) -> bool:
+        """Detects SmartAPI JSON-level rate-limit rejections such as AB1021."""
+        code_upper = str(err_code or "").strip().upper()
+        msg_upper = str(err_msg or "").strip().upper()
+        if code_upper == "AB1021":
+            return True
+        if "TOO MANY REQUESTS" in msg_upper or "EXCEEDING ACCESS RATE" in msg_upper:
+            return True
+        if code_upper in ("AB1004", "AB1000") and "RATE" in msg_upper:
+            return True
+        return False
+
     def __init__(
         self,
         auth_manager: Optional[AngelAuthManager] = None,
         timeout: float = DEFAULT_HTTP_TIMEOUT,
         max_quote_age_seconds: Optional[float] = None,
+        ws_client: Optional[Any] = None,
+        ws_cache_ttl_seconds: float = 15.0,
     ) -> None:
         """
         Initializes the provider without eager network login.
@@ -131,14 +371,24 @@ class AngelOneProvider(MarketDataProvider):
         self._derivatives: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._token_to_instrument: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
-        # Quote & LTP Caching (in-memory only, TTL 15 seconds)
+        # Quote & LTP Caching (REST in-memory only, TTL 15 seconds)
         self._cache_lock = threading.Lock()
         self._cache_ltp: Dict[str, Tuple[float, float]] = {}  # {symbol: (ts, ltp)}
         self._cache_quotes: Dict[str, Tuple[float, Dict[str, Any]]] = {}  # {symbol: (ts, quote_dict)}
         self._cache_ttl = 15.0
         self._last_latency_ms = 0.0
 
+        # Separate WebSocket Tick Cache (monotonic receive age; never mixed with REST cache)
+        self._ws_cache_lock = threading.Lock()
+        self._ws_cache_ttl = max(0.0, float(ws_cache_ttl_seconds))
+        self._ws_ltp_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._ws_quote_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._ws_client: Optional[Any] = None
+        if ws_client is not None:
+            self.attach_ws_client(ws_client)
+
         # Operational statistics
+        self._stats_lock = threading.Lock()
         self.stats = {
             "total_requests": 0,
             "success": 0,
@@ -391,7 +641,8 @@ class AngelOneProvider(MarketDataProvider):
         Handles session expiration, rate limiting, and network exceptions.
         Guarantees that credentials and tokens are never logged.
         """
-        self.stats["total_requests"] += 1
+        with self._stats_lock:
+            self.stats["total_requests"] += 1
 
         if not self.auth_manager.is_authenticated:
             if not self.connect():
@@ -403,26 +654,77 @@ class AngelOneProvider(MarketDataProvider):
         except RuntimeError as e:
             return False, None, f"AUTH_ERROR: {e}"
 
-        start_t = time.time()
-        try:
-            response = requests.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=self.timeout,
-                verify=True,
-            )
-            self._last_latency_ms = round((time.time() - start_t) * 1000.0, 2)
-        except requests.exceptions.Timeout:
-            self.stats["failure"] += 1
-            self.stats["last_error"] = f"Request timed out after {self.timeout}s."
-            self.logger.warning(f"Angel One request timed out: {url}")
-            return False, None, "TIMEOUT"
-        except requests.exceptions.RequestException as e:
-            self.stats["failure"] += 1
-            self.stats["last_error"] = f"Network request error: {type(e).__name__}."
-            self.logger.error(f"Angel One network error: {type(e).__name__}")
-            return False, None, f"NETWORK_ERROR_{type(e).__name__}"
+        is_historical_url = (url == CANDLE_URL)
+        response = None
+        net_err_result: Optional[Tuple[bool, Optional[Dict[str, Any]], str]] = None
+
+        if is_historical_url:
+            with self._historical_rate_lock:
+                self._wait_for_historical_gate_locked()
+                start_t = time.time()
+                try:
+                    response = requests.post(
+                        url,
+                        json=payload,
+                        headers=headers,
+                        timeout=self.timeout,
+                        verify=True,
+                    )
+                    self._last_latency_ms = round((time.time() - start_t) * 1000.0, 2)
+                except requests.exceptions.Timeout:
+                    net_err_result = (False, None, "TIMEOUT")
+                except requests.exceptions.RequestException as e:
+                    net_err_result = (False, None, f"NETWORK_ERROR_{type(e).__name__}")
+                finally:
+                    self.__class__._last_historical_request_monotonic = time.monotonic()
+
+                if response is not None:
+                    if response.status_code == 429 or (
+                        response.status_code == 403 and self._is_http_403_rate_limit(response)
+                    ):
+                        self._record_historical_rate_limit_cooldown_locked()
+                    elif response.status_code == 200:
+                        try:
+                            peek_body = response.json()
+                            if isinstance(peek_body, dict):
+                                s_val = peek_body.get("status")
+                                ok_val = (s_val is True) or (str(s_val).strip().lower() in ("true", "success"))
+                                if not ok_val and self._is_api_rate_limit_rejection(
+                                    str(peek_body.get("errorcode") or ""),
+                                    str(peek_body.get("message") or ""),
+                                ):
+                                    self._record_historical_rate_limit_cooldown_locked()
+                        except Exception:
+                            pass
+        else:
+            start_t = time.time()
+            try:
+                response = requests.post(
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=self.timeout,
+                    verify=True,
+                )
+                self._last_latency_ms = round((time.time() - start_t) * 1000.0, 2)
+            except requests.exceptions.Timeout:
+                net_err_result = (False, None, "TIMEOUT")
+            except requests.exceptions.RequestException as e:
+                net_err_result = (False, None, f"NETWORK_ERROR_{type(e).__name__}")
+
+        if net_err_result is not None:
+            err_tag = net_err_result[2]
+            with self._stats_lock:
+                self.stats["failure"] += 1
+                if err_tag == "TIMEOUT":
+                    self.stats["last_error"] = f"Request timed out after {self.timeout}s."
+                else:
+                    self.stats["last_error"] = f"Network request error: {err_tag}."
+            if err_tag == "TIMEOUT":
+                self.logger.warning(f"Angel One request timed out: {url}")
+            else:
+                self.logger.error(f"Angel One network error: {err_tag}")
+            return net_err_result
 
         # Handle HTTP 401 / Token Expired
         if response.status_code == 401 and not is_retry:
@@ -431,26 +733,41 @@ class AngelOneProvider(MarketDataProvider):
                 return self._send_request(url, payload, is_retry=True)
             return False, None, "AUTH_ERROR_TOKEN_EXPIRED"
 
-        # Handle HTTP 429 / Rate Limit
+        # Handle HTTP 429 / Rate Limit (no automatic retry)
         if response.status_code == 429:
-            self.stats["rate_limit_hits"] += 1
-            self.stats["failure"] += 1
+            with self._stats_lock:
+                self.stats["rate_limit_hits"] += 1
+                self.stats["failure"] += 1
+                self.stats["last_error"] = "RATE_LIMIT_EXCEEDED: HTTP 429 Too Many Requests."
             self.logger.warning(f"Angel One HTTP 429 Too Many Requests on {url}.")
             return False, None, "RATE_LIMIT_EXCEEDED"
 
+        # Handle HTTP 403 rate-limit throttling separately from non-rate-limit HTTP 403
+        if response.status_code == 403 and self._is_http_403_rate_limit(response):
+            with self._stats_lock:
+                self.stats["rate_limit_hits"] += 1
+                self.stats["failure"] += 1
+                self.stats["last_error"] = "RATE_LIMIT_EXCEEDED: HTTP 403 exceeding access rate."
+            self.logger.warning(f"Angel One HTTP 403 access rate exceeded on {url}.")
+            return False, None, "RATE_LIMIT_EXCEEDED"
+
         if response.status_code != 200:
-            self.stats["failure"] += 1
+            with self._stats_lock:
+                self.stats["failure"] += 1
+                self.stats["last_error"] = f"HTTP_{response.status_code}"
             self.logger.error(f"Angel One API error HTTP {response.status_code}.")
             return False, None, f"HTTP_{response.status_code}"
 
         try:
             body = response.json()
         except Exception:
-            self.stats["failure"] += 1
+            with self._stats_lock:
+                self.stats["failure"] += 1
             return False, None, "INVALID_JSON_RESPONSE"
 
         if not isinstance(body, dict):
-            self.stats["failure"] += 1
+            with self._stats_lock:
+                self.stats["failure"] += 1
             return False, None, "MALFORMED_RESPONSE_ENVELOPE"
 
         status_val = body.get("status")
@@ -467,15 +784,22 @@ class AngelOneProvider(MarketDataProvider):
                     return self._send_request(url, payload, is_retry=True)
                 return False, None, f"AUTH_ERROR_{err_code}"
 
-            if err_code in ("AB1004", "AB1000") and "RATE" in err_msg.upper():
-                self.stats["rate_limit_hits"] += 1
+            if self._is_api_rate_limit_rejection(err_code, err_msg):
+                with self._stats_lock:
+                    self.stats["rate_limit_hits"] += 1
+                    self.stats["failure"] += 1
+                    self.stats["last_error"] = f"RATE_LIMIT_EXCEEDED: {err_msg} [{err_code}]"
+                self.logger.warning(f"Angel One rate-limit rejection: {err_msg} [{err_code}]")
                 return False, None, "RATE_LIMIT_EXCEEDED"
 
-            self.stats["failure"] += 1
+            with self._stats_lock:
+                self.stats["failure"] += 1
+                self.stats["last_error"] = f"API_ERROR_{err_code}: {err_msg}"
             self.logger.warning(f"Angel One API rejected request: {err_msg} [{err_code}]")
             return False, None, f"API_ERROR_{err_code}"
 
-        self.stats["success"] += 1
+        with self._stats_lock:
+            self.stats["success"] += 1
         return True, body, "SUCCESS"
 
     # -------------------------------------------------------------------------
@@ -522,12 +846,154 @@ class AngelOneProvider(MarketDataProvider):
         age = (ref_dt - dt).total_seconds()
         return age > self.max_quote_age_seconds
 
+    # -------------------------------------------------------------------------
+    # Optional WebSocket Tick Cache Integration (Stage 2)
+    # -------------------------------------------------------------------------
+
+    def attach_ws_client(self, ws_client: Any) -> bool:
+        """Attaches an externally-owned WebSocket client callback without connecting it."""
+        self.detach_ws_client()
+        if ws_client is None or not hasattr(ws_client, "add_callback"):
+            return False
+        self._ws_client = ws_client
+        ws_client.add_callback(self._on_ws_tick)
+        return True
+
+    def detach_ws_client(self) -> None:
+        """Detaches callback from the WebSocket client without disconnecting the socket."""
+        client = self._ws_client
+        self._ws_client = None
+        if client is not None and hasattr(client, "remove_callback"):
+            try:
+                client.remove_callback(self._on_ws_tick)
+            except Exception:
+                pass
+        with self._ws_cache_lock:
+            self._ws_ltp_cache.clear()
+            self._ws_quote_cache.clear()
+
+    def _on_ws_tick(self, event: Any) -> None:
+        """Thread-safe ingestion of normalized SmartStream tick events."""
+        if not isinstance(event, dict):
+            return
+        provider = event.get("provider")
+        if provider is not None and provider != "angel":
+            return
+        mode = event.get("subscription_mode")
+        if mode not in (1, 2, 3):
+            return
+
+        raw_exch = event.get("exchange_type")
+        exch_seg = self._WS_EXCHANGE_TO_SEG.get(raw_exch)
+        if exch_seg is None:
+            exch_seg = self._WS_EXCHANGE_TO_SEG.get(event.get("exchange_name"))
+        if exch_seg is None:
+            return
+
+        raw_token = event.get("symbol_token")
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            return
+        token = raw_token.strip()
+
+        ltp = self._parse_finite_positive_float(event.get("ltp"))
+        if ltp is None:
+            return
+
+        recv_mono = time.monotonic()
+        exch_ts = event.get("exchange_timestamp")
+        key = (exch_seg, token)
+
+        ltp_entry = {
+            "ltp": ltp,
+            "mode": mode,
+            "exchange": exch_seg,
+            "token": token,
+            "exchange_timestamp": exch_ts,
+            "received_monotonic": recv_mono,
+        }
+
+        quote_entry: Optional[Dict[str, Any]] = None
+        if mode in (2, 3):
+            open_p = self._parse_finite_positive_float(event.get("open"))
+            high_p = self._parse_finite_positive_float(event.get("high"))
+            low_p = self._parse_finite_positive_float(event.get("low"))
+            close_src = event.get("closed_price") if "closed_price" in event else event.get("close")
+            close_p = self._parse_finite_positive_float(close_src)
+            vol = self._parse_finite_nonneg_int(event.get("volume"))
+            if (
+                open_p is not None
+                and high_p is not None
+                and low_p is not None
+                and close_p is not None
+                and vol is not None
+            ):
+                quote_entry = {
+                    "last_price": ltp,
+                    "open": open_p,
+                    "high": high_p,
+                    "low": low_p,
+                    "close": close_p,
+                    "volume": vol,
+                    "mode": mode,
+                    "exchange": exch_seg,
+                    "token": token,
+                    "exchange_timestamp": exch_ts,
+                    "received_monotonic": recv_mono,
+                }
+
+        with self._ws_cache_lock:
+            self._ws_ltp_cache[key] = ltp_entry
+            if quote_entry is not None:
+                self._ws_quote_cache[key] = quote_entry
+
+    def _get_fresh_ws_ltp(self, exch_seg: str, token: str) -> Optional[float]:
+        with self._ws_cache_lock:
+            entry = self._ws_ltp_cache.get((exch_seg, token))
+            if not entry:
+                return None
+            if (time.monotonic() - entry["received_monotonic"]) >= self._ws_cache_ttl:
+                return None
+            return entry["ltp"]
+
+    def _get_fresh_ws_quote(self, clean_sym: str, exch_seg: str, token: str) -> Optional[Dict[str, Any]]:
+        with self._ws_cache_lock:
+            entry = self._ws_quote_cache.get((exch_seg, token))
+            if not entry:
+                return None
+            if (time.monotonic() - entry["received_monotonic"]) >= self._ws_cache_ttl:
+                return None
+            return {
+                "symbol": clean_sym,
+                "last_price": entry["last_price"],
+                "open": entry["open"],
+                "high": entry["high"],
+                "low": entry["low"],
+                "close": entry["close"],
+                "volume": entry["volume"],
+                "provider": "AngelOne",
+                "source": "websocket",
+                "exchange": exch_seg,
+                "token": token,
+                "exchange_timestamp": entry.get("exchange_timestamp"),
+                "depth": {},
+                "is_valid": True,
+            }
+
     def get_last_price(self, symbol: str) -> float:
         """
-        Retrieves the last traded price (LTP) for a symbol using Angel One /quote/ endpoint.
+        Retrieves the last traded price (LTP) for a symbol.
+        Checks fresh WebSocket cache first when available; otherwise uses Angel One REST.
         Never returns 0.0 as a valid successful price.
         """
         clean_sym = str(symbol or "").strip()
+
+        # Check separate fresh WebSocket LTP cache if instrument is already known
+        inst_ws = self.resolve_instrument(clean_sym) if self._ws_ltp_cache else None
+        if inst_ws:
+            ws_ltp = self._get_fresh_ws_ltp(inst_ws["exch_seg"], inst_ws["token"])
+            if ws_ltp is not None and ws_ltp > 0.0:
+                return ws_ltp
+
         now = time.time()
 
         # Check in-memory LTP cache
@@ -584,8 +1050,16 @@ class AngelOneProvider(MarketDataProvider):
     def get_quote(self, symbol: str) -> Dict[str, Any]:
         """
         Retrieves full market quote (LTP, OHLC, volume, depth) for a symbol.
+        Checks fresh complete WebSocket Quote/Snap Quote cache first; otherwise uses REST.
         """
         clean_sym = str(symbol or "").strip()
+
+        inst_ws = self.resolve_instrument(clean_sym) if self._ws_quote_cache else None
+        if inst_ws:
+            ws_quote = self._get_fresh_ws_quote(clean_sym, inst_ws["exch_seg"], inst_ws["token"])
+            if ws_quote is not None:
+                return ws_quote
+
         now = time.time()
 
         with self._cache_lock:
@@ -814,6 +1288,18 @@ class AngelOneProvider(MarketDataProvider):
         Retrieves historical or real-time OHLCV candlestick data for a symbol.
         Automatically chunks requests if date window exceeds official endpoint limits.
         """
+        return self._get_ohlcv_impl(symbol, interval=interval, period=period, bypass_cache_read=False)
+
+    def _get_ohlcv_impl(
+        self,
+        symbol: str,
+        interval: str = "1d",
+        period: str = "3mo",
+        *,
+        bypass_cache_read: bool = False,
+        from_date: Optional[datetime] = None,
+        to_date: Optional[datetime] = None,
+    ) -> List[OHLCV]:
         clean_sym = str(symbol or "").strip()
         inst = self.resolve_instrument(clean_sym)
         if not inst:
@@ -829,13 +1315,34 @@ class AngelOneProvider(MarketDataProvider):
         elif norm_interval in ("1mo", "monthly"):
             aggregate_kind = "monthly"
         smart_interval = self._map_interval(interval)
-        from_dt, to_dt = self._period_to_dates(period)
+        is_explicit_range = (from_date is not None and to_date is not None)
+        if is_explicit_range:
+            from_dt, to_dt = from_date, to_date
+        else:
+            from_dt, to_dt = self._period_to_dates(period)
+        norm_period = str(period or "3mo").strip().lower()
+        cache_ttl = self._resolve_ohlcv_cache_ttl(norm_interval)
+        cache_key = self._build_ohlcv_cache_key(
+            clean_sym,
+            exch_seg,
+            token,
+            norm_interval,
+            norm_period,
+            from_dt,
+            to_dt,
+            is_explicit_range=is_explicit_range,
+        )
+        if not bypass_cache_read:
+            cached_result = self._get_cached_ohlcv(cache_key)
+            if cached_result is not None:
+                return cached_result
 
         max_window_days = INTERVAL_MAX_DAYS.get(smart_interval, 30)
         total_requested_days = (to_dt - from_dt).days
 
         all_candles: List[OHLCV] = []
         seen_timestamps = set()
+        all_chunks_succeeded = True
 
         # Controlled date-window chunking
         current_start = from_dt
@@ -881,6 +1388,7 @@ class AngelOneProvider(MarketDataProvider):
                                 OHLCV(timestamp=dt, open=o, high=h, low=l, close=c, volume=v)
                             )
             else:
+                all_chunks_succeeded = False
                 self.logger.debug(
                     f"Candle chunk fetch failed for {clean_sym} "
                     f"({current_start.date()} to {current_end.date()}): {err}"
@@ -891,9 +1399,10 @@ class AngelOneProvider(MarketDataProvider):
             current_start = current_end + timedelta(minutes=1)
 
         all_candles.sort(key=lambda candle: candle.timestamp)
-        if aggregate_kind is not None:
-            return self._aggregate_ohlcv(all_candles, aggregate_kind)
-        return all_candles
+        result = self._aggregate_ohlcv(all_candles, aggregate_kind) if aggregate_kind is not None else all_candles
+        if all_chunks_succeeded and result:
+            self._store_cached_ohlcv(cache_key, result, ttl_seconds=cache_ttl)
+        return result
 
     @staticmethod
     def _aggregate_ohlcv(candles: List[OHLCV], period_kind: str) -> List[OHLCV]:
@@ -961,7 +1470,7 @@ class AngelOneProvider(MarketDataProvider):
         failed = 0
         for sym in symbols:
             try:
-                candles = self.get_ohlcv(sym, interval=interval, period=period)
+                candles = self._get_ohlcv_impl(sym, interval=interval, period=period, bypass_cache_read=True)
                 if candles:
                     succeeded += 1
                 else:

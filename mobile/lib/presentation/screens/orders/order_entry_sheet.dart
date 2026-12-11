@@ -6,12 +6,14 @@ class OrderEntrySheet extends StatefulWidget {
   final String symbol;
   final double initialPrice;
   final String defaultAction;
+  final OrderRepository? repository;
 
   const OrderEntrySheet({
     super.key,
     required this.symbol,
     this.initialPrice = 0.0,
     this.defaultAction = 'BUY',
+    this.repository,
   });
 
   static Future<void> show(
@@ -43,13 +45,15 @@ class OrderEntrySheet extends StatefulWidget {
 }
 
 class _OrderEntrySheetState extends State<OrderEntrySheet> {
-  final _repository = OrderRepository();
+  late final OrderRepository _repository =
+      widget.repository ?? OrderRepository();
   late String _action;
   String _orderType = 'MARKET'; // MARKET, LIMIT, SL, SL-M
   String _product = 'I'; // I = INTRADAY, C = DELIVERY
   int _quantity = 10;
   late TextEditingController _priceController;
   late TextEditingController _triggerPriceController;
+  late TextEditingController _stopLossController;
 
   OrderPreviewModel? _preview;
   bool _isLoadingPreview = false;
@@ -66,6 +70,7 @@ class _OrderEntrySheetState extends State<OrderEntrySheet> {
           : '',
     );
     _triggerPriceController = TextEditingController();
+    _stopLossController = TextEditingController();
     _fetchPreview();
   }
 
@@ -73,6 +78,7 @@ class _OrderEntrySheetState extends State<OrderEntrySheet> {
   void dispose() {
     _priceController.dispose();
     _triggerPriceController.dispose();
+    _stopLossController.dispose();
     super.dispose();
   }
 
@@ -114,6 +120,29 @@ class _OrderEntrySheetState extends State<OrderEntrySheet> {
   }
 
   Future<void> _executeOrder() async {
+    final slRaw = _stopLossController.text.trim();
+    final parsedSl = slRaw.isEmpty ? null : double.tryParse(slRaw);
+    if (_action == 'BUY') {
+      if (slRaw.isEmpty ||
+          parsedSl == null ||
+          !parsedSl.isFinite ||
+          parsedSl <= 0) {
+        setState(() {
+          _errorMessage =
+              'Stop Loss is required and must be a finite positive number for BUY orders.';
+          _isExecuting = false;
+        });
+        return;
+      }
+    } else if (slRaw.isNotEmpty &&
+        (parsedSl == null || !parsedSl.isFinite || parsedSl < 0)) {
+      setState(() {
+        _errorMessage = 'Stop Loss must be a finite non-negative number.';
+        _isExecuting = false;
+      });
+      return;
+    }
+
     setState(() {
       _isExecuting = true;
       _errorMessage = null;
@@ -131,6 +160,7 @@ class _OrderEntrySheetState extends State<OrderEntrySheet> {
         orderType: _orderType,
         price: priceVal,
         triggerPrice: triggerVal,
+        stopLoss: parsedSl,
         product: _product,
         confirmed: true,
       );
@@ -402,6 +432,25 @@ class _OrderEntrySheetState extends State<OrderEntrySheet> {
               onChanged: (_) => _fetchPreview(),
             ),
           ],
+
+          // Stop Loss Field (Mandatory for new BUY entries, optional for SELL exits)
+          const SizedBox(height: 12),
+          TextField(
+            controller: _stopLossController,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            style: const TextStyle(color: Colors.white),
+            decoration: InputDecoration(
+              labelText: _action == 'BUY'
+                  ? 'Stop Loss (₹) *'
+                  : 'Stop Loss (₹) (Optional for exit)',
+              labelStyle: const TextStyle(color: Colors.grey),
+              filled: true,
+              fillColor: const Color(0xFF0D1117),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+          ),
           const SizedBox(height: 16),
 
           // Error Banner (Surfaces actual Paytm rejection reasons)

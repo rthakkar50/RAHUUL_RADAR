@@ -8,7 +8,7 @@ Group=www-data
 WorkingDirectory=/var/www/rahuul_radar
 Environment="PATH=/var/www/rahuul_radar/venv/bin"
 EnvironmentFile=/var/www/rahuul_radar/.env.production
-ExecStart=/var/www/rahuul_radar/venv/bin/python3 -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips='*'
+ExecStart=/var/www/rahuul_radar/venv/bin/python3 -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips='*' --no-access-log
 
 Restart=always
 RestartSec=5s

@@ -52,6 +52,9 @@ class OrderEngineWiringHarness:
         LiveRiskEngine._instance = None
 
         self.tracker = DailyRiskTracker(db_path=self.risk_db_path)
+        self.tracker.configure_account_drawdown(
+            "PAYTM:TEST_CLIENT_01", enabled=False, updated_by="TEST_FIXTURE", reason="Non-drawdown unit test fixture"
+        )
         self.risk_engine = LiveRiskEngine()
         self.risk_engine.tracker = self.tracker
 
@@ -61,9 +64,13 @@ class OrderEngineWiringHarness:
         # Mock broker
         self.mock_broker = MagicMock(spec=PaytmBroker)
         self.mock_broker.is_connected = True
+        self.mock_broker.expected_client_id = "TEST_CLIENT_01"
         self.mock_broker.place_order.return_value = "BROKER_ORD_WIRE_101"
 
         # Initialize order engine
+        from broker.broker_manager import BrokerManager
+        self._orig_broker = BrokerManager().active_broker
+        BrokerManager().active_broker = self.mock_broker
         self.engine = PaytmOrderEngine(db_path=self.audit_db_path)
         self.engine.broker = self.mock_broker
 
@@ -101,7 +108,7 @@ class OrderEngineWiringHarness:
     def get_open_positions_db(self) -> List[Dict[str, Any]]:
         with sqlite3.connect(self.risk_db_path) as conn:
             conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT * FROM open_positions").fetchall()
+            rows = conn.execute("SELECT * FROM account_open_positions").fetchall()
             return [dict(r) for r in rows]
 
     def insert_confirmed_position(
@@ -112,18 +119,22 @@ class OrderEngineWiringHarness:
         stop_loss: float = 0.0,
         sector: str = "GENERAL",
     ):
+        acc_id = "PAYTM:TEST_CLIENT_01"
         with self.tracker._lock:
-            self.tracker.open_positions[symbol] = {
+            self.tracker._account_open_positions.setdefault(acc_id, {})[symbol] = {
                 "qty": qty,
                 "entry": entry_price,
+                "entry_price": entry_price,
                 "sl": stop_loss,
+                "stop_loss": stop_loss,
                 "sector": sector,
+                "product": "I",
             }
         with sqlite3.connect(self.risk_db_path) as conn:
             conn.execute(
-                "INSERT INTO open_positions (symbol, trade_date, qty, entry_price, stop_loss, sector, product) "
-                "VALUES (?, '2026-11-21', ?, ?, ?, ?, 'I')",
-                (symbol, qty, entry_price, stop_loss, sector),
+                "INSERT INTO account_open_positions (account_id, symbol, trade_date, qty, entry_price, stop_loss, sector, product) "
+                "VALUES (?, ?, '2026-11-21', ?, ?, ?, ?, 'I')",
+                (acc_id, symbol, qty, entry_price, stop_loss, sector),
             )
             conn.commit()
 

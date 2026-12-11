@@ -60,12 +60,15 @@ class TestLiveRiskProtectiveExit(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = tempfile.TemporaryDirectory(prefix="rahuul_prot_exit_")
         self.engine = _make_engine(self.tmp_dir.name)
-        self.engine.tracker.open_positions["RELIANCE"] = {
-            "qty": 10,
-            "entry_price": 2500.0,
-            "stop_loss": 2450.0,
-            "sector": "ENERGY",
-            "product": "I",
+        self.account_id = "PAYTM:TEST_PROT_01"
+        self.engine.tracker._account_open_positions[self.account_id] = {
+            "RELIANCE": {
+                "qty": 10,
+                "entry_price": 2500.0,
+                "stop_loss": 2450.0,
+                "sector": "ENERGY",
+                "product": "I",
+            }
         }
 
     def tearDown(self):
@@ -74,13 +77,13 @@ class TestLiveRiskProtectiveExit(unittest.TestCase):
         self.tmp_dir.cleanup()
 
     def test_1_partial_sell_reduction_permitted(self):
-        req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=4, price=2480.0)
+        req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=4, price=2480.0, account_id=self.account_id)
         res = self.engine.authorize_protective_exit(req)
         self.assertTrue(res.is_approved)
         self.assertEqual(res.approved_quantity, 4)
 
     def test_2_sell_exceeding_confirmed_long_qty_rejected(self):
-        req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=11, price=2480.0)
+        req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=11, price=2480.0, account_id=self.account_id)
         res = self.engine.authorize_protective_exit(req)
         self.assertEqual(res.decision, RiskDecision.REJECTED)
         self.assertEqual(res.approved_quantity, 0)
@@ -95,15 +98,16 @@ class TestLiveRiskProtectiveExit(unittest.TestCase):
             price=2480.0,
             order_type="MARKET",
             product="I",
+            account_id=self.account_id,
         )
         # Only 3 shares remain available; requesting 4 must be rejected
-        req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=4, price=2480.0)
+        req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=4, price=2480.0, account_id=self.account_id)
         res = self.engine.authorize_protective_exit(req)
         self.assertEqual(res.decision, RiskDecision.REJECTED)
         self.assertTrue(any("available 3" in r for r in res.reasons))
 
         # Requesting 3 shares succeeds
-        req_ok = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=3, price=2480.0)
+        req_ok = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=3, price=2480.0, account_id=self.account_id)
         res_ok = self.engine.authorize_protective_exit(req_ok)
         self.assertTrue(res_ok.is_approved)
 
@@ -114,25 +118,25 @@ class TestLiveRiskProtectiveExit(unittest.TestCase):
 
         # New BUY remains blocked
         res_buy = self.engine.validate_order(
-            OrderRiskRequest(symbol="TCS", action="BUY", quantity=5, price=3500.0, stop_loss=3450.0)
+            OrderRiskRequest(symbol="TCS", action="BUY", quantity=5, price=3500.0, stop_loss=3450.0, account_id=self.account_id)
         )
         self.assertEqual(res_buy.decision, RiskDecision.REJECTED)
 
         # New unheld SELL remains blocked
         res_unheld_sell = self.engine.authorize_protective_exit(
-            OrderRiskRequest(symbol="TCS", action="SELL", quantity=5, price=3500.0)
+            OrderRiskRequest(symbol="TCS", action="SELL", quantity=5, price=3500.0, account_id=self.account_id)
         )
         self.assertEqual(res_unheld_sell.decision, RiskDecision.REJECTED)
 
         # Valid protective SELL reduction on RELIANCE is authorized during Kill Switch
         res_exit = self.engine.authorize_protective_exit(
-            OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=10, price=2440.0)
+            OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=10, price=2440.0, account_id=self.account_id)
         )
         self.assertTrue(res_exit.is_approved)
         self.assertEqual(res_exit.approved_quantity, 10)
 
         # Dispatch guard permits protective exit while regular order_dispatch_guard still blocks
-        lock_token = self.engine.tracker.lock_order("RELIANCE", "SELL", 10, 2440.0)
+        lock_token = self.engine.tracker.lock_order("RELIANCE", "SELL", 10, 2440.0, account_id=self.account_id)
         try:
             with self.assertRaises(OrderDispatchBlockedError):
                 with self.engine.order_dispatch_guard(lock_token):
@@ -150,19 +154,19 @@ class TestLiveRiskProtectiveExit(unittest.TestCase):
         self.assertFalse(self.engine.tracker.auto_trading)
 
     def test_7_missing_position_rejected(self):
-        req = OrderRiskRequest(symbol="INFY", action="SELL", quantity=5, price=1500.0)
+        req = OrderRiskRequest(symbol="INFY", action="SELL", quantity=5, price=1500.0, account_id=self.account_id)
         res = self.engine.authorize_protective_exit(req)
         self.assertEqual(res.decision, RiskDecision.REJECTED)
         self.assertTrue(any("no confirmed long position" in r.lower() for r in res.reasons))
 
     def test_8_9_buy_not_treated_as_short_cover_protective_exit(self):
-        req = OrderRiskRequest(symbol="INFY", action="BUY", quantity=5, price=1500.0)
+        req = OrderRiskRequest(symbol="INFY", action="BUY", quantity=5, price=1500.0, account_id=self.account_id)
         res = self.engine.authorize_protective_exit(req)
         self.assertEqual(res.decision, RiskDecision.REJECTED)
         self.assertTrue(any("not a supported risk-reducing exit" in r.lower() for r in res.reasons))
 
     def test_10_concurrent_kill_switch_activation_serialized_with_protective_exit_guard(self):
-        lock_token = self.engine.tracker.lock_order("RELIANCE", "SELL", 5, 2440.0)
+        lock_token = self.engine.tracker.lock_order("RELIANCE", "SELL", 5, 2440.0, account_id=self.account_id)
         entered = threading.Event()
         release = threading.Event()
         ks_done = threading.Event()

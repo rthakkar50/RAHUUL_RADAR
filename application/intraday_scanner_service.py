@@ -6,7 +6,7 @@ import logging
 import time
 import threading
 from datetime import datetime
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Sequence, Tuple
 
 from config.config import AppConfig
 import market.yahoo_provider as _yahoo_provider_mod
@@ -475,9 +475,10 @@ class FNOFilterEngine:
 
 
 class IntradayScannerService:
-    def __init__(self):
+    def __init__(self, market_data_manager: Optional[Any] = None):
         self.config = AppConfig()
         self.config.load()
+        self.market_data_manager = market_data_manager
         
         # Instantiate core engines for the pipeline
         self.engines = {
@@ -571,8 +572,10 @@ class IntradayScannerService:
         timeframe: str = "5m",
         progress_callback=None,
         *,
+        market_data_manager: Optional[Any] = None,
         index: str = "All",
         exchange: str = "NSE",
+        symbols: Optional[Sequence[str]] = None,
     ) -> List[Dict[str, Any]]:
         if not isinstance(exchange, str):
             raise ValueError(f"Invalid exchange type: '{type(exchange).__name__}'. Supported exchanges are 'NSE' and 'BSE'.")
@@ -594,6 +597,43 @@ class IntradayScannerService:
         if norm_exchange == "BSE" and norm_index != "All":
             raise ValueError(f"Unsupported index '{index}' for BSE exchange. BSE supports only index='All'.")
 
+        validated_subset_keys: Optional[List[str]] = None
+        if symbols is not None:
+            if isinstance(symbols, (str, bytes, dict)) or not isinstance(symbols, (list, tuple, set)):
+                raise ValueError("symbols must be a list, tuple, or set of symbol strings.")
+            if norm_exchange != "NSE":
+                raise ValueError("Controlled F&O symbol subset is only supported for NSE exchange.")
+            deduped_keys: List[str] = []
+            seen_keys = set()
+            for raw_sym in symbols:
+                norm_sym = self.normalize_intraday_symbol(raw_sym)
+                if not norm_sym:
+                    raise ValueError("symbols must not contain empty or non-string entries.")
+                if norm_sym.endswith(".BO"):
+                    raise ValueError(f"Symbol '{raw_sym}' is outside the NSE F&O universe.")
+                canon_key = norm_sym if norm_sym.endswith(".NS") else f"{norm_sym}.NS"
+                if canon_key not in seen_keys:
+                    seen_keys.add(canon_key)
+                    deduped_keys.append(canon_key)
+            if not deduped_keys:
+                raise ValueError("symbols subset must contain at least 1 valid F&O symbol.")
+            if len(deduped_keys) > 5:
+                raise ValueError(f"Controlled symbol subset supports at most 5 symbols (got {len(deduped_keys)}).")
+
+            fno_universe = get_fno_symbols()
+            if not fno_universe:
+                raise ValueError("Empty universe returned from get_fno_symbols()")
+            fno_by_symbol = {}
+            for item in fno_universe:
+                raw_item_sym = self.normalize_intraday_symbol(item.get("symbol"))
+                if raw_item_sym:
+                    canon_item_sym = raw_item_sym if raw_item_sym.endswith(".NS") else f"{raw_item_sym}.NS"
+                    fno_by_symbol[canon_item_sym] = item
+            missing_syms = [s for s in deduped_keys if s not in fno_by_symbol]
+            if missing_syms:
+                raise ValueError(f"Symbols outside configured F&O universe: {missing_syms}")
+            validated_subset_keys = [fno_by_symbol[s] for s in deduped_keys]
+
         # Validate optional non-default universe helpers before starting scan
         bse_loader = _resolve_optional_universe_loader("get_bse_symbols", "BSE") if norm_exchange == "BSE" else None
         n50_loader = _resolve_optional_universe_loader("get_nifty50_symbols", "Nifty 50") if norm_index == "Nifty 50" else None
@@ -611,8 +651,10 @@ class IntradayScannerService:
             from market.paytm_provider import PaytmMoneyProvider
             from market.market_data_manager import MarketDataManager
             
-            market_provider = getattr(self.config, 'market_provider', getattr(self.config, 'data_provider', 'yahoo'))
-            manager = MarketDataManager()
+            manager = market_data_manager or getattr(self, "market_data_manager", None)
+            if manager is None:
+                manager = MarketDataManager(config=self.config)
+            market_provider = getattr(manager, 'market_provider', None) or getattr(self.config, 'market_provider', getattr(self.config, 'data_provider', 'yahoo'))
             manager.connect()
             data_provider = _IntradayMarketDataCacheWrapper(manager)
             yahoo_provider = getattr(manager, "yahoo", None)
@@ -646,7 +688,20 @@ class IntradayScannerService:
             logger.info("-" * 50)
             
             # 2. Get Universe (Exchange & Index Routing)
-            if norm_exchange == "BSE":
+            if validated_subset_keys is not None:
+                logger.info(f"Fetching Controlled Symbol Subset ({len(validated_subset_keys)} F&O symbols)...")
+                universe_data = validated_subset_keys
+                stock_list = [
+                    Stock(
+                        symbol=item["symbol"],
+                        company_name=item["symbol"],
+                        sector=item.get("sector", "N/A"),
+                        is_fno=True,
+                        is_nifty50=False,
+                    )
+                    for item in universe_data
+                ]
+            elif norm_exchange == "BSE":
                 logger.info("Fetching Symbol Universe (BSE All)...")
                 bse_symbols_raw = bse_loader()
                 if not bse_symbols_raw:

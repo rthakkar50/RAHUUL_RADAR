@@ -1,31 +1,56 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import '../../../data/models/live_holdings_model.dart';
 import '../../../data/models/portfolio_model.dart';
+import '../../../data/repositories/live_holdings_repository.dart';
 import '../../../data/repositories/portfolio_repository.dart';
 import 'position_detail_screen.dart';
 
 class PortfolioScreen extends StatefulWidget {
-  const PortfolioScreen({super.key});
+  final PortfolioRepository? portfolioRepository;
+  final LiveHoldingsRepository? liveHoldingsRepository;
+
+  const PortfolioScreen({
+    super.key,
+    this.portfolioRepository,
+    this.liveHoldingsRepository,
+  });
 
   @override
   State<PortfolioScreen> createState() => _PortfolioScreenState();
 }
 
-class _PortfolioScreenState extends State<PortfolioScreen> with SingleTickerProviderStateMixin {
-  final PortfolioRepository _repository = PortfolioRepository();
-  PortfolioResponseModel? _data;
-  bool _isLoading = false;
-  String? _error;
+class _PortfolioScreenState extends State<PortfolioScreen>
+    with SingleTickerProviderStateMixin {
+  late final PortfolioRepository _paperRepository =
+      widget.portfolioRepository ?? PortfolioRepository();
+  late final LiveHoldingsRepository _liveRepository =
+      widget.liveHoldingsRepository ?? LiveHoldingsRepository();
+
+  LiveHoldingsResponseModel? _liveData;
+  bool _isLiveLoading = false;
+  bool _isFetchingLive = false;
+  String? _liveError;
+
+  PortfolioResponseModel? _paperData;
+  bool _isPaperLoading = false;
+  bool _isFetchingPaper = false;
+  String? _paperError;
+
   Timer? _autoRefreshTimer;
   late TabController _tabController;
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 5, vsync: this);
-    _fetchPortfolio();
+    _tabController = TabController(length: 2, vsync: this);
+    _fetchLiveHoldings();
+    _fetchPaperPortfolio();
     _autoRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted) _fetchPortfolio(silent: true);
+      if (mounted) {
+        _fetchLiveHoldings(silent: true);
+        _fetchPaperPortfolio(silent: true);
+      }
     });
   }
 
@@ -36,36 +61,88 @@ class _PortfolioScreenState extends State<PortfolioScreen> with SingleTickerProv
     super.dispose();
   }
 
-  bool _isFetching = false;
+  static String _sanitizeError(Object error) {
+    final raw = error
+        .toString()
+        .replaceFirst(RegExp(r'^Exception:\s*'), '')
+        .trim();
+    if (raw.isEmpty) {
+      return 'Request failed. Please try again.';
+    }
+    final firstLine = raw.split('\n').first.trim();
+    return firstLine.length > 180
+        ? '${firstLine.substring(0, 180)}...'
+        : firstLine;
+  }
 
-  Future<void> _fetchPortfolio({bool silent = false}) async {
-    if (_isFetching) return;
-    _isFetching = true;
+  Future<void> _fetchLiveHoldings({bool silent = false}) async {
+    if (_isFetchingLive) return;
+    _isFetchingLive = true;
 
     if (!silent) {
       setState(() {
-        _isLoading = true;
-        _error = null;
+        _isLiveLoading = true;
+        _liveError = null;
       });
     }
     try {
-      final data = await _repository.getPortfolio();
+      final data = await _liveRepository.fetchLiveHoldings();
       if (mounted) {
         setState(() {
-          _data = data;
-          _isLoading = false;
-          _error = null;
+          _liveData = data;
+          _isLiveLoading = false;
+          _liveError = null;
         });
       }
     } catch (e) {
       if (mounted) {
         setState(() {
-          _error = e.toString();
-          _isLoading = false;
+          _liveData = null;
+          _liveError = _sanitizeError(e);
+          _isLiveLoading = false;
         });
       }
     } finally {
-      _isFetching = false;
+      _isFetchingLive = false;
+    }
+  }
+
+  Future<void> _fetchPaperPortfolio({bool silent = false}) async {
+    if (_isFetchingPaper) return;
+    _isFetchingPaper = true;
+
+    if (!silent) {
+      setState(() {
+        _isPaperLoading = true;
+        _paperError = null;
+      });
+    }
+    try {
+      final data = await _paperRepository.getPortfolio();
+      if (mounted) {
+        setState(() {
+          _paperData = data;
+          _isPaperLoading = false;
+          _paperError = null;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _paperError = _sanitizeError(e);
+          _isPaperLoading = false;
+        });
+      }
+    } finally {
+      _isFetchingPaper = false;
+    }
+  }
+
+  void _refreshActiveTab() {
+    if (_tabController.index == 0) {
+      _fetchLiveHoldings();
+    } else {
+      _fetchPaperPortfolio();
     }
   }
 
@@ -80,226 +157,513 @@ class _PortfolioScreenState extends State<PortfolioScreen> with SingleTickerProv
             Container(
               padding: const EdgeInsets.all(6),
               decoration: BoxDecoration(
-                gradient: const LinearGradient(colors: [Colors.greenAccent, Colors.teal]),
+                gradient: const LinearGradient(
+                  colors: [Colors.greenAccent, Colors.teal],
+                ),
                 borderRadius: BorderRadius.circular(8),
               ),
               child: const Icon(Icons.pie_chart, color: Colors.black, size: 18),
             ),
             const SizedBox(width: 8),
-            const Text('Institutional Portfolio Terminal', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+            const Text(
+              'Portfolio',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+            ),
           ],
         ),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh),
-            onPressed: _isLoading ? null : () => _fetchPortfolio(),
+            onPressed: _refreshActiveTab,
           ),
         ],
         bottom: TabBar(
           controller: _tabController,
-          isScrollable: true,
           tabs: const [
-            Tab(text: 'Summary'),
-            Tab(text: 'Holdings'),
-            Tab(text: 'Positions'),
-            Tab(text: 'Analytics'),
-            Tab(text: 'Risk Dashboard'),
+            Tab(text: 'Live Portfolio'),
+            Tab(text: 'Paper Portfolio'),
           ],
         ),
       ),
-      body: _buildBody(),
+      body: TabBarView(
+        controller: _tabController,
+        children: [
+          _buildLivePortfolioTab(),
+          _buildPaperPortfolioTab(),
+        ],
+      ),
     );
   }
 
-  Widget _buildBody() {
-    if (_isLoading && _data == null) {
-      return const Center(child: CircularProgressIndicator(color: Colors.greenAccent));
-    }
-
-    if (_error != null && _data == null) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Icon(Icons.error_outline, color: Colors.redAccent, size: 48),
-            const SizedBox(height: 12),
-            Text(_error!, style: const TextStyle(color: Colors.white70)),
-            const SizedBox(height: 16),
-            ElevatedButton(onPressed: _fetchPortfolio, child: const Text('Retry')),
-          ],
-        ),
+  Widget _buildLivePortfolioTab() {
+    if (_isLiveLoading && _liveData == null) {
+      return const Center(
+        child: CircularProgressIndicator(color: Colors.greenAccent),
       );
     }
 
-    final d = _data!;
+    if (_liveError != null) {
+      return _buildStatusStateCard(
+        icon: Icons.cloud_off_rounded,
+        color: Colors.redAccent,
+        title: 'Unable to load Live Portfolio',
+        subtitle: _liveError!,
+        buttonLabel: 'Retry Live',
+        onRetry: _isLiveLoading ? null : () => _fetchLiveHoldings(),
+      );
+    }
 
-    return TabBarView(
-      controller: _tabController,
+    final resp = _liveData;
+    if (resp == null) {
+      return _buildStatusStateCard(
+        icon: Icons.link_off_rounded,
+        color: Colors.amberAccent,
+        title: 'Live broker status unavailable',
+        subtitle: 'Tap retry to check your live broker holdings.',
+        buttonLabel: 'Retry Live',
+        onRetry: _isLiveLoading ? null : () => _fetchLiveHoldings(),
+      );
+    }
+
+    if (!resp.isVerifiedLive) {
+      final status = (resp.status ?? '').toUpperCase();
+      final msg = resp.message ?? '';
+      final msgLower = msg.toLowerCase();
+
+      if (status == 'BROKER_AUTH_ERROR' &&
+          (msgLower.contains('401') || msgLower.contains('expired'))) {
+        return _buildStatusStateCard(
+          icon: Icons.lock_clock_rounded,
+          color: Colors.orangeAccent,
+          title: 'Paytm session token expired (HTTP 401)',
+          subtitle:
+              'Authentication required. Reconnect your Paytm broker session to view live holdings.',
+          buttonLabel: 'Retry Live',
+          onRetry: _isLiveLoading ? null : () => _fetchLiveHoldings(),
+        );
+      }
+
+      if (status == 'BROKER_AUTH_ERROR' || status == 'BROKER_UNCONFIGURED') {
+        return _buildStatusStateCard(
+          icon: Icons.lock_outline_rounded,
+          color: Colors.amberAccent,
+          title: 'Paytm Money authentication required',
+          subtitle: msg.isNotEmpty
+              ? msg
+              : 'Authenticate your live broker session to view verified holdings.',
+          buttonLabel: 'Retry Live',
+          onRetry: _isLiveLoading ? null : () => _fetchLiveHoldings(),
+        );
+      }
+
+      if (resp.brokerConnected == false) {
+        return _buildStatusStateCard(
+          icon: Icons.link_off_rounded,
+          color: Colors.amberAccent,
+          title: 'Live broker disconnected',
+          subtitle: msg.isNotEmpty
+              ? msg
+              : 'Connect your live broker to view holdings.',
+          buttonLabel: 'Retry Live',
+          onRetry: _isLiveLoading ? null : () => _fetchLiveHoldings(),
+        );
+      }
+
+      return _buildStatusStateCard(
+        icon: Icons.warning_amber_rounded,
+        color: Colors.amberAccent,
+        title: 'Live holdings unverified',
+        subtitle:
+            'Source: ${resp.source ?? 'UNKNOWN'} • Provider: ${resp.providerHealth ?? 'UNKNOWN'}',
+        buttonLabel: 'Retry Live',
+        onRetry: _isLiveLoading ? null : () => _fetchLiveHoldings(),
+      );
+    }
+
+    final holdings = resp.holdings;
+    return ListView(
+      padding: const EdgeInsets.all(16),
       children: [
-        _buildSummaryTab(d.summary),
-        _buildHoldingsTab(d.openPositions),
-        _buildPositionsTab(d.openPositions),
-        _buildAnalyticsTab(d),
-        _buildRiskDashboardTab(d.summary),
+        _buildSourceBanner(
+          badgeText: 'LIVE BROKER',
+          detailText:
+              'Verified ${resp.activeBroker?.toUpperCase() ?? 'PAYTM'} Holdings • Provider: ${resp.providerHealth ?? 'HEALTHY'}',
+          color: Colors.greenAccent,
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Live Positions endpoint unavailable; showing verified Live Broker Holdings only.',
+          style: TextStyle(color: Colors.white38, fontSize: 11),
+        ),
+        const SizedBox(height: 12),
+        if (holdings.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 48),
+            child: Center(
+              child: Text(
+                'No live holdings found in connected broker account.',
+                style: TextStyle(color: Colors.grey),
+              ),
+            ),
+          )
+        else
+          ...holdings.map(_buildLiveHoldingCard),
       ],
     );
   }
 
-  Widget _buildSummaryTab(PortfolioSummaryModel s) {
+  Widget _buildLiveHoldingCard(LiveHoldingItemModel item) {
+    final displayPnl = item.totalPnl ?? item.unrealizedPnl;
+    return Card(
+      color: const Color(0xFF161B22),
+      margin: const EdgeInsets.only(bottom: 12),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: Colors.greenAccent.withValues(alpha: 0.25)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      item.symbol,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16,
+                      ),
+                    ),
+                    if (item.exchange != null) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.white10,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          item.exchange!,
+                          style: const TextStyle(
+                            color: Colors.white60,
+                            fontSize: 10,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                Text(
+                  'LTP: ₹${item.ltp.toStringAsFixed(2)}',
+                  style: const TextStyle(
+                    color: Colors.cyanAccent,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Qty: ${item.qty} • Avg Price: ₹${item.avgPrice.toStringAsFixed(2)}',
+              style: const TextStyle(color: Colors.white70, fontSize: 12),
+            ),
+            if (displayPnl != null ||
+                item.unrealizedPnl != null ||
+                item.realizedPnl != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                [
+                  if (item.unrealizedPnl != null)
+                    'Unrealized P&L: ₹${item.unrealizedPnl!.toStringAsFixed(2)}',
+                  if (item.realizedPnl != null)
+                    'Realized P&L: ₹${item.realizedPnl!.toStringAsFixed(2)}',
+                  if (item.unrealizedPnl == null &&
+                      item.realizedPnl == null &&
+                      item.totalPnl != null)
+                    'Total P&L: ₹${item.totalPnl!.toStringAsFixed(2)}',
+                ].join(' • '),
+                style: TextStyle(
+                  color: (displayPnl ?? 0) >= 0
+                      ? Colors.greenAccent
+                      : Colors.redAccent,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPaperPortfolioTab() {
+    if (_isPaperLoading && _paperData == null) {
+      return const Center(
+        child: CircularProgressIndicator(color: Colors.amberAccent),
+      );
+    }
+
+    if (_paperError != null && _paperData == null) {
+      return _buildStatusStateCard(
+        icon: Icons.error_outline,
+        color: Colors.redAccent,
+        title: 'Unable to load Paper Portfolio',
+        subtitle: _paperError!,
+        buttonLabel: 'Retry Paper',
+        onRetry: _isPaperLoading ? null : () => _fetchPaperPortfolio(),
+      );
+    }
+
+    final d = _paperData;
+    if (d == null) {
+      return _buildStatusStateCard(
+        icon: Icons.inbox_outlined,
+        color: Colors.grey,
+        title: 'No Paper Portfolio data',
+        subtitle: 'Tap retry to load Paper Trading portfolio.',
+        buttonLabel: 'Retry Paper',
+        onRetry: _isPaperLoading ? null : () => _fetchPaperPortfolio(),
+      );
+    }
+
+    final s = d.summary;
+    final overallPnl = s.realizedPnl + s.unrealizedPnl;
+
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        _buildSourceBanner(
+          badgeText: 'PAPER TRADING',
+          detailText: 'Simulated Portfolio • Source: Paper SQLite',
+          color: Colors.amberAccent,
+        ),
+        const SizedBox(height: 12),
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
             color: const Color(0xFF161B22),
             borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: Colors.greenAccent.withValues(alpha: 0.3)),
+            border: Border.all(
+              color: Colors.amberAccent.withValues(alpha: 0.3),
+            ),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Total Portfolio Equity', style: TextStyle(color: Colors.grey, fontSize: 12)),
+              const Text(
+                'Paper Portfolio Equity',
+                style: TextStyle(color: Colors.grey, fontSize: 12),
+              ),
               const SizedBox(height: 4),
-              Text('₹${s.totalEquity.toStringAsFixed(2)}', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 24)),
+              Text(
+                '₹${s.totalEquity.toStringAsFixed(2)}',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 24,
+                ),
+              ),
               const SizedBox(height: 12),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  _tile('Today P&L', '+₹14,250.00', Colors.greenAccent),
-                  _tile('Overall P&L', '+₹42,850.00', Colors.greenAccent),
-                  _tile('AI Score', '94/100', Colors.cyanAccent),
+                  _tile(
+                    'Today P&L',
+                    '₹${s.todayPnl.toStringAsFixed(2)}',
+                    s.todayPnl >= 0 ? Colors.greenAccent : Colors.redAccent,
+                  ),
+                  _tile(
+                    'Unrealized P&L',
+                    '₹${s.unrealizedPnl.toStringAsFixed(2)}',
+                    s.unrealizedPnl >= 0
+                        ? Colors.greenAccent
+                        : Colors.redAccent,
+                  ),
+                  _tile(
+                    'Realized P&L',
+                    '₹${s.realizedPnl.toStringAsFixed(2)}',
+                    overallPnl >= 0 ? Colors.greenAccent : Colors.redAccent,
+                  ),
                 ],
               ),
               const Divider(color: Colors.white10, height: 24),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  _tile('Available Cash', '₹${s.availableCash.toStringAsFixed(2)}', Colors.white),
-                  _tile('Used Margin', '₹${s.usedMargin.toStringAsFixed(2)}', Colors.amberAccent),
-                  _tile('Portfolio Health', 'EXCELLENT', Colors.lightGreenAccent),
+                  _tile(
+                    'Available Cash',
+                    '₹${s.availableCash.toStringAsFixed(2)}',
+                    Colors.white,
+                  ),
+                  _tile(
+                    'Used Margin',
+                    '₹${s.usedMargin.toStringAsFixed(2)}',
+                    Colors.amberAccent,
+                  ),
+                  _tile(
+                    'Return %',
+                    '${s.overallReturnPct.toStringAsFixed(2)}%',
+                    s.overallReturnPct >= 0
+                        ? Colors.greenAccent
+                        : Colors.redAccent,
+                  ),
                 ],
               ),
             ],
           ),
         ),
+        const SizedBox(height: 16),
+        const Text(
+          'Paper Open Positions',
+          style: TextStyle(
+            color: Colors.white,
+            fontWeight: FontWeight.bold,
+            fontSize: 15,
+          ),
+        ),
+        const SizedBox(height: 8),
+        if (d.openPositions.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 24),
+            child: Center(
+              child: Text(
+                'No open paper positions.',
+                style: TextStyle(color: Colors.grey),
+              ),
+            ),
+          )
+        else
+          ...d.openPositions.map((p) => _buildPaperPositionCard(context, p)),
       ],
     );
   }
 
-  Widget _buildHoldingsTab(List<PositionModel> pos) {
-    return ListView.builder(
-      padding: const EdgeInsets.all(16),
-      itemCount: pos.length,
-      itemBuilder: (ctx, i) {
-        final p = pos[i];
-        return Card(
-          color: const Color(0xFF161B22),
-          margin: const EdgeInsets.only(bottom: 12),
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(p.symbol, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      decoration: BoxDecoration(color: Colors.greenAccent.withValues(alpha: 0.15), borderRadius: BorderRadius.circular(4)),
-                      child: const Text('Rating: A+', style: TextStyle(color: Colors.greenAccent, fontSize: 10, fontWeight: FontWeight.bold)),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Text('Qty: ${p.qty} • Avg Price: ₹${p.entryPrice.toStringAsFixed(2)} • Current: ₹${p.cmp.toStringAsFixed(2)}', style: const TextStyle(color: Colors.white70, fontSize: 12)),
-                Text('Market Value: ₹${(p.qty * p.cmp).toStringAsFixed(2)} • Today: +1.4% • Overall Return: +8.4%', style: const TextStyle(color: Colors.greenAccent, fontSize: 11)),
-              ],
+  Widget _buildPaperPositionCard(BuildContext context, PositionModel p) {
+    return Card(
+      color: const Color(0xFF161B22),
+      margin: const EdgeInsets.only(bottom: 12),
+      child: ListTile(
+        onTap: () {
+          Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => PositionDetailScreen(position: p)),
+          );
+        },
+        title: Text(
+          '${p.symbol} (${p.direction.toUpperCase()})',
+          style: const TextStyle(
+            color: Colors.white,
+            fontWeight: FontWeight.bold,
+            fontSize: 15,
+          ),
+        ),
+        subtitle: Text(
+          'Qty: ${p.qty} • Entry: ₹${p.entryPrice.toStringAsFixed(2)} • MTM PnL: ₹${p.unrealizedPnl.toStringAsFixed(2)}\nSL: ₹${p.sl} • Target: ₹${p.target}',
+          style: const TextStyle(color: Colors.white70, fontSize: 11),
+        ),
+        trailing: Text(
+          '₹${p.cmp.toStringAsFixed(2)}',
+          style: const TextStyle(
+            color: Colors.cyanAccent,
+            fontWeight: FontWeight.bold,
+            fontSize: 14,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSourceBanner({
+    required String badgeText,
+    required String detailText,
+    required Color color,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.2),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Text(
+              badgeText,
+              style: TextStyle(
+                color: color,
+                fontWeight: FontWeight.bold,
+                fontSize: 10,
+              ),
             ),
           ),
-        );
-      },
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              detailText,
+              style: const TextStyle(color: Colors.white70, fontSize: 12),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
-  Widget _buildPositionsTab(List<PositionModel> pos) {
-    return ListView.builder(
-      padding: const EdgeInsets.all(16),
-      itemCount: pos.length,
-      itemBuilder: (ctx, i) {
-        final p = pos[i];
-        return Card(
-          color: const Color(0xFF161B22),
-          margin: const EdgeInsets.only(bottom: 12),
-          child: ListTile(
-            onTap: () {
-              Navigator.push(ctx, MaterialPageRoute(builder: (_) => PositionDetailScreen(position: p)));
-            },
-            title: Text('${p.symbol} (${p.direction.toUpperCase()})', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15)),
-            subtitle: Text('MTM PnL: ₹${p.unrealizedPnl.toStringAsFixed(2)}\nSL: ₹${p.sl} • Target: ₹${p.target}', style: const TextStyle(color: Colors.white70, fontSize: 11)),
-            trailing: Text('₹${p.cmp.toStringAsFixed(2)}', style: const TextStyle(color: Colors.cyanAccent, fontWeight: FontWeight.bold, fontSize: 14)),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildAnalyticsTab(PortfolioResponseModel d) {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: const Color(0xFF161B22),
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: Colors.white10),
-          ),
-          child: const Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Portfolio Analytics & Allocation Insights', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15)),
-              SizedBox(height: 12),
-              Text('Sector Allocation: PHARMA (35%), IT (25%), BANKING (20%), AUTO (20%)', style: TextStyle(color: Colors.white70, fontSize: 12)),
-              SizedBox(height: 6),
-              Text('Win Rate: 74.2% • Loss Rate: 25.8% • Profit Factor: 2.85', style: TextStyle(color: Colors.greenAccent, fontSize: 12, fontWeight: FontWeight.bold)),
-              SizedBox(height: 6),
-              Text('AI Suggestion: Rebalance 5% from PHARMA to DEFENCE for optimal diversification.', style: TextStyle(color: Colors.cyanAccent, fontSize: 11, fontStyle: FontStyle.italic)),
-            ],
-          ),
+  Widget _buildStatusStateCard({
+    required IconData icon,
+    required Color color,
+    required String title,
+    required String subtitle,
+    required String buttonLabel,
+    required VoidCallback? onRetry,
+  }) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: color, size: 44),
+            const SizedBox(height: 12),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.bold,
+                fontSize: 15,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              subtitle,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.grey, fontSize: 12),
+            ),
+            const SizedBox(height: 16),
+            ElevatedButton.icon(
+              onPressed: onRetry,
+              icon: const Icon(Icons.refresh, size: 16),
+              label: Text(buttonLabel),
+            ),
+          ],
         ),
-      ],
-    );
-  }
-
-  Widget _buildRiskDashboardTab(PortfolioSummaryModel s) {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: const Color(0xFF161B22),
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: Colors.redAccent.withValues(alpha: 0.3)),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('Portfolio Risk Dashboard', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15)),
-              const SizedBox(height: 12),
-              _tile('Max Drawdown', '-2.40%', Colors.greenAccent),
-              const SizedBox(height: 6),
-              _tile('Capital at Risk', '₹45,000.00', Colors.amberAccent),
-              const SizedBox(height: 6),
-              _tile('Margin Utilization', '72.30%', Colors.purpleAccent),
-              const SizedBox(height: 12),
-              const Text('AI Risk Warning: Portfolio risk is WITHIN SAFE LIMITS.', style: TextStyle(color: Colors.greenAccent, fontSize: 12, fontWeight: FontWeight.bold)),
-            ],
-          ),
-        ),
-      ],
+      ),
     );
   }
 
@@ -309,7 +673,14 @@ class _PortfolioScreenState extends State<PortfolioScreen> with SingleTickerProv
       children: [
         Text(label, style: const TextStyle(color: Colors.grey, fontSize: 10)),
         const SizedBox(height: 2),
-        Text(val, style: TextStyle(color: col, fontWeight: FontWeight.bold, fontSize: 13)),
+        Text(
+          val,
+          style: TextStyle(
+            color: col,
+            fontWeight: FontWeight.bold,
+            fontSize: 13,
+          ),
+        ),
       ],
     );
   }

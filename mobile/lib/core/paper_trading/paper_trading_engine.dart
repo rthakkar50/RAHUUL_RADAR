@@ -24,21 +24,33 @@ class PaperTradingEngine extends ChangeNotifier {
   List<PaperTradeModel> get openTrades => List.unmodifiable(_openTrades);
   List<PaperTradeModel> get closedTrades => List.unmodifiable(_closedTrades);
 
-  double get usedCapital => _openTrades.fold(0.0, (sum, t) => sum + t.capitalUsed);
-  double get totalUnrealizedPnL => _openTrades.fold(0.0, (sum, t) => sum + t.unrealizedPnL);
-  double get totalRealizedPnL => _closedTrades.fold(0.0, (sum, t) => sum + t.netPnL);
+  double get usedCapital =>
+      _openTrades.fold(0.0, (sum, t) => sum + t.capitalUsed);
+  double get totalUnrealizedPnL =>
+      _openTrades.fold(0.0, (sum, t) => sum + t.unrealizedPnL);
+  double get totalRealizedPnL =>
+      _closedTrades.fold(0.0, (sum, t) => sum + t.netPnL);
 
-  double get totalPortfolioValue => _availableCash + usedCapital + totalUnrealizedPnL;
-  double get totalReturnPct => _startingCapital == 0 ? 0.0 : ((totalPortfolioValue - _startingCapital) / _startingCapital) * 100;
+  double get totalPortfolioValue =>
+      _availableCash + usedCapital + totalUnrealizedPnL;
+  double get totalReturnPct => _startingCapital == 0
+      ? 0.0
+      : ((totalPortfolioValue - _startingCapital) / _startingCapital) * 100;
 
   int get totalTradesCount => _closedTrades.length;
   int get winningTradesCount => _closedTrades.where((t) => t.netPnL > 0).length;
   int get losingTradesCount => _closedTrades.where((t) => t.netPnL < 0).length;
-  double get winRatePct => totalTradesCount == 0 ? 0.0 : (winningTradesCount / totalTradesCount) * 100;
+  double get winRatePct => totalTradesCount == 0
+      ? 0.0
+      : (winningTradesCount / totalTradesCount) * 100;
 
   double get profitFactor {
-    final grossProfit = _closedTrades.where((t) => t.netPnL > 0).fold(0.0, (sum, t) => sum + t.netPnL);
-    final grossLoss = _closedTrades.where((t) => t.netPnL < 0).fold(0.0, (sum, t) => sum + t.netPnL.abs());
+    final grossProfit = _closedTrades
+        .where((t) => t.netPnL > 0)
+        .fold(0.0, (sum, t) => sum + t.netPnL);
+    final grossLoss = _closedTrades
+        .where((t) => t.netPnL < 0)
+        .fold(0.0, (sum, t) => sum + t.netPnL.abs());
     if (grossLoss == 0) return grossProfit > 0 ? 99.9 : 0.0;
     return grossProfit / grossLoss;
   }
@@ -83,26 +95,64 @@ class PaperTradingEngine extends ChangeNotifier {
     double? riskAllocationPct,
     String notes = '',
   }) async {
-    final qty = requestedQty ?? _calculateRecommendedQty(scannerItem, allocationPct: riskAllocationPct ?? 0.10);
-    final capitalRequired = scannerItem.entry * qty;
+    final sig = scannerItem.signal?.trim() ?? '';
+    final entry = scannerItem.entry;
+    final stopLoss = scannerItem.stopLoss;
+    final target1 = scannerItem.target1;
+
+    if (sig.isEmpty ||
+        entry == null ||
+        !entry.isFinite ||
+        entry <= 0 ||
+        stopLoss == null ||
+        !stopLoss.isFinite ||
+        stopLoss <= 0 ||
+        target1 == null ||
+        !target1.isFinite ||
+        target1 <= 0) {
+      debugPrint(
+        '[PaperTradingEngine] Rejecting incomplete scanner item for ${scannerItem.symbol}',
+      );
+      return false;
+    }
+
+    final qty =
+        requestedQty ??
+        _calculateRecommendedQty(
+          scannerItem,
+          allocationPct: riskAllocationPct ?? 0.10,
+        );
+    if (qty <= 0) {
+      debugPrint(
+        '[PaperTradingEngine] Rejecting trade with non-positive quantity: $qty',
+      );
+      return false;
+    }
+    final capitalRequired = entry * qty;
 
     if (capitalRequired > _availableCash) {
-      debugPrint('[PaperTradingEngine] Insufficient cash for trade: ₹$capitalRequired required, ₹$_availableCash available');
+      debugPrint(
+        '[PaperTradingEngine] Insufficient cash for trade: ₹$capitalRequired required, ₹$_availableCash available',
+      );
       return false;
     }
 
     final trade = PaperTradeModel(
       id: 'PT_${DateTime.now().millisecondsSinceEpoch}',
       symbol: scannerItem.symbol,
-      signal: scannerItem.signal,
+      signal: sig,
       sector: scannerItem.sector,
-      entryPrice: scannerItem.entry,
-      currentPrice: scannerItem.entry,
+      entryPrice: entry,
+      currentPrice: entry,
       quantity: qty,
-      stopLoss: scannerItem.stopLoss,
-      target1: scannerItem.target1,
-      target2: scannerItem.target2,
-      riskReward: double.tryParse(scannerItem.riskReward.replaceAll(RegExp(r'[^0-9.]'), '')) ?? 2.0,
+      stopLoss: stopLoss,
+      target1: target1,
+      target2: scannerItem.target2 ?? 0.0,
+      riskReward:
+          double.tryParse(
+            scannerItem.riskReward.replaceAll(RegExp(r'[^0-9.]'), ''),
+          ) ??
+          2.0,
       strategy: 'Scanner Automation',
       entryTime: DateTime.now(),
       notes: notes,
@@ -115,9 +165,16 @@ class PaperTradingEngine extends ChangeNotifier {
     return true;
   }
 
-  int _calculateRecommendedQty(ScanResultModel item, {double allocationPct = 0.10}) {
+  int _calculateRecommendedQty(
+    ScanResultModel item, {
+    double allocationPct = 0.10,
+  }) {
+    final entry = item.entry;
+    if (entry == null || !entry.isFinite || entry <= 0) {
+      return 0;
+    }
     final targetCapital = _startingCapital * allocationPct;
-    final qty = (targetCapital / item.entry).floor();
+    final qty = (targetCapital / entry).floor();
     return qty > 0 ? qty : 1;
   }
 
@@ -169,7 +226,13 @@ class PaperTradingEngine extends ChangeNotifier {
 
   Future<void> _saveState() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(keyOpenTrades, json.encode(_openTrades.map((t) => t.toJson()).toList()));
-    await prefs.setString(keyClosedTrades, json.encode(_closedTrades.map((t) => t.toJson()).toList()));
+    await prefs.setString(
+      keyOpenTrades,
+      json.encode(_openTrades.map((t) => t.toJson()).toList()),
+    );
+    await prefs.setString(
+      keyClosedTrades,
+      json.encode(_closedTrades.map((t) => t.toJson()).toList()),
+    );
   }
 }
