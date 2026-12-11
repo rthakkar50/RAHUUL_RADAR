@@ -40,6 +40,45 @@ class AppTheme {
     );
   }
 
+  static ThemeData get lightTheme {
+    return ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.light,
+      scaffoldBackgroundColor: const Color(0xFFF8FAFC),
+      dividerColor: const Color(0xFFE2E8F0),
+      colorScheme: const ColorScheme.light(
+        primary: Color(0xFF2563EB),
+        secondary: Color(0xFF1D4ED8),
+        surface: Colors.white,
+        error: Color(0xFFDC2626),
+        onPrimary: Colors.white,
+        onSecondary: Colors.white,
+        onSurface: Color(0xFF0F172A),
+        onError: Colors.white,
+      ),
+      appBarTheme: const AppBarTheme(
+        backgroundColor: Color(0xFFF8FAFC),
+        foregroundColor: Color(0xFF0F172A),
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        centerTitle: true,
+      ),
+      cardTheme: CardThemeData(
+        color: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: Color(0xFFE2E8F0), width: 1),
+        ),
+      ),
+      dividerTheme: const DividerThemeData(
+        color: Color(0xFFE2E8F0),
+        thickness: 1,
+      ),
+    );
+  }
+
   // Trading specific colors
   static const Color buyColor = Color(0xFF10B981); // Green for BUY
   static const Color sellColor = Color(0xFFEF4444); // Red for SELL

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import '../../../core/network/api_config.dart';
 import '../../../core/network/network_manager.dart';
+import '../../../core/theme/theme_controller.dart';
+import '../profile/user_profile_screen.dart';
 import 'broker_settings_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -18,8 +20,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     text: '8000',
   );
 
-  bool _telegramEnabled = true;
-  bool _autoRefreshEnabled = true;
   bool _isTesting = false;
 
   @override
@@ -29,108 +29,137 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.dispose();
   }
 
-  void _saveApiSettings() async {
+  Future<void> _saveApiSettings() async {
     setState(() => _isTesting = true);
     await ApiConfig.saveSettings(
       _ipController.text,
       _portController.text,
       'Production',
     );
+    if (!mounted) return;
     setState(() => _isTesting = false);
 
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('API Configuration Saved! Active Server: ${NetworkManager.instance.serverType} (${NetworkManager.instance.latencyMs}ms)'),
-          backgroundColor: NetworkManager.instance.state == NetworkState.offline ? Colors.redAccent : Colors.green,
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Saved: ${NetworkManager.instance.serverType} (${NetworkManager.instance.latencyMs}ms)',
         ),
-      );
-    }
+        backgroundColor: NetworkManager.instance.state == NetworkState.offline
+            ? Theme.of(context).colorScheme.error
+            : const Color(0xFF10B981),
+      ),
+    );
   }
 
-  void _runManualTest() async {
+  Future<void> _runManualTest() async {
     setState(() => _isTesting = true);
     final details = await NetworkManager.instance.runFullDiagnostics();
+    if (!mounted) return;
     setState(() => _isTesting = false);
 
-    if (!mounted) return;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final diag = (details['diagnostics'] as Map<String, dynamic>?) ?? {};
 
     showModalBottomSheet(
       context: context,
-      backgroundColor: const Color(0xFF161B22),
+      backgroundColor: colors.surface,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
-      builder: (context) {
-        final diag = details['diagnostics'] as Map<String, dynamic>;
-        return SingleChildScrollView(
-          padding: const EdgeInsets.all(20.0),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    'Network Diagnostics & Telemetry',
-                    style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.close, color: Colors.grey),
-                    onPressed: () => Navigator.pop(context),
+      builder: (ctx) {
+        return SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'Server Diagnostics',
+                      style: TextStyle(
+                        color: colors.onSurface,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    IconButton(
+                      icon: Icon(
+                        Icons.close,
+                        color: colors.onSurface.withValues(alpha: 0.6),
+                      ),
+                      onPressed: () => Navigator.pop(ctx),
+                    ),
+                  ],
+                ),
+                const Divider(),
+                const SizedBox(height: 8),
+                _diagRow(ctx, 'Server URL', '${details['currentUrl'] ?? 'N/A'}'),
+                _diagRow(ctx, 'Server Type', '${details['serverType'] ?? 'N/A'}'),
+                _diagRow(ctx, 'Latency', '${details['latencyMs']} ms'),
+                _diagRow(ctx, 'HTTP Status', '${details['httpStatus']}'),
+                _diagRow(ctx, 'Market Status', '${details['marketStatus'] ?? 'N/A'}'),
+                if (details['failureReason'] != null)
+                  _diagRow(ctx, 'Issue', '${details['failureReason']}'),
+                if (diag.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: diag.entries.map((e) {
+                      final isPass = e.value.toString().contains('PASS') ||
+                          e.value.toString().contains('200');
+                      final c = isPass
+                          ? const Color(0xFF10B981)
+                          : colors.error;
+                      return Chip(
+                        backgroundColor: c.withValues(alpha: 0.12),
+                        side: BorderSide(color: c.withValues(alpha: 0.5)),
+                        label: Text(
+                          '${e.key}: ${e.value}',
+                          style: TextStyle(color: c, fontSize: 11),
+                        ),
+                      );
+                    }).toList(),
                   ),
                 ],
-              ),
-              const Divider(color: Colors.white10),
-              const SizedBox(height: 8),
-              _diagRow('Current URL', details['currentUrl'] ?? 'N/A', Colors.cyanAccent),
-              _diagRow('Server Type', details['serverType'] ?? 'N/A', Colors.amberAccent),
-              _diagRow('Discovery Source', details['discoverySource'] ?? 'N/A', Colors.blueAccent),
-              _diagRow('Last Working URL', details['lastWorkingUrl'] ?? 'N/A', Colors.white70),
-              _diagRow('Latency', '${details['latencyMs']} ms', Colors.greenAccent),
-              _diagRow('HTTP Status', '${details['httpStatus']}', Colors.white),
-              _diagRow('Python Version', details['pythonVersion'] ?? 'N/A', Colors.white70),
-              _diagRow('Market Status', details['marketStatus'] ?? 'N/A', Colors.greenAccent),
-              _diagRow('Failure Reason', details['failureReason'] ?? 'None', Colors.orangeAccent),
-              const SizedBox(height: 12),
-              const Text('Network Layer Checks:', style: TextStyle(color: Colors.grey, fontSize: 12, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: diag.entries.map((e) {
-                  final isPass = e.value.toString().contains('PASS') || e.value.toString().contains('200');
-                  return Chip(
-                    backgroundColor: isPass ? Colors.green.withValues(alpha: 0.2) : Colors.red.withValues(alpha: 0.2),
-                    side: BorderSide(color: isPass ? Colors.greenAccent : Colors.redAccent),
-                    label: Text(
-                      '${e.key}: ${e.value}',
-                      style: TextStyle(color: isPass ? Colors.greenAccent : Colors.redAccent, fontSize: 10),
-                    ),
-                  );
-                }).toList(),
-              ),
-            ],
+              ],
+            ),
           ),
         );
       },
     );
   }
 
-  Widget _diagRow(String label, String val, Color valColor) {
+  Widget _diagRow(BuildContext context, String label, String val) {
+    final colors = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4.0),
+      padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(label, style: const TextStyle(color: Colors.grey, fontSize: 12)),
+          Text(
+            label,
+            style: TextStyle(
+              color: colors.onSurface.withValues(alpha: 0.6),
+              fontSize: 12,
+            ),
+          ),
+          const SizedBox(width: 12),
           Flexible(
             child: Text(
               val,
               textAlign: TextAlign.right,
-              style: TextStyle(color: valColor, fontSize: 12, fontWeight: FontWeight.bold),
+              style: TextStyle(
+                color: colors.onSurface,
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+              ),
             ),
           ),
         ],
@@ -140,278 +169,248 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final state = NetworkManager.instance.state;
-    Color statusColor = Colors.greenAccent;
-    String statusText = 'ONLINE (${NetworkManager.instance.serverType.toUpperCase()})';
 
-    if (state == NetworkState.local) {
-      statusColor = Colors.cyanAccent;
-      statusText = 'LOCAL MODE';
-    } else if (state == NetworkState.render) {
-      statusColor = Colors.amberAccent;
-      statusText = 'RENDER CLOUD';
-    } else if (state == NetworkState.tunnel) {
-      statusColor = Colors.purpleAccent;
-      statusText = 'DYNAMIC TUNNEL';
-    } else if (state == NetworkState.offline || state == NetworkState.error) {
-      statusColor = Colors.redAccent;
-      statusText = 'OFFLINE';
-    } else if (state == NetworkState.checking || state == NetworkState.discovering || state == NetworkState.connecting) {
-      statusColor = Colors.orangeAccent;
-      statusText = 'DISCOVERING...';
-    }
+    final bool isOnline = state != NetworkState.offline &&
+        state != NetworkState.error &&
+        state != NetworkState.checking &&
+        state != NetworkState.discovering &&
+        state != NetworkState.connecting;
+    final Color statusColor = isOnline
+        ? const Color(0xFF10B981)
+        : (state == NetworkState.offline || state == NetworkState.error)
+            ? colors.error
+            : const Color(0xFFF59E0B);
+    final String statusText = isOnline
+        ? 'Connected (${NetworkManager.instance.latencyMs} ms)'
+        : (state == NetworkState.offline || state == NetworkState.error)
+            ? 'Offline'
+            : 'Connecting...';
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0B0E14),
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B0E14),
         title: const Text(
-          'Enterprise Settings',
-          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+          'Settings',
+          style: TextStyle(fontWeight: FontWeight.w600, fontSize: 18),
         ),
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          _sectionTitle('Enterprise Network Manager Status'),
-          _buildCard([
-            ListTile(
-              leading: Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: statusColor.withValues(alpha: 0.15),
-                  shape: BoxShape.circle,
+      body: ListenableBuilder(
+        listenable: ThemeController.instance,
+        builder: (context, _) {
+          final isDark = ThemeController.instance.isDark;
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              _sectionTitle(context, 'APPEARANCE'),
+              _buildCard(context, [
+                SwitchListTile(
+                  secondary: Icon(
+                    isDark ? Icons.dark_mode_outlined : Icons.light_mode_outlined,
+                    color: colors.primary,
+                  ),
+                  title: const Text(
+                    'Dark Mode',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                  ),
+                  subtitle: Text(
+                    isDark ? 'Sober dark theme active' : 'Clean light theme active',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.onSurface.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  value: isDark,
+                  onChanged: (_) => ThemeController.instance.toggleTheme(),
                 ),
-                child: Icon(Icons.dns, color: statusColor, size: 20),
-              ),
-              title: Row(
-                children: [
-                  Text(
+              ]),
+              const SizedBox(height: 16),
+
+              _sectionTitle(context, 'BROKER & ACCOUNT'),
+              _buildCard(context, [
+                ListTile(
+                  leading: Icon(
+                    Icons.account_balance_wallet_outlined,
+                    color: colors.primary,
+                  ),
+                  title: const Text(
+                    'Broker Connection',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                  ),
+                  subtitle: Text(
+                    'Paytm Money OAuth & Funds',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.onSurface.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: colors.onSurface.withValues(alpha: 0.5),
+                  ),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => const BrokerSettingsScreen(),
+                    ),
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: Icon(
+                    Icons.person_outline,
+                    color: colors.primary,
+                  ),
+                  title: const Text(
+                    'Profile & Session',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                  ),
+                  subtitle: Text(
+                    'Account info & sign out',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.onSurface.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: colors.onSurface.withValues(alpha: 0.5),
+                  ),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => const UserProfileScreen(),
+                    ),
+                  ),
+                ),
+              ]),
+              const SizedBox(height: 16),
+
+              _sectionTitle(context, 'SERVER'),
+              _buildCard(context, [
+                ListTile(
+                  leading: Icon(Icons.dns_outlined, color: statusColor),
+                  title: Text(
                     statusText,
-                    style: TextStyle(color: statusColor, fontSize: 13, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(width: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: Colors.white10,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Text(
-                      '${NetworkManager.instance.latencyMs} ms',
-                      style: const TextStyle(color: Colors.white70, fontSize: 10),
+                    style: TextStyle(
+                      color: statusColor,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                ],
-              ),
-              subtitle: Text(
-                'Source: ${NetworkManager.instance.discoverySource}',
-                style: const TextStyle(color: Colors.grey, fontSize: 11),
-              ),
-              trailing: _isTesting
-                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.cyanAccent))
-                  : IconButton(
-                      icon: const Icon(Icons.refresh, color: Colors.cyanAccent, size: 20),
-                      onPressed: () async {
-                        setState(() => _isTesting = true);
-                        await NetworkManager.instance.startPlatformAwareDiscovery();
-                        setState(() => _isTesting = false);
-                      },
+                  subtitle: Text(
+                    NetworkManager.instance.baseUrl,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.onSurface.withValues(alpha: 0.6),
                     ),
-            ),
-            const Divider(color: Colors.white10, height: 1),
-            Padding(
-              padding: const EdgeInsets.all(12.0),
-              child: Column(
-                children: [
-                  _diagRow('Active Base URL', NetworkManager.instance.baseUrl, Colors.cyanAccent),
-                  _diagRow('Last Working URL', NetworkManager.instance.lastWorkingUrl, Colors.white70),
-                  _diagRow('Server Type', NetworkManager.instance.serverType, Colors.amberAccent),
-                  _diagRow('Python Version', NetworkManager.instance.pythonVersion, Colors.white70),
-                  _diagRow('Market Status', NetworkManager.instance.marketStatus, Colors.greenAccent),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(right: 12.0, bottom: 12.0, left: 12.0),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _isTesting ? null : _runManualTest,
-                      icon: const Icon(Icons.speed, size: 16),
-                      label: const Text('Test Connection & Diagnostics'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.cyanAccent,
-                        side: const BorderSide(color: Colors.cyanAccent),
-                      ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: _isTesting
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : IconButton(
+                          icon: Icon(Icons.refresh, color: colors.primary),
+                          onPressed: () async {
+                            setState(() => _isTesting = true);
+                            await NetworkManager.instance
+                                .startPlatformAwareDiscovery();
+                            if (mounted) setState(() => _isTesting = false);
+                          },
+                        ),
+                ),
+                if (!NetworkManager.instance.isProduction()) ...[
+                  const Divider(height: 1),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        TextField(
+                          controller: _ipController,
+                          style: const TextStyle(fontSize: 13),
+                          decoration: const InputDecoration(
+                            labelText: 'Custom Server URL',
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        FilledButton(
+                          onPressed: _saveApiSettings,
+                          child: const Text('Save'),
+                        ),
+                      ],
                     ),
                   ),
                 ],
-              ),
-            ),
-          ]),
-          const SizedBox(height: 16),
+                const Divider(height: 1),
+                ListTile(
+                  leading: Icon(Icons.speed_outlined, color: colors.primary),
+                  title: const Text(
+                    'Run Connection Test',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: colors.onSurface.withValues(alpha: 0.5),
+                  ),
+                  onTap: _isTesting ? null : _runManualTest,
+                ),
+              ]),
+              const SizedBox(height: 16),
 
-          _sectionTitle('API Endpoint Configuration'),
-          _buildCard([
-            ListTile(
-              title: const Text(
-                'Active API Base URL',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 13,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              subtitle: Text(
-                NetworkManager.instance.baseUrl,
-                style: const TextStyle(color: Colors.cyanAccent, fontSize: 11),
-              ),
-              trailing: const Icon(
-                Icons.check_circle,
-                color: Colors.greenAccent,
-                size: 20,
-              ),
-            ),
-            if (!NetworkManager.instance.isProduction()) ...[
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16.0,
-                  vertical: 8.0,
-                ),
-                child: TextField(
-                  controller: _ipController,
-                  style: const TextStyle(color: Colors.white, fontSize: 13),
-                  decoration: const InputDecoration(
-                    labelText: 'Custom Server / Tunnel URL',
-                    labelStyle: TextStyle(color: Colors.grey),
-                    border: OutlineInputBorder(),
+              _sectionTitle(context, 'ABOUT'),
+              _buildCard(context, [
+                ListTile(
+                  leading: Icon(Icons.info_outline, color: colors.primary),
+                  title: const Text(
+                    'Rahuul Radar',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
                   ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(right: 16.0, bottom: 8.0),
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: ElevatedButton.icon(
-                    onPressed: _saveApiSettings,
-                    icon: const Icon(Icons.save, size: 16),
-                    label: const Text('Save & Discover'),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.blueAccent,
+                  subtitle: Text(
+                    'Version 6.6.0',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.onSurface.withValues(alpha: 0.6),
                     ),
                   ),
                 ),
-              ),
+              ]),
             ],
-          ]),
-          const SizedBox(height: 16),
-
-          _sectionTitle('Broker & Execution Pipeline'),
-          _buildCard([
-            ListTile(
-              leading: const Icon(
-                Icons.account_balance_wallet,
-                color: Colors.amberAccent,
-              ),
-              title: const Text(
-                'Paytm Money API v2 Engine',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 13,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              subtitle: const Text(
-                'Connected & Authenticated (OAuth2 Active)',
-                style: TextStyle(color: Colors.greenAccent, fontSize: 11),
-              ),
-              trailing: const Icon(Icons.chevron_right, color: Colors.grey),
-              onTap: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const BrokerSettingsScreen(),
-                  ),
-                );
-              },
-            ),
-          ]),
-          const SizedBox(height: 16),
-
-          _sectionTitle('Preferences & Notifications'),
-          _buildCard([
-            SwitchListTile(
-              title: const Text(
-                'Telegram Signals & Risk Alerts',
-                style: TextStyle(color: Colors.white, fontSize: 13),
-              ),
-              subtitle: const Text(
-                'Forward live A-Grade signals to Telegram Bot',
-                style: TextStyle(color: Colors.grey, fontSize: 11),
-              ),
-              value: _telegramEnabled,
-              onChanged: (val) => setState(() => _telegramEnabled = val),
-            ),
-            SwitchListTile(
-              title: const Text(
-                'Background Scanner Auto-Refresh',
-                style: TextStyle(color: Colors.white, fontSize: 13),
-              ),
-              subtitle: const Text(
-                'Auto-sync live market ticks every 60s',
-                style: TextStyle(color: Colors.grey, fontSize: 11),
-              ),
-              value: _autoRefreshEnabled,
-              onChanged: (val) => setState(() => _autoRefreshEnabled = val),
-            ),
-          ]),
-          const SizedBox(height: 16),
-
-          _sectionTitle('About RAHUUL_RADAR Enterprise'),
-          _buildCard([
-            const ListTile(
-              leading: Icon(Icons.info_outline, color: Colors.blueAccent),
-              title: Text(
-                'Enterprise Release Version',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 13,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              subtitle: Text(
-                'v6.6.0 Enterprise Master • Platform-Aware Network Architecture',
-                style: TextStyle(color: Colors.grey, fontSize: 11),
-              ),
-            ),
-          ]),
-        ],
+          );
+        },
       ),
     );
   }
 
-  Widget _sectionTitle(String title) {
+  Widget _sectionTitle(BuildContext context, String title) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 8.0, left: 4.0),
+      padding: const EdgeInsets.only(bottom: 8, left: 4),
       child: Text(
         title,
-        style: const TextStyle(
-          color: Colors.grey,
-          fontWeight: FontWeight.bold,
-          fontSize: 12,
+        style: TextStyle(
+          color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.55),
+          fontWeight: FontWeight.w600,
+          fontSize: 11,
+          letterSpacing: 0.8,
         ),
       ),
     );
   }
 
-  Widget _buildCard(List<Widget> children) {
+  Widget _buildCard(BuildContext context, List<Widget> children) {
+    final theme = Theme.of(context);
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
+        color: theme.colorScheme.surface,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white10),
+        border: Border.all(color: theme.dividerColor),
       ),
       child: Column(children: children),
     );
