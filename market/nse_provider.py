@@ -134,10 +134,8 @@ class NSEProvider:
             logger.info(f"NSEProvider: Returning cached option chain data for {symbol}.")
             return cached
             
-        logger.warning(f"NSEProvider: Live fetch unavailable for {symbol}. Serving synthetic option chain fallback.")
-        fallback = self._generate_fallback_option_chain(symbol)
-        self.cache_manager.set(f"oc_{symbol}", fallback)
-        return fallback
+        logger.warning(f"NSEProvider: Live fetch unavailable for {symbol} and no cached data exists. Returning None (fail-closed).")
+        return None
 
     def _generate_fallback_option_chain(self, symbol="NIFTY"):
         import random

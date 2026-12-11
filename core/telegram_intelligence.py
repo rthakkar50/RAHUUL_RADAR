@@ -499,17 +499,31 @@ class TelegramIntelligence:
         )
         return self.sanitize_text(msg)
 
+    @staticmethod
+    def _fmt_inr(val: Any) -> str:
+        if val is None or isinstance(val, bool):
+            return "N/A"
+        try:
+            f = float(val)
+            if not (f == f):  # NaN check
+                return "N/A"
+            return f"₹{f:,.2f}"
+        except (TypeError, ValueError):
+            return "N/A"
+
     def get_paper_trading_summary(self) -> str:
         data = self._fetch_api("/api/v1/portfolio")
-        s = data.get("summary", {})
+        s = data.get("summary", {}) if isinstance(data, dict) else {}
+        wr = s.get("win_rate")
+        wr_str = f"{float(wr):.1f}%" if isinstance(wr, (int, float)) and not isinstance(wr, bool) else "N/A"
         msg = (
             f"📝 *PAPER TRADING CONTROL*\n"
             f"-------------------------------------\n"
-            f"*Capital*: `₹{s.get('initial_capital', 100000.0):,.2f}`\n"
-            f"*Available Cash*: `₹{s.get('available_cash', 100000.0):,.2f}`\n"
-            f"*Total Equity*: `₹{s.get('total_equity', 100000.0):,.2f}`\n"
+            f"*Capital*: `{self._fmt_inr(s.get('initial_capital'))}`\n"
+            f"*Available Cash*: `{self._fmt_inr(s.get('available_cash'))}`\n"
+            f"*Total Equity*: `{self._fmt_inr(s.get('total_equity'))}`\n"
             f"*Open Positions*: `{s.get('open_positions_count', 0)}`\n"
-            f"*Win Rate*: `100.0%`\n"
+            f"*Win Rate*: `{wr_str}`\n"
         )
         return self.sanitize_text(msg)
 
@@ -657,26 +671,27 @@ class TelegramIntelligence:
     # PART 3 & 11: PORTFOLIO & RISK CONTROL
     def get_portfolio_summary(self) -> str:
         data = self._fetch_api("/api/v1/portfolio")
-        s = data.get("summary", {})
+        s = data.get("summary", {}) if isinstance(data, dict) else {}
+        top_alloc = s.get("top_allocation") or "N/A"
         msg = (
             f"💼 *PORTFOLIO METRICS*\n"
             f"-------------------------------------\n"
-            f"*Total Equity*: `₹{s.get('total_equity', 100000.0):,.2f}`\n"
-            f"*Realized PnL*: `₹{s.get('realized_pnl', 0.0):,.2f}`\n"
-            f"*Unrealized PnL*: `₹{s.get('unrealized_pnl', 0.0):,.2f}`\n"
-            f"*Top Allocation*: `IT / Tech (45%)`\n"
+            f"*Total Equity*: `{self._fmt_inr(s.get('total_equity'))}`\n"
+            f"*Realized PnL*: `{self._fmt_inr(s.get('realized_pnl'))}`\n"
+            f"*Unrealized PnL*: `{self._fmt_inr(s.get('unrealized_pnl'))}`\n"
+            f"*Top Allocation*: `{top_alloc}`\n"
         )
         return self.sanitize_text(msg)
 
     def get_cash_report(self) -> str:
         data = self._fetch_api("/api/v1/portfolio")
-        s = data.get("summary", {})
-        return f"💰 *CASH & MARGIN*\n-------------------------------------\n*Available Cash*: `₹{s.get('available_cash', 100000.0):,.2f}`\n*Used Margin*: `₹{s.get('used_margin', 0.0):,.2f}`"
+        s = data.get("summary", {}) if isinstance(data, dict) else {}
+        return f"💰 *CASH & MARGIN*\n-------------------------------------\n*Available Cash*: `{self._fmt_inr(s.get('available_cash'))}`\n*Used Margin*: `{self._fmt_inr(s.get('used_margin'))}`"
 
     def get_equity_report(self) -> str:
         data = self._fetch_api("/api/v1/portfolio")
-        s = data.get("summary", {})
-        return f"📈 *TOTAL EQUITY*\n-------------------------------------\n*Equity Value*: `₹{s.get('total_equity', 100000.0):,.2f}`"
+        s = data.get("summary", {}) if isinstance(data, dict) else {}
+        return f"📈 *TOTAL EQUITY*\n-------------------------------------\n*Equity Value*: `{self._fmt_inr(s.get('total_equity'))}`"
 
     def get_exposure_report(self) -> str:
         """Read-only live risk-engine exposure from /api/v1/risk/report without fabricating concentration."""
