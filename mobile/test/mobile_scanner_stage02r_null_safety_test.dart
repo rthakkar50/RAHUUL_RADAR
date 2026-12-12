@@ -270,11 +270,8 @@ void main() {
           ),
         );
 
-        expect(find.textContaining('Score: -- (--)'), findsOneWidget);
-        expect(
-          find.textContaining('Entry: -- • Price: -- • SL: --'),
-          findsOneWidget,
-        );
+        expect(find.text('--'), findsWidgets);
+        expect(find.textContaining('₹'), findsNothing);
 
         final zeroItem = ScanResultModel.fromJson({
           'symbol': 'TCS',
@@ -296,11 +293,9 @@ void main() {
           ),
         );
 
-        expect(find.textContaining('Score: 0.0 (0%)'), findsOneWidget);
-        expect(
-          find.textContaining('Entry: ₹0.00 • Price: ₹0.00 • SL: ₹0.00'),
-          findsOneWidget,
-        );
+        expect(find.text('0.0'), findsOneWidget);
+        expect(find.text('0%'), findsOneWidget);
+        expect(find.text('₹0.00'), findsNWidgets(4));
       },
     );
 

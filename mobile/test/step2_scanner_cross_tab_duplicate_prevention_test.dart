@@ -58,7 +58,7 @@ void main() {
       expect(datasets.swingList.map((e) => e.symbol).toList(), equals(['RELIANCE.NS', 'INFY.NS']));
       expect(datasets.volumeList.map((e) => e.symbol).toList(), equals(['RELIANCE.NS', 'INFY.NS']));
       expect(datasets.breakoutList.map((e) => e.symbol).toList(), equals(['RELIANCE.NS']));
-      expect(datasets.todaysBestList.map((e) => e.symbol).toList(), equals(['RELIANCE.NS']));
+      expect(datasets.todaysBestList.map((e) => e.symbol).toList(), equals(['RELIANCE.NS', 'INFY.NS']));
       expect(datasets.swingList.first.score, equals(88.0));
     });
 
@@ -139,7 +139,10 @@ void main() {
         datasets.swingList.map((e) => e.signal).toList(),
         equals(['BUY', 'SELL', 'WATCH', 'READY', 'EARLY SELL']),
       );
-      expect(datasets.todaysBestList.map((e) => e.symbol).toList(), equals(['A.NS']));
+      expect(
+        datasets.todaysBestList.map((e) => e.symbol).toList(),
+        equals(['A.NS', 'B.NS', 'C.NS', 'D.NS', 'E.NS']),
+      );
     });
 
     test('8. Empty and null datasets are handled safely without errors', () {

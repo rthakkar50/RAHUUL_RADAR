@@ -17,32 +17,40 @@ class FooterStatusWidget extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final nm = NetworkManager.instance;
-    final isOnline = nm.state != NetworkState.offline && nm.state != NetworkState.error;
+    final isOnline =
+        nm.state != NetworkState.offline && nm.state != NetworkState.error;
     final resolvedProvider = (provider != null && provider!.trim().isNotEmpty)
         ? provider!.trim()
         : nm.provider;
-    final resolvedHealth = (providerHealth != null && providerHealth!.trim().isNotEmpty)
+    final resolvedHealth =
+        (providerHealth != null && providerHealth!.trim().isNotEmpty)
         ? providerHealth!.trim().toUpperCase()
         : nm.providerHealth.toUpperCase();
     final resolvedFallback = fallbackUsed ?? nm.fallbackUsed;
-    final resolvedMarket = (marketStatus != null && marketStatus!.trim().isNotEmpty)
+    final resolvedMarket =
+        (marketStatus != null && marketStatus!.trim().isNotEmpty)
         ? marketStatus!.trim()
         : nm.marketStatus;
 
     Color statusColor;
     if (!isOnline) {
-      statusColor = Colors.redAccent;
-    } else if (resolvedFallback || resolvedHealth == 'DEGRADED' || !nm.paytmAuthenticated) {
-      statusColor = Colors.amberAccent;
+      statusColor = const Color(0xFFEF4444);
+    } else if (resolvedFallback ||
+        resolvedHealth == 'DEGRADED' ||
+        !nm.paytmAuthenticated) {
+      statusColor = const Color(0xFFD97706);
     } else if (resolvedHealth == 'HEALTHY') {
-      statusColor = Colors.greenAccent;
+      statusColor = const Color(0xFF10B981);
     } else {
-      statusColor = Colors.grey;
+      statusColor = colors.onSurface.withValues(alpha: 0.45);
     }
 
     String providerDisplay = resolvedProvider;
-    if (resolvedFallback && !providerDisplay.toLowerCase().contains('fallback')) {
+    if (resolvedFallback &&
+        !providerDisplay.toLowerCase().contains('fallback')) {
       providerDisplay = '$providerDisplay (Fallback)';
     }
     if (resolvedHealth.isNotEmpty && resolvedHealth != 'UNKNOWN') {
@@ -50,8 +58,13 @@ class FooterStatusWidget extends StatelessWidget {
     }
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      color: const Color(0xFF0B0E14),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      decoration: BoxDecoration(
+        color: theme.scaffoldBackgroundColor,
+        border: Border(
+          top: BorderSide(color: theme.dividerColor, width: 1),
+        ),
+      ),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
@@ -72,7 +85,10 @@ class FooterStatusWidget extends StatelessWidget {
                   child: Text(
                     'Provider: $providerDisplay',
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.grey, fontSize: 10),
+                    style: TextStyle(
+                      color: colors.onSurface.withValues(alpha: 0.65),
+                      fontSize: 10,
+                    ),
                   ),
                 ),
               ],
@@ -84,7 +100,10 @@ class FooterStatusWidget extends StatelessWidget {
               'Market: $resolvedMarket • Latency: ${nm.latencyMs}ms • v${nm.serverVersion}',
               overflow: TextOverflow.ellipsis,
               textAlign: TextAlign.right,
-              style: const TextStyle(color: Colors.white70, fontSize: 10),
+              style: TextStyle(
+                color: colors.onSurface.withValues(alpha: 0.80),
+                fontSize: 10,
+              ),
             ),
           ),
         ],

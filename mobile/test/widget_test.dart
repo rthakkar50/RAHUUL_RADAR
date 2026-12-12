@@ -152,7 +152,7 @@ void main() {
     expect(find.textContaining('Provider: Paytm Money (Live)'), findsNothing);
   });
 
-  testWidgets('ScannerSummaryPanel uses real funnel counts and filters Todays Best to BUY/STRONG_BUY', (WidgetTester tester) async {
+  testWidgets('ScannerSummaryPanel shows signal counts, warnings, and Todays Best includes all signals', (WidgetTester tester) async {
     final resp = ScanResponseModel.fromJson(<String, dynamic>{
       'status': 'COMPLETED',
       'scan_timestamp': 1791617902.37,
@@ -170,6 +170,7 @@ void main() {
       'total_scanned': 180,
       'qualified_results': [
         {'Symbol': 'BUYSTOCK', 'Signal': 'BUY', 'Price': 500.0, 'Score': 82.0},
+        {'Symbol': 'SELLSTOCK', 'Signal': 'SELL', 'Price': 400.0, 'Score': 86.0},
         {'Symbol': 'WATCHSTOCK', 'Signal': 'WATCH', 'Price': 300.0, 'Score': 90.0},
       ],
     });
@@ -189,15 +190,22 @@ void main() {
       ),
     );
 
-    expect(find.text('184'), findsOneWidget);
-    // Expand diagnostics
-    await tester.tap(find.text('Show Advanced Diagnostics'));
+    expect(find.text('Qualified'), findsOneWidget);
+    expect(find.text('3'), findsOneWidget);
+    expect(find.text('BUY'), findsOneWidget);
+    expect(find.text('SELL'), findsOneWidget);
+    expect(find.text('WATCH'), findsOneWidget);
+    expect(find.textContaining('Fallback feed'), findsOneWidget);
+    expect(find.textContaining('Market closed'), findsOneWidget);
+    expect(find.textContaining('Provider degraded'), findsOneWidget);
+
+    await tester.tap(find.text('Show Diagnostics'));
     await tester.pump();
 
     expect(find.textContaining('Provider: Yahoo Finance (Fallback)'), findsOneWidget);
     expect(find.text('BUYSTOCK'), findsOneWidget);
-    // WATCHSTOCK must be excluded from Today's Best Qualified BUY Candidates
-    expect(find.text('WATCHSTOCK'), findsNothing);
+    expect(find.text('SELLSTOCK'), findsOneWidget);
+    expect(find.text('WATCHSTOCK'), findsOneWidget);
   });
 
   test('DashboardDataModel separates actual broker funds from virtual risk capital and paper balance', () {

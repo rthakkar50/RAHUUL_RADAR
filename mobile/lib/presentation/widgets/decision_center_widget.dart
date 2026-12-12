@@ -55,27 +55,33 @@ class DecisionCenterWidget extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(
-                      color: Colors.cyanAccent.withValues(alpha: 0.15),
-                      shape: BoxShape.circle,
+              Expanded(
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: Colors.cyanAccent.withValues(alpha: 0.15),
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.psychology, color: Colors.cyanAccent, size: 20),
                     ),
-                    child: const Icon(Icons.psychology, color: Colors.cyanAccent, size: 20),
-                  ),
-                  const SizedBox(width: 8),
-                  const Text(
-                    'Enterprise Decision Center',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 16,
+                    const SizedBox(width: 8),
+                    const Flexible(
+                      child: Text(
+                        'Enterprise Decision Center',
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 15,
+                        ),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
+              const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
@@ -97,8 +103,9 @@ class DecisionCenterWidget extends StatelessWidget {
           const SizedBox(height: 12),
 
           // Market Health Metrics Grid
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
             children: [
               _metricPill('Trend Strength', 'ADX $adx', Colors.amberAccent),
               _metricPill('Market Health', 'OPTIMAL', Colors.greenAccent),
@@ -118,19 +125,28 @@ class DecisionCenterWidget extends StatelessWidget {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Row(
-                  children: [
-                    const Icon(Icons.pie_chart_outline, color: Colors.grey, size: 16),
-                    const SizedBox(width: 6),
-                    Text(
-                      'Top Sector: $topSector',
-                      style: const TextStyle(color: Colors.greenAccent, fontSize: 11, fontWeight: FontWeight.bold),
-                    ),
-                  ],
+                Expanded(
+                  child: Row(
+                    children: [
+                      const Icon(Icons.pie_chart_outline, color: Colors.grey, size: 16),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          'Top Sector: $topSector',
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.greenAccent, fontSize: 11, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                Text(
-                  'Weakest: $weakSector',
-                  style: const TextStyle(color: Colors.orangeAccent, fontSize: 11, fontWeight: FontWeight.bold),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    'Weakest: $weakSector',
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.orangeAccent, fontSize: 11, fontWeight: FontWeight.bold),
+                  ),
                 ),
               ],
             ),

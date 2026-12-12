@@ -12,51 +12,78 @@ class ScannerSummaryPanel extends StatelessWidget {
     required this.universeName,
   });
 
+  static const Color _buyColor = Color(0xFF10B981);
+  static const Color _sellColor = Color(0xFFEF4444);
+  static const Color _watchColor = Color(0xFFD97706);
+
+  static String _signalCategory(String? rawSignal) {
+    final sig = rawSignal?.trim().toUpperCase() ?? '';
+    switch (sig) {
+      case 'BUY':
+      case 'STRONG_BUY':
+      case 'INSTITUTIONAL_BUY':
+        return 'BUY';
+      case 'SELL':
+      case 'STRONG_SELL':
+      case 'INSTITUTIONAL_SELL':
+      case 'EARLY SELL':
+        return 'SELL';
+      case 'WATCH':
+      case 'READY':
+        return 'WATCH';
+      default:
+        return 'OTHER';
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final mutedText = colors.onSurface.withValues(alpha: 0.62);
+
     final resp = response;
     final eligible = resp.qualifiedResults.where((r) {
       final status = r.status?.trim().toUpperCase() ?? '';
-      return status != 'NO_DATA' && status != 'INSUFFICIENT_DATA';
+      if (status == 'NO_DATA' || status == 'INSUFFICIENT_DATA') return false;
+      return _signalCategory(r.signal) != 'OTHER';
     }).toList();
+
     final buyCount = eligible
-        .where((r) => (r.signal?.toUpperCase() ?? '').contains('BUY'))
+        .where((r) => _signalCategory(r.signal) == 'BUY')
         .length;
     final sellCount = eligible
-        .where((r) => (r.signal?.toUpperCase() ?? '').contains('SELL'))
+        .where((r) => _signalCategory(r.signal) == 'SELL')
         .length;
     final watchCount = eligible
-        .where((r) => (r.signal?.toUpperCase() ?? '').contains('WATCH'))
+        .where((r) => _signalCategory(r.signal) == 'WATCH')
         .length;
 
-    final totUniverse = resp.totalUniverse;
-    final totAttempted = resp.totalAttempted;
-    final totProcessed = resp.totalProcessed;
-    final totRanked = resp.totalRanked > 0
-        ? resp.totalRanked
-        : resp.totalScanned;
-    final qualCount = resp.qualifiedResults.length;
-
-    final coveragePct = totUniverse > 0
-        ? '${(totAttempted / totUniverse * 100).toStringAsFixed(1)}%'
-        : '0.0%';
-    final processPct = totAttempted > 0
-        ? '${(totProcessed / totAttempted * 100).toStringAsFixed(1)}%'
-        : '0.0%';
-    final rankPct = totProcessed > 0
-        ? '${(totRanked / totProcessed * 100).toStringAsFixed(1)}%'
-        : '0.0%';
-    final qualPct = totRanked > 0
-        ? '${(qualCount / totRanked * 100).toStringAsFixed(1)}%'
-        : '0.0%';
+    final warnings = <String>[];
+    if (resp.isStale) {
+      warnings.add('Stale cache (${resp.formattedCacheAge})');
+    }
+    if (resp.fallbackUsed) {
+      warnings.add('Fallback feed (${resp.provider})');
+    }
+    if (resp.provider.trim().toUpperCase().contains('PAYTM') &&
+        !resp.paytmAuthenticated) {
+      warnings.add('Paytm unauthenticated');
+    }
+    if (resp.marketStatus.trim().toUpperCase() == 'CLOSED') {
+      warnings.add('Market closed');
+    }
+    if (resp.providerHealth.trim().toUpperCase() == 'DEGRADED') {
+      warnings.add('Provider degraded');
+    }
 
     return Container(
-      margin: const EdgeInsets.fromLTRB(12, 6, 12, 4),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      margin: const EdgeInsets.fromLTRB(12, 4, 12, 2),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
-        color: const Color(0xFF0D1220),
+        color: colors.surface,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFF232D48)),
+        border: Border.all(color: theme.dividerColor),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -64,115 +91,133 @@ class ScannerSummaryPanel extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                '$universeName PIPELINE CANDIDATE FUNNEL',
-                style: const TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w800,
-                  color: Color(0xFF7EB3FF),
-                  letterSpacing: 0.6,
+              Flexible(
+                child: Text(
+                  '$universeName Summary',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: mutedText,
+                  ),
                 ),
               ),
+              const SizedBox(width: 8),
               _qualityBadge(resp.marketQuality),
             ],
           ),
-          const SizedBox(height: 6),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _funnelStep(
-                  'Universe',
-                  '$totUniverse',
-                  totUniverse > 0 ? '100%' : '0.0%',
-                  const Color(0xFF8899BB),
+          const SizedBox(height: 2),
+          Row(
+            children: [
+              Expanded(
+                child: _countCell(
+                  context,
+                  label: 'Qualified',
+                  count: '${eligible.length}',
+                  color: colors.onSurface,
                 ),
-                _funnelArrow(),
-                _funnelStep(
-                  'Attempted',
-                  '$totAttempted',
-                  coveragePct,
-                  Colors.lightBlueAccent,
+              ),
+              Expanded(
+                child: _countCell(
+                  context,
+                  label: 'BUY',
+                  count: '$buyCount',
+                  color: _buyColor,
                 ),
-                _funnelArrow(),
-                _funnelStep(
-                  'Processed',
-                  '$totProcessed',
-                  processPct,
-                  Colors.cyanAccent,
+              ),
+              Expanded(
+                child: _countCell(
+                  context,
+                  label: 'SELL',
+                  count: '$sellCount',
+                  color: _sellColor,
                 ),
-                _funnelArrow(),
-                _funnelStep(
-                  'Ranked',
-                  '$totRanked',
-                  rankPct,
-                  const Color(0xFFBB86FC),
+              ),
+              Expanded(
+                child: _countCell(
+                  context,
+                  label: 'WATCH',
+                  count: '$watchCount',
+                  color: _watchColor,
                 ),
-                _funnelArrow(),
-                _funnelStep(
-                  'Qualified',
-                  '$qualCount',
-                  qualPct,
-                  const Color(0xFF4ADE80),
-                ),
-                _funnelArrow(),
-                _funnelStep(
-                  'Signals',
-                  '${buyCount}B/${sellCount}S/${watchCount}W',
-                  qualCount > 0 ? '100%' : '0.0%',
-                  Colors.amberAccent,
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
+          if (warnings.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: BoxDecoration(
+                color: _watchColor.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(color: _watchColor.withValues(alpha: 0.35)),
+              ),
+              child: Text(
+                warnings.join(' • '),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w500,
+                  color: _watchColor,
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
   }
 
-  Widget _qualityBadge(String quality) {
-    Color col = Colors.greenAccent;
-    if (quality == 'MEDIUM') col = Colors.amberAccent;
-    if (quality == 'LOW' || quality == 'NO TRADE') col = Colors.redAccent;
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      decoration: BoxDecoration(
-        color: col.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: col, width: 1),
-      ),
-      child: Text(
-        'QUALITY: $quality',
-        style: TextStyle(fontSize: 9, fontWeight: FontWeight.w800, color: col),
-      ),
-    );
-  }
-
-  Widget _funnelStep(String label, String count, String pct, Color color) {
+  Widget _countCell(
+    BuildContext context, {
+    required String label,
+    required String count,
+    required Color color,
+  }) {
+    final muted = Theme.of(
+      context,
+    ).colorScheme.onSurface.withValues(alpha: 0.58);
     return Column(
       children: [
         Text(
           count,
           style: TextStyle(
             fontSize: 12,
-            fontWeight: FontWeight.w800,
+            fontWeight: FontWeight.w700,
             color: color,
           ),
         ),
-        Text(label, style: const TextStyle(fontSize: 9, color: Colors.grey)),
         Text(
-          pct,
-          style: TextStyle(fontSize: 8, color: color.withValues(alpha: 0.7)),
+          label,
+          style: TextStyle(
+            fontSize: 10,
+            fontWeight: FontWeight.w500,
+            color: muted,
+          ),
         ),
       ],
     );
   }
 
-  Widget _funnelArrow() {
-    return const Padding(
-      padding: EdgeInsets.symmetric(horizontal: 6),
-      child: Icon(Icons.chevron_right, size: 14, color: Colors.grey),
+  Widget _qualityBadge(String quality) {
+    final q = quality.trim().toUpperCase();
+    Color col = _buyColor;
+    if (q == 'MEDIUM') col = _watchColor;
+    if (q == 'LOW' || q == 'NO TRADE') col = _sellColor;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: col.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: col.withValues(alpha: 0.5)),
+      ),
+      child: Text(
+        'QUALITY: $quality',
+        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: col),
+      ),
     );
   }
 }
@@ -192,13 +237,16 @@ class _AdvancedDiagnosticsWidgetState extends State<AdvancedDiagnosticsWidget> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final resp = widget.response;
+
     return Container(
       margin: const EdgeInsets.only(top: 12, bottom: 20),
       decoration: BoxDecoration(
-        color: const Color(0xFF131722),
+        color: colors.surface,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF2A3654)),
+        border: Border.all(color: theme.dividerColor),
       ),
       child: Padding(
         padding: const EdgeInsets.all(10),
@@ -214,10 +262,10 @@ class _AdvancedDiagnosticsWidgetState extends State<AdvancedDiagnosticsWidget> {
                   vertical: 8,
                 ),
                 decoration: BoxDecoration(
-                  color: Colors.blueAccent.withValues(alpha: 0.1),
+                  color: colors.primary.withValues(alpha: 0.08),
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(
-                    color: Colors.blueAccent.withValues(alpha: 0.3),
+                    color: colors.primary.withValues(alpha: 0.25),
                   ),
                 ),
                 child: Row(
@@ -227,19 +275,18 @@ class _AdvancedDiagnosticsWidgetState extends State<AdvancedDiagnosticsWidget> {
                       _isExpanded
                           ? Icons.keyboard_arrow_up
                           : Icons.keyboard_arrow_down,
-                      color: Colors.blueAccent,
+                      color: colors.primary,
                       size: 16,
                     ),
                     const SizedBox(width: 6),
                     Text(
                       _isExpanded
-                          ? 'Hide Advanced Diagnostics'
-                          : 'Show Advanced Diagnostics',
-                      style: const TextStyle(
+                          ? 'Hide Diagnostics'
+                          : 'Show Diagnostics',
+                      style: TextStyle(
                         fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        color: Colors.blueAccent,
-                        letterSpacing: 0.5,
+                        fontWeight: FontWeight.w600,
+                        color: colors.primary,
                       ),
                     ),
                   ],
@@ -248,43 +295,36 @@ class _AdvancedDiagnosticsWidgetState extends State<AdvancedDiagnosticsWidget> {
             ),
             if (_isExpanded && resp != null) ...[
               const SizedBox(height: 10),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF0A0E1A),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Wrap(
-                  spacing: 12,
-                  runSpacing: 6,
-                  alignment: WrapAlignment.spaceBetween,
-                  children: [
-                    _telemetryItem(
-                      Icons.satellite_alt_outlined,
-                      'Provider: ${resp.provider}',
-                    ),
-                    _telemetryItem(
-                      Icons.speed_outlined,
-                      'Latency: ${resp.providerLatency}',
-                    ),
-                    _telemetryItem(
-                      Icons.history_toggle_off,
-                      'Cache Age: ${resp.formattedCacheAge}',
-                    ),
-                    _telemetryItem(
-                      Icons.verified_user_outlined,
-                      'Health: ${resp.providerHealth} | Mkt: ${resp.marketStatus}',
-                    ),
-                  ],
-                ),
+              Wrap(
+                spacing: 12,
+                runSpacing: 6,
+                children: [
+                  _telemetryItem(
+                    context,
+                    Icons.satellite_alt_outlined,
+                    'Provider: ${resp.provider}',
+                  ),
+                  _telemetryItem(
+                    context,
+                    Icons.speed_outlined,
+                    'Latency: ${resp.providerLatency}',
+                  ),
+                  _telemetryItem(
+                    context,
+                    Icons.history_toggle_off,
+                    'Cache Age: ${resp.formattedCacheAge}',
+                  ),
+                  _telemetryItem(
+                    context,
+                    Icons.verified_user_outlined,
+                    'Health: ${resp.providerHealth} | Mkt: ${resp.marketStatus}',
+                  ),
+                ],
               ),
               const SizedBox(height: 10),
-              _buildExplainabilitySection(resp),
+              _buildExplainabilitySection(context, resp),
               const SizedBox(height: 10),
-              _buildTodaysBestSection(resp.qualifiedResults),
+              _buildTodaysBestSection(context, resp.qualifiedResults),
             ],
           ],
         ),
@@ -292,56 +332,48 @@ class _AdvancedDiagnosticsWidgetState extends State<AdvancedDiagnosticsWidget> {
     );
   }
 
-  Widget _buildExplainabilitySection(ScanResponseModel resp) {
+  Widget _buildExplainabilitySection(
+    BuildContext context,
+    ScanResponseModel resp,
+  ) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final muted = colors.onSurface.withValues(alpha: 0.65);
     final rejections = resp.rejectionAnalytics;
+
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: const Color(0xFF0F1424),
+        color: colors.onSurface.withValues(alpha: 0.03),
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFF232D48)),
+        border: Border.all(color: theme.dividerColor),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            'REJECTION REASON BREAKDOWN',
+          Text(
+            'REJECTION BREAKDOWN',
             style: TextStyle(
               fontSize: 11,
-              fontWeight: FontWeight.w800,
-              color: Color(0xFFFFB347),
-              letterSpacing: 0.6,
+              fontWeight: FontWeight.w700,
+              color: muted,
+              letterSpacing: 0.5,
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           if (rejections.isEmpty)
-            const Text(
-              'No rejection analytics registered for active universe.',
-              style: TextStyle(fontSize: 10, color: Colors.grey),
+            Text(
+              'No rejection telemetry available.',
+              style: TextStyle(fontSize: 11, color: muted),
             )
           else
             Wrap(
               spacing: 8,
-              runSpacing: 6,
+              runSpacing: 4,
               children: rejections.entries.map((e) {
-                return Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF182033),
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: const Color(0xFF2C3B5E)),
-                  ),
-                  child: Text(
-                    '${e.key}: ${e.value} stocks',
-                    style: const TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFFB0C4DE),
-                    ),
-                  ),
+                return Text(
+                  '${e.key}: ${e.value}',
+                  style: TextStyle(fontSize: 11, color: colors.onSurface),
                 );
               }).toList(),
             ),
@@ -350,72 +382,83 @@ class _AdvancedDiagnosticsWidgetState extends State<AdvancedDiagnosticsWidget> {
     );
   }
 
-  Widget _buildTodaysBestSection(List<ScanResultModel> qualified) {
+  Widget _buildTodaysBestSection(
+    BuildContext context,
+    List<ScanResultModel> qualified,
+  ) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final muted = colors.onSurface.withValues(alpha: 0.65);
+
     final top10 = qualified
         .where((r) {
           final status = r.status?.trim().toUpperCase() ?? '';
-          if (status == 'NO_DATA' || status == 'INSUFFICIENT_DATA')
+          if (status == 'NO_DATA' || status == 'INSUFFICIENT_DATA') {
             return false;
-          final sig = r.signal?.trim().toUpperCase() ?? '';
-          return sig == 'BUY' ||
-              sig == 'STRONG_BUY' ||
-              sig == 'INSTITUTIONAL_BUY';
+          }
+          return ScannerSummaryPanel._signalCategory(r.signal) != 'OTHER';
         })
         .take(10)
         .toList();
+
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: const Color(0xFF0F1424),
+        color: colors.onSurface.withValues(alpha: 0.03),
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFF232D48)),
+        border: Border.all(color: theme.dividerColor),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            'TODAYS BEST QUALIFIED BUY CANDIDATES (TOP 10)',
+          Text(
+            "TODAY'S TOP 10 SIGNALS (ALL)",
             style: TextStyle(
               fontSize: 11,
-              fontWeight: FontWeight.w800,
-              color: Color(0xFF4ADE80),
-              letterSpacing: 0.6,
+              fontWeight: FontWeight.w700,
+              color: muted,
+              letterSpacing: 0.5,
             ),
           ),
           const SizedBox(height: 8),
           if (top10.isEmpty)
-            const Text(
-              'No BUY/STRONG_BUY candidates currently qualified.',
-              style: TextStyle(fontSize: 10, color: Colors.grey),
+            Text(
+              'No qualified signals currently available.',
+              style: TextStyle(fontSize: 11, color: muted),
             )
           else
             Column(
               children: List.generate(top10.length, (idx) {
                 final item = top10[idx];
+                final cat = ScannerSummaryPanel._signalCategory(item.signal);
+                final Color badgeColor = cat == 'BUY'
+                    ? ScannerSummaryPanel._buyColor
+                    : cat == 'SELL'
+                        ? ScannerSummaryPanel._sellColor
+                        : ScannerSummaryPanel._watchColor;
                 return Padding(
                   padding: const EdgeInsets.symmetric(vertical: 3),
                   child: Row(
                     children: [
-                      Container(
-                        width: 20,
-                        alignment: Alignment.center,
+                      SizedBox(
+                        width: 24,
                         child: Text(
                           '#${idx + 1}',
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 10,
-                            fontWeight: FontWeight.w800,
-                            color: Colors.grey,
+                            fontWeight: FontWeight.w700,
+                            color: muted,
                           ),
                         ),
                       ),
-                      const SizedBox(width: 6),
                       Expanded(
                         child: Text(
                           item.symbol,
-                          style: const TextStyle(
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
                             fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                            color: colors.onSurface,
                           ),
                         ),
                       ),
@@ -425,11 +468,7 @@ class _AdvancedDiagnosticsWidgetState extends State<AdvancedDiagnosticsWidget> {
                           vertical: 2,
                         ),
                         decoration: BoxDecoration(
-                          color: item.displaySignal.contains('BUY')
-                              ? Colors.green.withValues(alpha: 0.2)
-                              : (item.displaySignal.contains('SELL')
-                                    ? Colors.red.withValues(alpha: 0.2)
-                                    : Colors.amber.withValues(alpha: 0.2)),
+                          color: badgeColor.withValues(alpha: 0.14),
                           borderRadius: BorderRadius.circular(4),
                         ),
                         child: Text(
@@ -437,11 +476,7 @@ class _AdvancedDiagnosticsWidgetState extends State<AdvancedDiagnosticsWidget> {
                           style: TextStyle(
                             fontSize: 9,
                             fontWeight: FontWeight.bold,
-                            color: item.displaySignal.contains('BUY')
-                                ? Colors.greenAccent
-                                : (item.displaySignal.contains('SELL')
-                                      ? Colors.redAccent
-                                      : Colors.amberAccent),
+                            color: badgeColor,
                           ),
                         ),
                       ),
@@ -455,12 +490,20 @@ class _AdvancedDiagnosticsWidgetState extends State<AdvancedDiagnosticsWidget> {
     );
   }
 
-  Widget _telemetryItem(IconData icon, String text) {
+  Widget _telemetryItem(BuildContext context, IconData icon, String text) {
+    final colors = Theme.of(context).colorScheme;
     return Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(icon, size: 10, color: Colors.blueAccent),
-        const SizedBox(width: 3),
-        Text(text, style: const TextStyle(fontSize: 8, color: Colors.white70)),
+        Icon(icon, size: 12, color: colors.primary),
+        const SizedBox(width: 4),
+        Text(
+          text,
+          style: TextStyle(
+            fontSize: 10,
+            color: colors.onSurface.withValues(alpha: 0.72),
+          ),
+        ),
       ],
     );
   }
