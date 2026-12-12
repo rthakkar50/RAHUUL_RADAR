@@ -260,12 +260,24 @@ class NetworkManager {
     return sanitized;
   }
   static const List<String> localWifiCandidates = [
-    'http://127.0.0.1:8000',
-    'http://localhost:8000',
     'http://192.168.29.57:8000',
     'http://192.168.29.45:8000',
     'http://10.0.2.2:8000',
   ];
+
+  static const List<String> desktopLocalCandidates = [
+    'http://127.0.0.1:8000',
+    'http://localhost:8000',
+  ];
+
+  static bool isValidCandidateUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme) return false;
+    if (!uri.isScheme('http') && !uri.isScheme('https')) return false;
+    return uri.host.trim().isNotEmpty;
+  }
 
   bool isProduction() => _env == 'Production' || kReleaseMode;
 
@@ -545,15 +557,84 @@ class NetworkManager {
     unawaited(startPlatformAwareDiscovery());
   }
 
+  /// Builds ordered development discovery candidates for the current platform.
+  /// Physical mobile targets never include desktop loopback `127.0.0.1`.
+  List<Map<String, String>> buildDevelopmentCandidates({
+    bool? isWeb,
+    TargetPlatform? platform,
+    bool isPhysicalDevice = true,
+  }) {
+    final web = isWeb ?? kIsWeb;
+    final targetPlatform = platform ?? defaultTargetPlatform;
+    final candidates = <Map<String, String>>[];
+
+    if (web) {
+      candidates.add({'url': 'http://localhost:8000', 'source': 'Web Localhost'});
+      if (_userSavedUrl.isNotEmpty) {
+        candidates.add({'url': _userSavedUrl, 'source': 'User Saved URL'});
+      }
+      for (final ip in localWifiCandidates) {
+        candidates.add({'url': ip, 'source': 'Local Wi-Fi'});
+      }
+      candidates.add({'url': defaultRenderUrl, 'source': 'Render Cloud'});
+      return candidates;
+    }
+
+    final isDesktop = targetPlatform == TargetPlatform.macOS ||
+        targetPlatform == TargetPlatform.windows ||
+        targetPlatform == TargetPlatform.linux;
+
+    if (isDesktop) {
+      for (final url in desktopLocalCandidates) {
+        candidates.add({'url': url, 'source': 'Desktop Localhost'});
+      }
+    } else if (targetPlatform == TargetPlatform.android && !isPhysicalDevice) {
+      candidates.add({'url': 'http://10.0.2.2:8000', 'source': 'Android Emulator'});
+    } else if (targetPlatform == TargetPlatform.iOS && !isPhysicalDevice) {
+      candidates.add({'url': 'http://localhost:8000', 'source': 'iOS Simulator'});
+    }
+
+    for (final ip in localWifiCandidates) {
+      if (isPhysicalDevice && ip.contains('10.0.2.2')) continue;
+      candidates.add({'url': ip, 'source': 'Local Backend'});
+    }
+
+    if (_userSavedUrl.isNotEmpty &&
+        !candidates.any((c) => c['url'] == _userSavedUrl)) {
+      candidates.add({'url': _userSavedUrl, 'source': 'User Saved URL'});
+    }
+    if (_lastWorkingUrl.isNotEmpty &&
+        _lastWorkingUrl != _userSavedUrl &&
+        !candidates.any((c) => c['url'] == _lastWorkingUrl)) {
+      candidates.add({'url': _lastWorkingUrl, 'source': 'Last Working Server'});
+    }
+    if (_userTunnelUrl.isNotEmpty) {
+      candidates.add({'url': _userTunnelUrl, 'source': 'User Tunnel'});
+    }
+    candidates.add({'url': defaultRenderUrl, 'source': 'Render Cloud'});
+    return candidates;
+  }
+
   /// Platform-Aware Startup Discovery Sequence (TASK 3 & TASK 9)
-  Future<String> startPlatformAwareDiscovery() async {
+  Future<String> startPlatformAwareDiscovery({
+    http.Client? client,
+    bool? isWeb,
+    TargetPlatform? platform,
+    bool isPhysicalDevice = true,
+    List<int>? retryDelaysMs,
+  }) async {
     _state = NetworkState.discovering;
     _failureReason = 'None';
 
     if (isProduction()) {
       _activeUrl = defaultProductionUrl;
       _discoverySource = 'Production Cloud';
-      final isSuccess = await checkServerHealth(targetUrl: defaultProductionUrl, sourceName: 'Production Cloud');
+      final isSuccess = await checkServerHealth(
+        targetUrl: defaultProductionUrl,
+        sourceName: 'Production Cloud',
+        client: client,
+        retryDelaysMs: retryDelaysMs,
+      );
       if (isSuccess) {
         _state = NetworkState.online;
         await _persistLastWorkingServer(defaultProductionUrl);
@@ -564,47 +645,35 @@ class NetworkManager {
       return defaultProductionUrl;
     }
 
-    final candidates = <Map<String, String>>[];
-
-    if (kIsWeb) {
-      candidates.add({'url': 'http://localhost:8000', 'source': 'Web Localhost'});
-      candidates.add({'url': _userSavedUrl, 'source': 'User Saved URL'});
-      for (final ip in localWifiCandidates) {
-        candidates.add({'url': ip, 'source': 'Local Wi-Fi'});
-      }
-      candidates.add({'url': defaultRenderUrl, 'source': 'Render Cloud'});
-    } else {
-      // Prioritize local candidates so local backend is selected when healthy
-      for (final ip in localWifiCandidates) {
-        candidates.add({'url': ip, 'source': 'Local Backend'});
-      }
-      if (_userSavedUrl.isNotEmpty && !localWifiCandidates.contains(_userSavedUrl)) {
-        candidates.add({'url': _userSavedUrl, 'source': 'User Saved URL'});
-      }
-      if (_lastWorkingUrl.isNotEmpty && _lastWorkingUrl != _userSavedUrl && !localWifiCandidates.contains(_lastWorkingUrl)) {
-        candidates.add({'url': _lastWorkingUrl, 'source': 'Last Working Server'});
-      }
-      if (_userTunnelUrl.isNotEmpty) {
-        candidates.add({'url': _userTunnelUrl, 'source': 'User Tunnel'});
-      }
-      candidates.add({'url': defaultRenderUrl, 'source': 'Render Cloud'});
-    }
+    final candidates = buildDevelopmentCandidates(
+      isWeb: isWeb,
+      platform: platform,
+      isPhysicalDevice: isPhysicalDevice,
+    );
 
     final tested = <String>{};
     for (final c in candidates) {
       final url = c['url']!.trim();
       final source = c['source']!;
 
-      if (url.isEmpty || tested.contains(url)) continue;
+      if (!isValidCandidateUrl(url) || tested.contains(url)) continue;
       tested.add(url);
 
-      final isSuccess = await checkServerHealth(targetUrl: url, sourceName: source);
+      final isSuccess = await checkServerHealth(
+        targetUrl: url,
+        sourceName: source,
+        client: client,
+        retryDelaysMs: retryDelaysMs,
+      );
       if (isSuccess) {
         _activeUrl = url;
         _discoverySource = source;
         await _persistLastWorkingServer(url);
 
-        if (url.contains('192.168') || url.contains('localhost') || url.contains('10.0.2.2')) {
+        if (url.contains('192.168') ||
+            url.contains('localhost') ||
+            url.contains('10.0.2.2') ||
+            url.contains('127.0.0.1')) {
           _state = NetworkState.local;
         } else if (url.contains('loca.lt') || url.contains('ngrok')) {
           _state = NetworkState.tunnel;
@@ -626,20 +695,38 @@ class NetworkManager {
   }
 
   /// Staged Non-Blocking Health Check (TASK 2 & TASK 7)
-  Future<bool> checkServerHealth({String? targetUrl, String sourceName = 'Manual Check'}) async {
+  Future<bool> checkServerHealth({
+    String? targetUrl,
+    String sourceName = 'Manual Check',
+    http.Client? client,
+    List<int>? retryDelaysMs,
+  }) async {
     final checkUrl = targetUrl ?? _activeUrl;
     _state = NetworkState.checking;
 
-    final isRender = checkUrl.contains('onrender.com');
-    final stages = isRender ? [5000, 10000, 15000, 30000] : [5000, 10000, 15000, 30000];
+    final healthUrl = _buildHealthUrl(checkUrl);
+    final uri = Uri.tryParse(healthUrl);
+    if (uri == null ||
+        !uri.hasScheme ||
+        (!uri.isScheme('http') && !uri.isScheme('https')) ||
+        uri.host.trim().isEmpty) {
+      _failureReason = 'Invalid health check URL: $checkUrl';
+      logEvent('WARNING', _failureReason);
+      return false;
+    }
+
+    final stages = retryDelaysMs ?? const [5000, 10000, 15000, 30000];
 
     for (int i = 0; i < stages.length; i++) {
       final timeoutMs = stages[i];
       final sw = Stopwatch()..start();
 
       try {
-        final uri = Uri.parse(_buildHealthUrl(checkUrl));
-        final response = await http.get(uri, headers: defaultHeaders(targetUrl: checkUrl)).timeout(Duration(milliseconds: timeoutMs));
+        final headers = defaultHeaders(targetUrl: checkUrl);
+        final response = await (client != null
+                ? client.get(uri, headers: headers)
+                : http.get(uri, headers: headers))
+            .timeout(Duration(milliseconds: timeoutMs));
 
         sw.stop();
         _httpStatus = response.statusCode;
@@ -669,7 +756,7 @@ class NetworkManager {
         logEvent('WARNING', _failureReason);
       }
 
-      if (i < stages.length - 1) {
+      if (i < stages.length - 1 && retryDelaysMs == null) {
         await Future.delayed(Duration(milliseconds: (i + 1) * 1500));
       }
     }

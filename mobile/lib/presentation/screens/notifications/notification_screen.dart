@@ -1,127 +1,247 @@
 import 'package:flutter/material.dart';
-
-class NotificationItem {
-  final String title;
-  final String message;
-  final String time;
-  final String type; // AI, BUY, SELL, TARGET, SL, BROKER, RISK
-  final Color color;
-
-  const NotificationItem({
-    required this.title,
-    required this.message,
-    required this.time,
-    required this.type,
-    required this.color,
-  });
-}
+import '../../../data/repositories/notification_repository.dart';
 
 class NotificationScreen extends StatefulWidget {
-  const NotificationScreen({super.key});
+  final NotificationRepository? repository;
+
+  const NotificationScreen({super.key, this.repository});
 
   @override
   State<NotificationScreen> createState() => _NotificationScreenState();
 }
 
 class _NotificationScreenState extends State<NotificationScreen> {
-  String _filter = 'ALL';
+  late final NotificationRepository _repository =
+      widget.repository ?? NotificationRepository();
 
-  final List<NotificationItem> _notifications = const [
-    NotificationItem(
-      title: 'Target 1 Reached — DIVISLAB',
-      message:
-          'DIVISLAB hit Target 1 at ₹9,673.00 (+20.78%). AI trailing stop activated.',
-      time: '10 mins ago',
-      type: 'TARGET',
-      color: Colors.greenAccent,
-    ),
-    NotificationItem(
-      title: 'AI High Confidence BUY — TVSMOTOR',
-      message:
-          'AI Engine V2 registered A-Grade BUY Signal on TVSMOTOR (Confidence 93.4%).',
-      time: '25 mins ago',
-      type: 'BUY',
-      color: Colors.cyanAccent,
-    ),
-    NotificationItem(
-      title: 'Paytm Money API Connected',
-      message:
-          'Broker WebSocket feed connected successfully. Zero order latency detected.',
-      time: '1 hour ago',
-      type: 'BROKER',
-      color: Colors.blueAccent,
-    ),
-    NotificationItem(
-      title: 'Risk Engine Circuit Breaker Safe',
-      message:
-          'Live risk limits validated. Portfolio exposure is 0.69% (Limit 1.0%).',
-      time: '2 hours ago',
-      type: 'RISK',
-      color: Colors.purpleAccent,
-    ),
-    NotificationItem(
-      title: 'Stop Loss Alert — DRREDDY',
-      message:
-          'DRREDDY hit trailing Stop Loss at ₹1,249.10. Position closed with controlled loss.',
-      time: '3 hours ago',
-      type: 'SL',
-      color: Colors.redAccent,
-    ),
+  String _filter = 'ALL';
+  List<NotificationItem> _notifications = const [];
+  bool _isLoading = false;
+  bool _isFetching = false;
+  String? _error;
+
+  static const List<String> _filters = [
+    'ALL',
+    'BUY',
+    'SELL',
+    'TARGET',
+    'SL',
+    'RISK',
+    'BROKER',
   ];
 
   @override
+  void initState() {
+    super.initState();
+    _fetchNotifications();
+  }
+
+  Future<void> _fetchNotifications() async {
+    if (_isFetching) return;
+    _isFetching = true;
+
+    setState(() {
+      _isLoading = true;
+      _error = null;
+    });
+
+    try {
+      final items = await _repository.getNotifications();
+      if (!mounted) return;
+      setState(() {
+        _notifications = items;
+        _isLoading = false;
+        _error = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.toString().replaceFirst('Exception: ', '');
+        _isLoading = false;
+      });
+    } finally {
+      _isFetching = false;
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     final filtered = _notifications.where((n) {
       if (_filter == 'ALL') return true;
-      return n.type == _filter;
+      return n.type.toUpperCase() == _filter;
     }).toList();
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0B0E14),
+      backgroundColor: theme.scaffoldBackgroundColor,
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B0E14),
+        backgroundColor: theme.scaffoldBackgroundColor,
         title: const Text(
           'Notification Center',
           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
         ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            tooltip: 'Refresh Notifications',
+            onPressed: _isLoading ? null : _fetchNotifications,
+          ),
+        ],
       ),
       body: Column(
         children: [
-          _buildFilterChips(),
-          Expanded(
-            child: ListView.builder(
-              padding: const EdgeInsets.all(16),
-              itemCount: filtered.length,
-              itemBuilder: (ctx, i) => _buildCard(filtered[i]),
-            ),
-          ),
+          _buildFilterChips(theme),
+          Expanded(child: _buildBody(theme, filtered)),
         ],
       ),
     );
   }
 
-  Widget _buildFilterChips() {
-    final filters = ['ALL', 'BUY', 'SELL', 'TARGET', 'SL', 'RISK', 'BROKER'];
+  Widget _buildBody(ThemeData theme, List<NotificationItem> filtered) {
+    final colors = theme.colorScheme;
+
+    if (_isLoading && _notifications.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    if (_error != null && _notifications.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.cloud_off_outlined, size: 36, color: colors.error),
+              const SizedBox(height: 12),
+              Text(
+                'Notifications Unavailable',
+                style: TextStyle(
+                  color: colors.onSurface,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 15,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _error!,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: colors.onSurface.withValues(alpha: 0.7),
+                  fontSize: 12,
+                ),
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: _isLoading ? null : _fetchNotifications,
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('Retry'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_notifications.isEmpty) {
+      return RefreshIndicator(
+        onRefresh: _fetchNotifications,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: [
+            SizedBox(
+              height: 260,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.notifications_none,
+                      size: 36,
+                      color: colors.onSurface.withValues(alpha: 0.45),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      'No notifications yet.',
+                      style: TextStyle(
+                        color: colors.onSurface,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (filtered.isEmpty) {
+      return RefreshIndicator(
+        onRefresh: _fetchNotifications,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: [
+            SizedBox(
+              height: 260,
+              child: Center(
+                child: Text(
+                  'No $_filter notifications.',
+                  style: TextStyle(
+                    color: colors.onSurface.withValues(alpha: 0.7),
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: _fetchNotifications,
+      child: ListView.builder(
+        padding: const EdgeInsets.all(16),
+        itemCount: filtered.length,
+        itemBuilder: (ctx, i) => _buildCard(theme, filtered[i]),
+      ),
+    );
+  }
+
+  Widget _buildFilterChips(ThemeData theme) {
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final hasItems = _notifications.isNotEmpty;
+
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       child: Row(
-        children: filters.map((f) {
+        children: _filters.map((f) {
           final isSel = _filter == f;
           return Padding(
             padding: const EdgeInsets.only(right: 8.0),
             child: ChoiceChip(
               label: Text(f),
-              selected: isSel,
-              selectedColor: Colors.blueAccent,
-              backgroundColor: const Color(0xFF161B22),
+              selected: hasItems && isSel,
+              selectedColor: colors.primary,
+              backgroundColor: theme.cardColor,
               labelStyle: TextStyle(
-                color: isSel ? Colors.white : Colors.white70,
+                color: !hasItems
+                    ? colors.onSurface.withValues(alpha: 0.35)
+                    : (isSel
+                          ? (isDark ? Colors.black : Colors.white)
+                          : colors.onSurface.withValues(alpha: 0.8)),
                 fontSize: 11,
+                fontWeight: FontWeight.w600,
               ),
-              onSelected: (val) {
-                if (val) setState(() => _filter = f);
-              },
+              onSelected: hasItems
+                  ? (val) {
+                      if (val) setState(() => _filter = f);
+                    }
+                  : null,
             ),
           );
         }).toList(),
@@ -129,14 +249,15 @@ class _NotificationScreenState extends State<NotificationScreen> {
     );
   }
 
-  Widget _buildCard(NotificationItem item) {
+  Widget _buildCard(ThemeData theme, NotificationItem item) {
+    final colors = theme.colorScheme;
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
+        color: theme.cardColor,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: item.color.withValues(alpha: 0.3)),
+        border: Border.all(color: item.color.withValues(alpha: 0.35)),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -164,24 +285,30 @@ class _NotificationScreenState extends State<NotificationScreen> {
                     Expanded(
                       child: Text(
                         item.title,
-                        style: const TextStyle(
-                          color: Colors.white,
+                        style: TextStyle(
+                          color: colors.onSurface,
                           fontWeight: FontWeight.bold,
                           fontSize: 13,
                         ),
                       ),
                     ),
-                    Text(
-                      item.time,
-                      style: const TextStyle(color: Colors.grey, fontSize: 10),
-                    ),
+                    if (item.time != null) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        item.time!,
+                        style: TextStyle(
+                          color: colors.onSurface.withValues(alpha: 0.6),
+                          fontSize: 10,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
                 const SizedBox(height: 4),
                 Text(
                   item.message,
-                  style: const TextStyle(
-                    color: Colors.white70,
+                  style: TextStyle(
+                    color: colors.onSurface.withValues(alpha: 0.78),
                     fontSize: 11,
                     height: 1.3,
                   ),

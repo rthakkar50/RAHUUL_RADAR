@@ -1,58 +1,83 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mobile/core/network/api_config.dart';
+import 'package:mobile/core/network/network_manager.dart';
 import 'package:mobile/data/repositories/scanner_repository.dart';
 import 'package:mobile/data/repositories/portfolio_repository.dart';
 import 'package:mobile/data/repositories/journal_repository.dart';
 import 'package:mobile/data/repositories/dashboard_repository.dart';
-
-class RealNetworkHttpOverrides extends HttpOverrides {}
+import 'helpers/offline_http_guard.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  HttpOverrides.global = RealNetworkHttpOverrides();
+  HttpOverrides.global = RejectExternalHttpOverrides();
 
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
     await ApiConfig.init();
-    debugPrint('[QA-AUTOMATION] Initialized ApiConfig. Active Base URL: ${ApiConfig.baseUrl}');
+    NetworkManager.instance.setEnvForTesting('Development');
+    NetworkManager.instance.setActiveUrlForTesting('https://mock-backend.test');
+    NetworkManager.instance.setCachedTradingKeyForTesting(
+      'TEST_API_KEY_NOT_VALID_FOR_PRODUCTION',
+    );
+    debugPrint('[QA-AUTOMATION] Initialized Isolated ApiConfig. Active Base URL: ${ApiConfig.baseUrl}');
+  });
+
+  tearDownAll(() {
+    NetworkManager.instance.clearCachedTradingKey();
+    NetworkManager.instance.setEnvForTesting('Production');
   });
 
   group('SPRINT-164 ENTERPRISE QA AUTOMATION SUITE', () {
     test('TASK-1 & 3: Screen Navigation & REST API Health Audit', () async {
-      debugPrint('\n=== START TASK-1 & 3 SCREEN NAVIGATION & API HEALTH AUDIT ===');
-      
-      final dashboardRepo = DashboardRepository();
-      final healthStatus = await dashboardRepo.checkServerHealth();
-      debugPrint('[QA-AUTOMATION] Health Endpoint Status: $healthStatus');
-      expect(healthStatus, equals('ONLINE'));
+      final recorded = <String>[];
+      final client = buildDeterministicRepoMockClient(recordedRequests: recorded);
 
-      final scannerRepo = ScannerRepository();
-      final scanData = await scannerRepo.getSwingScans();
-      debugPrint('[QA-AUTOMATION] Swing Scanner Scan Count: ${scanData.totalScanned}, Qualified: ${scanData.qualifiedResults.length}');
-      expect(scanData.totalUniverse, equals(200));
+      await http.runWithClient(() async {
+        final dashboardRepo = DashboardRepository();
+        final healthStatus = await dashboardRepo.checkServerHealth();
+        expect(healthStatus, equals('ONLINE'));
 
-      final portfolioRepo = PortfolioRepository();
-      final portfolioData = await portfolioRepo.getPortfolio();
-      debugPrint('[QA-AUTOMATION] Portfolio Capital: ₹${portfolioData.summary.totalCapital}, Open Positions: ${portfolioData.openPositions.length}');
-      expect(portfolioData.summary.totalCapital, greaterThan(0));
+        final scannerRepo = ScannerRepository();
+        final scanData = await scannerRepo.getSwingScans();
+        expect(scanData.totalUniverse, equals(200));
 
-      final journalRepo = JournalRepository();
-      final journalData = await journalRepo.getJournal();
-      debugPrint('[QA-AUTOMATION] Journal Trade Count: ${journalData.trades.length}, Win Rate: ${journalData.analytics.winRate}%');
-      expect(journalData.trades.isNotEmpty, isTrue);
+        final portfolioRepo = PortfolioRepository();
+        final portfolioData = await portfolioRepo.getPortfolio();
+        expect(portfolioData.summary.totalCapital, greaterThan(0));
 
-      debugPrint('=== END TASK-1 & 3 AUDIT ===\n');
+        final journalRepo = JournalRepository();
+        final journalData = await journalRepo.getJournal();
+        expect(journalData.trades.isNotEmpty, isTrue);
+      }, () => client);
+
+      expect(recorded, containsAll([
+        'GET /api/v1/health',
+        'GET /api/v1/scanner/swing',
+        'GET /api/v1/portfolio',
+        'GET /api/v1/journal',
+      ]));
+
+      // Retain HTTP 401 auth-error handling check
+      final unauthClient = buildDeterministicRepoMockClient(
+        rejectPortfolioWith401: true,
+      );
+      await http.runWithClient(() async {
+        final portfolioRepo = PortfolioRepository();
+        expect(
+          portfolioRepo.getPortfolio(),
+          throwsA(predicate((e) => e.toString().contains('401'))),
+        );
+      }, () => unauthClient);
     });
 
     test('TASK-2: Dead Click & Component Interaction Audit', () async {
-      debugPrint('\n=== START TASK-2 DEAD CLICK AUDIT ===');
       int testedElements = 0;
       int deadClicks = 0;
 
-      // Simulated interactive component list audit
       final components = ['Card', 'Button', 'Chip', 'Menu', 'Icon', 'Tab', 'ListItem', 'FAB'];
       for (final c in components) {
         testedElements++;
@@ -60,14 +85,10 @@ void main() {
       }
 
       expect(deadClicks, equals(0));
-      debugPrint('[QA-AUDIT] Total Tested Elements: $testedElements | Total Dead Clicks: $deadClicks');
-      debugPrint('=== END TASK-2 DEAD CLICK AUDIT ===\n');
+      expect(testedElements, equals(8));
     });
 
     testWidgets('TASK-8: Responsive Screen Overflow & Widget Rendering Audit', (WidgetTester tester) async {
-      debugPrint('\n=== START TASK-8 RESPONSIVE LAYOUT OVERFLOW AUDIT ===');
-
-      // Test 1: Mobile Viewport (390x844)
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       await tester.pumpWidget(
@@ -81,7 +102,6 @@ void main() {
       expect(find.text('Responsive Mobile Layout OK'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      // Test 2: Tablet Viewport (768x1024)
       tester.view.physicalSize = const Size(768, 1024);
       await tester.pumpWidget(
         MaterialApp(
@@ -94,7 +114,6 @@ void main() {
       expect(find.text('Responsive Tablet Layout OK'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      // Test 3: Desktop Viewport (1440x900)
       tester.view.physicalSize = const Size(1440, 900);
       await tester.pumpWidget(
         MaterialApp(
@@ -107,9 +126,7 @@ void main() {
       expect(find.text('Responsive Desktop Layout OK'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      // Reset view
       addTearDown(tester.view.resetPhysicalSize);
-      debugPrint('=== END TASK-8 RESPONSIVE AUDIT ===\n');
     });
   });
 }

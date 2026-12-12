@@ -1,11 +1,57 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../../../data/models/scan_result_model.dart';
 import '../fno/fno_screen.dart';
 
+class StockOhlcvCandle {
+  final DateTime timestamp;
+  final double open;
+  final double high;
+  final double low;
+  final double close;
+  final double? volume;
+
+  const StockOhlcvCandle({
+    required this.timestamp,
+    required this.open,
+    required this.high,
+    required this.low,
+    required this.close,
+    this.volume,
+  });
+
+  bool get isValid {
+    if (!open.isFinite ||
+        !high.isFinite ||
+        !low.isFinite ||
+        !close.isFinite) {
+      return false;
+    }
+    if (open <= 0 || high <= 0 || low <= 0 || close <= 0) return false;
+    if (high < low) return false;
+    if (high < open || high < close) return false;
+    if (low > open || low > close) return false;
+    if (volume != null && (!volume!.isFinite || volume! < 0)) return false;
+    return true;
+  }
+}
+
+typedef StockOhlcvLoader = Future<List<StockOhlcvCandle>> Function(
+  String symbol,
+  String timeframe,
+);
+
 class StockDetailScreen extends StatefulWidget {
   final ScanResultModel result;
+  final StockOhlcvLoader? ohlcvLoader;
+  final List<StockOhlcvCandle>? initialCandles;
 
-  const StockDetailScreen({super.key, required this.result});
+  const StockDetailScreen({
+    super.key,
+    required this.result,
+    this.ohlcvLoader,
+    this.initialCandles,
+  });
 
   @override
   State<StockDetailScreen> createState() => _StockDetailScreenState();
@@ -13,7 +59,7 @@ class StockDetailScreen extends StatefulWidget {
 
 class _StockDetailScreenState extends State<StockDetailScreen> {
   String _selectedTimeframe = 'Daily';
-  final List<String> _timeframes = [
+  final List<String> _timeframes = const [
     '1m',
     '5m',
     '15m',
@@ -22,34 +68,129 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
     'Weekly',
     'Monthly',
   ];
-  bool _isWatchlisted = false;
-  bool _isAlertSet = false;
   String _selectedIndicator = 'EMA + VWAP';
+  List<StockOhlcvCandle> _candles = const [];
+  bool _isLoadingChart = false;
+  String? _chartError;
+  bool _hasInvalidCandles = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialCandles != null) {
+      _applyCandles(widget.initialCandles!);
+    } else if (widget.ohlcvLoader != null) {
+      _loadChartData(_selectedTimeframe);
+    }
+  }
+
+  void _applyCandles(List<StockOhlcvCandle> rawCandles) {
+    final valid = rawCandles.where((c) => c.isValid).toList()
+      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    _candles = valid;
+    _hasInvalidCandles = valid.length != rawCandles.length;
+  }
+
+  Future<void> _loadChartData(String timeframe) async {
+    final loader = widget.ohlcvLoader;
+    if (loader == null) return;
+
+    setState(() {
+      _selectedTimeframe = timeframe;
+      _isLoadingChart = true;
+      _chartError = null;
+    });
+
+    try {
+      final fetched = await loader(widget.result.symbol, timeframe);
+      if (!mounted) return;
+      setState(() {
+        _applyCandles(fetched);
+        _isLoadingChart = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _candles = const [];
+        _hasInvalidCandles = false;
+        _chartError = e.toString();
+        _isLoadingChart = false;
+      });
+    }
+  }
+
+  double? _readFiniteNumber(Map<String, dynamic> map, List<String> keys) {
+    for (final k in keys) {
+      if (!map.containsKey(k)) continue;
+      final raw = map[k];
+      if (raw is num) {
+        final d = raw.toDouble();
+        if (d.isFinite) return d;
+      } else if (raw is String) {
+        final d = double.tryParse(raw.trim());
+        if (d != null && d.isFinite) return d;
+      }
+    }
+    return null;
+  }
+
+  String _formatIndicator(
+    Map<String, dynamic> indicators,
+    List<String> keys, {
+    int decimals = 1,
+    String suffix = '',
+  }) {
+    final val = _readFiniteNumber(indicators, keys);
+    if (val == null) return 'N/A';
+    return '${val.toStringAsFixed(decimals)}$suffix';
+  }
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+
     final result = widget.result;
     final sig = result.signal?.trim().toUpperCase() ?? '';
     final isBuy = sig.contains('BUY');
-    final sigColor = isBuy ? Colors.greenAccent : Colors.redAccent;
+    final isSell = sig.contains('SELL');
+    final sigColor = isBuy
+        ? (isDark ? Colors.greenAccent : Colors.green.shade700)
+        : (isSell
+              ? (isDark ? Colors.redAccent : Colors.red.shade700)
+              : (isDark ? Colors.amberAccent : Colors.orange.shade800));
+    final accentColor = isDark ? Colors.cyanAccent : colors.primary;
     final target3 = result.target3;
 
-    final related = _getRelatedStocks(result.sector, result.symbol);
+    final exchangeLabel = (result.exchange?.trim().isNotEmpty ?? false)
+        ? '${result.exchange!.trim()} • EQ'
+        : 'EQ';
+    final statusUpper = result.status?.trim().toUpperCase() ?? '';
+    final hasTimestamp =
+        result.timestamp.isNotEmpty && result.timestamp != 'UNAVAILABLE';
+    final priceSourceLabel = statusUpper.contains('STALE') ||
+            statusUpper.contains('CACHED')
+        ? 'Cached Price (${result.exchange ?? "NSE"})'
+        : 'Scanner Snapshot Price (${result.exchange ?? "NSE"})';
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0B0E14),
+      backgroundColor: theme.scaffoldBackgroundColor,
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B0E14),
+        backgroundColor: theme.scaffoldBackgroundColor,
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               children: [
-                Text(
-                  result.symbol,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 18,
+                Flexible(
+                  child: Text(
+                    result.symbol,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 18,
+                    ),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -59,13 +200,13 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
                     vertical: 2,
                   ),
                   decoration: BoxDecoration(
-                    color: Colors.cyanAccent.withValues(alpha: 0.2),
+                    color: accentColor.withValues(alpha: 0.16),
                     borderRadius: BorderRadius.circular(4),
                   ),
-                  child: const Text(
-                    'NSE • EQ',
+                  child: Text(
+                    exchangeLabel,
                     style: TextStyle(
-                      color: Colors.cyanAccent,
+                      color: accentColor,
                       fontSize: 10,
                       fontWeight: FontWeight.bold,
                     ),
@@ -75,50 +216,30 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
             ),
             Text(
               '${result.company} • ${result.sector}',
-              style: const TextStyle(fontSize: 11, color: Colors.grey),
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                color: colors.onSurface.withValues(alpha: 0.65),
+              ),
             ),
           ],
         ),
         actions: [
           IconButton(
             icon: Icon(
-              _isWatchlisted ? Icons.star : Icons.star_border,
-              color: Colors.amberAccent,
+              Icons.star_border,
+              color: colors.onSurface.withValues(alpha: 0.35),
             ),
-            onPressed: () {
-              setState(() => _isWatchlisted = !_isWatchlisted);
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    _isWatchlisted
-                        ? '${result.symbol} added to Watchlist'
-                        : '${result.symbol} removed from Watchlist',
-                  ),
-                  duration: const Duration(seconds: 1),
-                ),
-              );
-            },
+            tooltip: 'Watchlist unavailable (read-only)',
+            onPressed: null,
           ),
           IconButton(
             icon: Icon(
-              _isAlertSet
-                  ? Icons.notifications_active
-                  : Icons.notifications_none,
-              color: Colors.cyanAccent,
+              Icons.notifications_none,
+              color: colors.onSurface.withValues(alpha: 0.35),
             ),
-            onPressed: () {
-              setState(() => _isAlertSet = !_isAlertSet);
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    _isAlertSet
-                        ? 'Price Alert set for ${result.symbol}'
-                        : 'Price Alert cancelled',
-                  ),
-                  duration: const Duration(seconds: 1),
-                ),
-              );
-            },
+            tooltip: 'Price alerts unavailable (read-only)',
+            onPressed: null,
           ),
         ],
       ),
@@ -130,67 +251,89 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // Price Header & Change
+                  // Price Header
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'Live CMP (NSE)',
-                            style: TextStyle(color: Colors.grey, fontSize: 11),
-                          ),
-                          const SizedBox(height: 2),
-                          Row(
-                            children: [
-                              Text(
-                                result.price != null
-                                    ? '₹${result.price!.toStringAsFixed(2)}'
-                                    : '--',
-                                style: const TextStyle(
-                                  fontSize: 24,
-                                  fontWeight: FontWeight.bold,
-                                  color: Colors.white,
-                                ),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              priceSourceLabel,
+                              style: TextStyle(
+                                color: colors.onSurface.withValues(alpha: 0.65),
+                                fontSize: 11,
                               ),
-                              const SizedBox(width: 8),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: Colors.greenAccent.withValues(
-                                    alpha: 0.2,
-                                  ),
-                                  borderRadius: BorderRadius.circular(4),
-                                ),
-                                child: const Text(
-                                  '+₹58.40 (+2.42%)',
+                            ),
+                            const SizedBox(height: 2),
+                            Row(
+                              children: [
+                                Text(
+                                  result.price != null
+                                      ? '₹${result.price!.toStringAsFixed(2)}'
+                                      : 'Price Unavailable',
                                   style: TextStyle(
-                                    color: Colors.greenAccent,
+                                    fontSize: 22,
                                     fontWeight: FontWeight.bold,
-                                    fontSize: 11,
+                                    color: colors.onSurface,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: colors.onSurface.withValues(
+                                      alpha: 0.08,
+                                    ),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    'Change: N/A',
+                                    style: TextStyle(
+                                      color: colors.onSurface.withValues(
+                                        alpha: 0.65,
+                                      ),
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            if (hasTimestamp) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                'Snapshot: ${result.timestamp}'
+                                '${result.provider != null ? " • ${result.provider}" : ""}',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  color: colors.onSurface.withValues(
+                                    alpha: 0.6,
                                   ),
                                 ),
                               ),
                             ],
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
+                      const SizedBox(width: 8),
                       Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 10,
                           vertical: 5,
                         ),
                         decoration: BoxDecoration(
-                          color: sigColor.withValues(alpha: 0.15),
+                          color: sigColor.withValues(alpha: 0.14),
                           borderRadius: BorderRadius.circular(6),
                           border: Border.all(color: sigColor),
                         ),
                         child: Text(
-                          '${sig.isNotEmpty ? sig : "--"} (${result.confidence != null ? "${result.confidence!.toStringAsFixed(0)}%" : "--"})',
+                          '${sig.isNotEmpty ? sig : "--"} (${result.confidence != null ? "${result.confidence!.toStringAsFixed(0)}%" : "N/A"})',
                           style: TextStyle(
                             color: sigColor,
                             fontWeight: FontWeight.bold,
@@ -202,43 +345,67 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
                   ),
                   const SizedBox(height: 16),
 
-                  // TradingView Interactive Chart Container
-                  _buildInteractiveChartContainer(),
+                  // Verified OHLCV Chart Container
+                  _buildChartContainer(theme, colors, accentColor, isDark),
                   const SizedBox(height: 16),
 
                   // Technical & AI Metric Cards
-                  _buildTargetGrid(result, sigColor, target3),
+                  _buildTargetGrid(
+                    theme,
+                    colors,
+                    result,
+                    sigColor,
+                    target3,
+                    isDark,
+                  ),
                   const SizedBox(height: 16),
 
                   // AI Analysis & Breakdown
-                  _buildAiAnalysisCard(result),
+                  _buildAiAnalysisCard(theme, colors, result, isDark),
                   const SizedBox(height: 16),
 
-                  // Corporate News & Actions
-                  _buildNewsAndActionsCard(result),
+                  // Corporate News (Explicitly Unavailable)
+                  _buildNewsCard(theme, colors, result),
                   const SizedBox(height: 16),
 
-                  // Smart Related Sector Leaders
-                  _buildRelatedStocksCard(related),
+                  // Sector Peers (Explicitly Unavailable)
+                  _buildRelatedStocksCard(theme, colors, result),
                 ],
               ),
             ),
           ),
 
           // Quick Action Bar
-          _buildQuickActionBar(result),
+          _buildQuickActionBar(theme, colors, accentColor, result),
         ],
       ),
     );
   }
 
-  Widget _buildInteractiveChartContainer() {
+  Widget _buildChartContainer(
+    ThemeData theme,
+    ColorScheme colors,
+    Color accentColor,
+    bool isDark,
+  ) {
+    final hasLoader = widget.ohlcvLoader != null;
+    final hasValidCandles = _candles.isNotEmpty;
+    final indicators = widget.result.indicators;
+
+    final ema9 = _formatIndicator(indicators, const ['ema_9', 'ema9', 'EMA_9']);
+    final ema20 = _formatIndicator(
+      indicators,
+      const ['ema_20', 'ema20', 'EMA_20'],
+    );
+    final vwap = _formatIndicator(indicators, const ['vwap', 'VWAP']);
+    final rsi = _formatIndicator(indicators, const ['rsi', 'rsi_14', 'RSI']);
+
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
+        color: theme.cardColor,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white10),
+        border: Border.all(color: theme.dividerColor),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -246,14 +413,14 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Row(
+              Row(
                 children: [
-                  Icon(Icons.show_chart, color: Colors.cyanAccent, size: 18),
-                  SizedBox(width: 6),
+                  Icon(Icons.show_chart, color: accentColor, size: 18),
+                  const SizedBox(width: 6),
                   Text(
-                    'TradingView Pro Chart',
+                    'OHLCV Price Chart',
                     style: TextStyle(
-                      color: Colors.white,
+                      color: colors.onSurface,
                       fontWeight: FontWeight.bold,
                       fontSize: 13,
                     ),
@@ -262,32 +429,34 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
               ),
               DropdownButton<String>(
                 value: _selectedIndicator,
-                dropdownColor: const Color(0xFF161B22),
+                dropdownColor: theme.cardColor,
                 underline: const SizedBox(),
-                items:
-                    ['EMA + VWAP', 'RSI (14)', 'MACD (12,26)', 'Volume Profile']
-                        .map(
-                          (ind) => DropdownMenuItem(
-                            value: ind,
-                            child: Text(
-                              ind,
-                              style: const TextStyle(
-                                color: Colors.cyanAccent,
-                                fontSize: 11,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
+                items: const ['EMA + VWAP', 'RSI (14)', 'MACD (12,26)', 'None']
+                    .map(
+                      (ind) => DropdownMenuItem(
+                        value: ind,
+                        child: Text(
+                          ind,
+                          style: TextStyle(
+                            color: hasValidCandles
+                                ? accentColor
+                                : colors.onSurface.withValues(alpha: 0.4),
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
                           ),
-                        )
-                        .toList(),
-                onChanged: (v) {
-                  if (v != null) setState(() => _selectedIndicator = v);
-                },
+                        ),
+                      ),
+                    )
+                    .toList(),
+                onChanged: hasValidCandles
+                    ? (v) {
+                        if (v != null) setState(() => _selectedIndicator = v);
+                      }
+                    : null,
               ),
             ],
           ),
           const SizedBox(height: 8),
-          // Timeframe Selector Chips
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(
@@ -299,48 +468,52 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
                     label: Text(
                       tf,
                       style: TextStyle(
-                        color: isSel ? Colors.black : Colors.white70,
+                        color: !hasLoader
+                            ? colors.onSurface.withValues(alpha: 0.35)
+                            : (isSel
+                                  ? (isDark ? Colors.black : Colors.white)
+                                  : colors.onSurface.withValues(alpha: 0.8)),
                         fontSize: 10,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-                    selected: isSel,
-                    selectedColor: Colors.cyanAccent,
-                    backgroundColor: const Color(0xFF0B0E14),
-                    onSelected: (sel) {
-                      if (sel) setState(() => _selectedTimeframe = tf);
-                    },
+                    selected: hasLoader && isSel,
+                    selectedColor: accentColor,
+                    backgroundColor: theme.scaffoldBackgroundColor,
+                    onSelected: hasLoader
+                        ? (sel) {
+                            if (sel) _loadChartData(tf);
+                          }
+                        : null,
                   ),
                 );
               }).toList(),
             ),
           ),
           const SizedBox(height: 12),
-          // Simulated Candlestick Canvas
           Container(
             height: 160,
             width: double.infinity,
             padding: const EdgeInsets.all(8),
             decoration: BoxDecoration(
-              color: const Color(0xFF0B0E14),
+              color: theme.scaffoldBackgroundColor,
               borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: theme.dividerColor),
             ),
-            child: CustomPaint(
-              painter: ChartPainter(
-                indicator: _selectedIndicator,
-                symbol: widget.result.symbol,
-                basePrice: widget.result.price ?? 0.0,
-              ),
-            ),
+            child: _buildChartBody(colors, accentColor, isDark),
           ),
           const SizedBox(height: 8),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            spacing: 12,
+            runSpacing: 4,
             children: [
-              _chartTag('EMA 9: 4,520.0', Colors.cyanAccent),
-              _chartTag('EMA 20: 4,480.0', Colors.blueAccent),
-              _chartTag('VWAP: 4,510.0', Colors.amberAccent),
-              _chartTag('RSI: 64.2 (Bullish)', Colors.greenAccent),
+              _chartTag('EMA 9: $ema9', colors.onSurface.withValues(alpha: 0.8)),
+              _chartTag(
+                'EMA 20: $ema20',
+                colors.onSurface.withValues(alpha: 0.8),
+              ),
+              _chartTag('VWAP: $vwap', colors.onSurface.withValues(alpha: 0.8)),
+              _chartTag('RSI: $rsi', colors.onSurface.withValues(alpha: 0.8)),
             ],
           ),
         ],
@@ -348,32 +521,156 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
     );
   }
 
+  Widget _buildChartBody(ColorScheme colors, Color accentColor, bool isDark) {
+    if (_isLoadingChart) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 22,
+              height: 22,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: accentColor,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Loading $_selectedTimeframe OHLCV...',
+              style: TextStyle(
+                fontSize: 11,
+                color: colors.onSurface.withValues(alpha: 0.7),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (_chartError != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.error_outline, color: colors.error, size: 22),
+              const SizedBox(height: 6),
+              Text(
+                'OHLCV DATA ERROR',
+                style: TextStyle(
+                  color: colors.error,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 12,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Unable to load historical candles.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: colors.onSurface.withValues(alpha: 0.65),
+                  fontSize: 10,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_candles.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.candlestick_chart_outlined,
+                color: colors.onSurface.withValues(alpha: 0.45),
+                size: 24,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'CHART DATA UNAVAILABLE',
+                style: TextStyle(
+                  color: colors.onSurface,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 12,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                _hasInvalidCandles
+                    ? 'Received candle data failed OHLCV integrity validation.'
+                    : 'Historical OHLCV feed is not connected for this view.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: colors.onSurface.withValues(alpha: 0.65),
+                  fontSize: 10,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return CustomPaint(
+      painter: RealOhlcvChartPainter(
+        candles: _candles,
+        indicator: _selectedIndicator,
+        backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+        gridColor: colors.onSurface.withValues(alpha: 0.08),
+        labelColor: colors.onSurface.withValues(alpha: 0.65),
+        bullColor: isDark ? Colors.greenAccent : Colors.green.shade700,
+        bearColor: isDark ? Colors.redAccent : Colors.red.shade700,
+        overlayColor: accentColor,
+      ),
+    );
+  }
+
   Widget _chartTag(String text, Color col) {
     return Text(
       text,
-      style: TextStyle(color: col, fontSize: 9, fontWeight: FontWeight.bold),
+      style: TextStyle(color: col, fontSize: 10, fontWeight: FontWeight.w600),
     );
   }
 
   Widget _buildTargetGrid(
+    ThemeData theme,
+    ColorScheme colors,
     ScanResultModel result,
     Color sigColor,
     double? target3,
+    bool isDark,
   ) {
+    final deliveryStr = _formatIndicator(
+      result.indicators,
+      const ['delivery_pct', 'deliveryPct', 'delivery'],
+      decimals: 1,
+      suffix: '%',
+    );
+    final greenColor = isDark ? Colors.greenAccent : Colors.green.shade700;
+    final redColor = isDark ? Colors.redAccent : Colors.red.shade700;
+    final amberColor = isDark ? Colors.amberAccent : Colors.orange.shade800;
+
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
+        color: theme.cardColor,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: sigColor.withValues(alpha: 0.3)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
+          Text(
             'Trade Plan & Targets',
             style: TextStyle(
-              color: Colors.white,
+              color: colors.onSurface,
               fontWeight: FontWeight.bold,
               fontSize: 14,
             ),
@@ -383,44 +680,49 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               _metricTile(
+                colors,
                 'Entry Price',
                 result.entry != null
                     ? '₹${result.entry!.toStringAsFixed(2)}'
                     : '--',
-                Colors.white,
+                colors.onSurface,
               ),
               _metricTile(
+                colors,
                 'Stop Loss',
                 result.stopLoss != null
                     ? '₹${result.stopLoss!.toStringAsFixed(2)}'
                     : '--',
-                Colors.redAccent,
+                redColor,
               ),
-              _metricTile('Risk Reward', result.riskReward, Colors.amberAccent),
+              _metricTile(colors, 'Risk Reward', result.riskReward, amberColor),
             ],
           ),
-          const Divider(color: Colors.white10, height: 20),
+          Divider(color: theme.dividerColor, height: 20),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               _metricTile(
+                colors,
                 'Target 1 (T1)',
                 result.target1 != null
                     ? '₹${result.target1!.toStringAsFixed(2)}'
                     : '--',
-                Colors.greenAccent,
+                greenColor,
               ),
               _metricTile(
+                colors,
                 'Target 2 (T2)',
                 result.target2 != null
                     ? '₹${result.target2!.toStringAsFixed(2)}'
                     : '--',
-                Colors.greenAccent,
+                greenColor,
               ),
               _metricTile(
+                colors,
                 'Target 3 (T3)',
                 target3 != null ? '₹${target3.toStringAsFixed(2)}' : '--',
-                Colors.lightGreenAccent,
+                greenColor,
               ),
             ],
           ),
@@ -428,14 +730,21 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                'Volume: ${result.volume} • Delivery: 68.4%',
-                style: const TextStyle(color: Colors.white70, fontSize: 11),
+              Flexible(
+                child: Text(
+                  'Volume: ${result.volume} • Delivery: $deliveryStr',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: colors.onSurface.withValues(alpha: 0.75),
+                    fontSize: 11,
+                  ),
+                ),
               ),
+              const SizedBox(width: 8),
               Text(
                 'Trade Grade: ${result.tradeGrade}',
-                style: const TextStyle(
-                  color: Colors.amberAccent,
+                style: TextStyle(
+                  color: amberColor,
                   fontWeight: FontWeight.bold,
                   fontSize: 11,
                 ),
@@ -447,16 +756,27 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
     );
   }
 
-  Widget _metricTile(String label, String val, Color col) {
+  Widget _metricTile(
+    ColorScheme colors,
+    String label,
+    String val,
+    Color valColor,
+  ) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: const TextStyle(color: Colors.grey, fontSize: 10)),
+        Text(
+          label,
+          style: TextStyle(
+            color: colors.onSurface.withValues(alpha: 0.6),
+            fontSize: 10,
+          ),
+        ),
         const SizedBox(height: 2),
         Text(
           val,
           style: TextStyle(
-            color: col,
+            color: valColor,
             fontWeight: FontWeight.bold,
             fontSize: 13,
           ),
@@ -465,24 +785,80 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
     );
   }
 
-  Widget _buildAiAnalysisCard(ScanResultModel result) {
-    final score = result.score ?? 0.0;
-    final conf = result.confidence ?? 0.0;
+  Widget _buildAiAnalysisCard(
+    ThemeData theme,
+    ColorScheme colors,
+    ScanResultModel result,
+    bool isDark,
+  ) {
+    final score = result.score;
+    final conf = result.confidence;
     final sig = result.signal?.trim().toUpperCase() ?? '';
-    final isBuy = sig.contains('BUY');
-    final grade = result.score == null
-        ? '--'
+    final purpleColor = isDark ? Colors.purpleAccent : Colors.purple.shade700;
+    final cyanColor = isDark ? Colors.cyanAccent : colors.primary;
+    final greenColor = isDark ? Colors.greenAccent : Colors.green.shade700;
+
+    final grade = score == null
+        ? 'N/A'
         : (score >= 80 ? 'A+' : (score >= 70 ? 'A' : 'B+'));
-    final winProb = result.confidence == null
-        ? 0
-        : (conf * 0.9).clamp(60.0, 88.0).toInt();
+
+    final breakdownItems = <({String label, double? value, Color color})>[
+      (
+        label: 'Trend Score',
+        value: _readFiniteNumber(result.scores, const ['trend', 'trend_score']),
+        color: greenColor,
+      ),
+      (
+        label: 'Momentum Score',
+        value: _readFiniteNumber(
+          result.scores,
+          const ['momentum', 'momentum_score'],
+        ),
+        color: cyanColor,
+      ),
+      (
+        label: 'Volume Score',
+        value: _readFiniteNumber(
+          result.scores,
+          const ['volume', 'volume_score'],
+        ),
+        color: colors.primary,
+      ),
+      (
+        label: 'Structure Score',
+        value: _readFiniteNumber(
+          result.scores,
+          const ['structure', 'structure_score'],
+        ),
+        color: purpleColor,
+      ),
+      (
+        label: 'Relative Strength',
+        value: _readFiniteNumber(
+          result.scores,
+          const ['relative_strength', 'rs', 'rs_score'],
+        ) ??
+            result.rsScore,
+        color: isDark ? Colors.amberAccent : Colors.orange.shade800,
+      ),
+      (
+        label: 'Risk Score',
+        value: _readFiniteNumber(result.scores, const ['risk', 'risk_score']),
+        color: isDark ? Colors.redAccent : Colors.red.shade700,
+      ),
+    ];
+    final hasAnyBreakdown = breakdownItems.any((e) => e.value != null);
+
+    final reasons = result.whySelected.isNotEmpty
+        ? result.whySelected
+        : result.reasons;
 
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xFF141A28),
+        color: theme.cardColor,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.purpleAccent.withValues(alpha: 0.4)),
+        border: Border.all(color: purpleColor.withValues(alpha: 0.4)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -490,31 +866,36 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Row(
-                children: [
-                  Icon(Icons.psychology, color: Colors.purpleAccent, size: 20),
-                  SizedBox(width: 6),
-                  Text(
-                    'ENTERPRISE AI EXPLAINABILITY ENGINE',
-                    style: TextStyle(
-                      color: Colors.purpleAccent,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 13,
+              Expanded(
+                child: Row(
+                  children: [
+                    Icon(Icons.psychology, color: purpleColor, size: 20),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        'AI EXPLAINABILITY',
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: purpleColor,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                        ),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(
-                  color: Colors.purpleAccent.withValues(alpha: 0.15),
+                  color: purpleColor.withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(6),
-                  border: Border.all(color: Colors.purpleAccent),
+                  border: Border.all(color: purpleColor),
                 ),
                 child: Text(
                   'GRADE $grade',
-                  style: const TextStyle(
-                    color: Colors.purpleAccent,
+                  style: TextStyle(
+                    color: purpleColor,
                     fontWeight: FontWeight.w800,
                     fontSize: 11,
                   ),
@@ -523,131 +904,107 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
             ],
           ),
           const SizedBox(height: 10),
-
-          // TASK-1: Scorecard Header
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               _aiMetricBox(
+                colors,
                 'AI Score',
-                '${score.toStringAsFixed(0)}/100',
-                Colors.cyanAccent,
+                score != null ? '${score.toStringAsFixed(1)}/100' : 'N/A',
+                cyanColor,
               ),
               _aiMetricBox(
+                colors,
                 'Confidence',
-                '${conf.toStringAsFixed(1)}%',
-                Colors.greenAccent,
+                conf != null ? '${conf.toStringAsFixed(1)}%' : 'N/A',
+                greenColor,
               ),
-              _aiMetricBox('Win Prob', '$winProb%', Colors.lightGreenAccent),
               _aiMetricBox(
-                'Loss Prob',
-                '${100 - winProb}%',
-                Colors.orangeAccent,
+                colors,
+                'Trend',
+                result.trend.isNotEmpty ? result.trend : 'N/A',
+                colors.onSurface,
+              ),
+              _aiMetricBox(
+                colors,
+                'Signal',
+                sig.isNotEmpty ? sig : 'N/A',
+                colors.onSurface,
               ),
             ],
           ),
-          const Divider(color: Colors.white10, height: 20),
-
-          // TASK-2: Score Breakdown Bars
-          const Text(
+          Divider(color: theme.dividerColor, height: 20),
+          Text(
             'SCORE BREAKDOWN',
             style: TextStyle(
               fontSize: 10,
               fontWeight: FontWeight.bold,
-              color: Colors.grey,
+              color: colors.onSurface.withValues(alpha: 0.6),
               letterSpacing: 0.5,
             ),
           ),
           const SizedBox(height: 6),
-          _scoreBar('Trend Score', 85, Colors.greenAccent),
-          _scoreBar('Momentum Score', 82, Colors.cyanAccent),
-          _scoreBar('Volume Score', 78, Colors.blueAccent),
-          _scoreBar('Structure Score', 80, Colors.purpleAccent),
-          _scoreBar('Relative Strength', 88, Colors.amberAccent),
-          _scoreBar('Risk Score (Lower Better)', 20, Colors.redAccent),
-
-          const Divider(color: Colors.white10, height: 20),
-
-          // TASK-3: Decision Tree
-          const Text(
-            'DECISION TREE EXECUTION',
-            style: TextStyle(
-              fontSize: 10,
-              fontWeight: FontWeight.bold,
-              color: Colors.grey,
-              letterSpacing: 0.5,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              color: const Color(0xFF0D121F),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Text(
-              '${sig.isNotEmpty ? sig : "--"} ➔ Trend Passed ➔ Momentum Passed ➔ Volume Passed ➔ Risk Passed ➔ Final ${sig.isNotEmpty ? sig : "--"}',
+          if (hasAnyBreakdown)
+            ...breakdownItems.map(
+              (item) => _scoreBar(
+                theme,
+                colors,
+                item.label,
+                item.value,
+                item.color,
+              ),
+            )
+          else
+            Text(
+              'Score breakdown data unavailable.',
               style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.bold,
-                color: isBuy ? Colors.greenAccent : Colors.amberAccent,
+                fontSize: 11,
+                color: colors.onSurface.withValues(alpha: 0.65),
               ),
             ),
-          ),
-
-          const SizedBox(height: 12),
-
-          // TASK-4 & TASK-5: Accept Reasons
-          const Text(
-            'TOP ACCEPTANCE REASONS',
+          Divider(color: theme.dividerColor, height: 20),
+          Text(
+            'SCANNER RATIONALE',
             style: TextStyle(
               fontSize: 10,
               fontWeight: FontWeight.bold,
-              color: Colors.greenAccent,
+              color: greenColor,
               letterSpacing: 0.5,
             ),
           ),
           const SizedBox(height: 4),
-          const Text(
-            '• Multi-timeframe daily & weekly trend alignment (+1.4% above VWAP)',
-            style: TextStyle(fontSize: 11, color: Colors.white70),
-          ),
-          const Text(
-            '• Institutional volume expansion & narrow CPR range breakout',
-            style: TextStyle(fontSize: 11, color: Colors.white70),
-          ),
-          const Text(
-            '• Favorable Risk-Reward ratio matching entry criteria',
-            style: TextStyle(fontSize: 11, color: Colors.white70),
-          ),
-
-          const SizedBox(height: 12),
-
-          // TASK-11: Natural Language Recommendation
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: Colors.purpleAccent.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: Colors.purpleAccent.withValues(alpha: 0.3),
+          if (reasons.isNotEmpty)
+            ...reasons.map(
+              (r) => Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Text(
+                  '• $r',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: colors.onSurface.withValues(alpha: 0.8),
+                  ),
+                ),
               ),
-            ),
-            child: Text(
-              'AI Recommendation: "${result.symbol} qualified because Trend, Momentum, and Volume are aligned while Risk remains below threshold."',
-              style: const TextStyle(
+            )
+          else
+            Text(
+              'No detailed rationale provided in scanner snapshot.',
+              style: TextStyle(
                 fontSize: 11,
-                fontStyle: FontStyle.italic,
-                color: Colors.white,
+                color: colors.onSurface.withValues(alpha: 0.65),
               ),
             ),
-          ),
         ],
       ),
     );
   }
 
-  Widget _aiMetricBox(String label, String val, Color col) {
+  Widget _aiMetricBox(
+    ColorScheme colors,
+    String label,
+    String val,
+    Color col,
+  ) {
     return Column(
       children: [
         Text(
@@ -658,12 +1015,25 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
             color: col,
           ),
         ),
-        Text(label, style: const TextStyle(fontSize: 9, color: Colors.grey)),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 9,
+            color: colors.onSurface.withValues(alpha: 0.6),
+          ),
+        ),
       ],
     );
   }
 
-  Widget _scoreBar(String label, int val, Color col) {
+  Widget _scoreBar(
+    ThemeData theme,
+    ColorScheme colors,
+    String label,
+    double? val,
+    Color col,
+  ) {
+    final normalized = val != null ? (val / 100.0).clamp(0.0, 1.0) : 0.0;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Row(
@@ -672,29 +1042,35 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
             width: 130,
             child: Text(
               label,
-              style: const TextStyle(fontSize: 10, color: Colors.white70),
+              style: TextStyle(
+                fontSize: 10,
+                color: colors.onSurface.withValues(alpha: 0.75),
+              ),
             ),
           ),
           Expanded(
             child: ClipRRect(
               borderRadius: BorderRadius.circular(4),
               child: LinearProgressIndicator(
-                value: val / 100.0,
+                value: normalized,
                 minHeight: 6,
-                backgroundColor: Colors.white10,
+                backgroundColor: theme.dividerColor,
                 valueColor: AlwaysStoppedAnimation<Color>(col),
               ),
             ),
           ),
           const SizedBox(width: 8),
           SizedBox(
-            width: 28,
+            width: 34,
             child: Text(
-              '$val',
+              val != null ? val.toStringAsFixed(0) : 'N/A',
+              textAlign: TextAlign.end,
               style: TextStyle(
                 fontSize: 10,
                 fontWeight: FontWeight.bold,
-                color: col,
+                color: val != null
+                    ? col
+                    : colors.onSurface.withValues(alpha: 0.5),
               ),
             ),
           ),
@@ -703,112 +1079,100 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
     );
   }
 
-  Widget _buildNewsAndActionsCard(ScanResultModel result) {
+  Widget _buildNewsCard(
+    ThemeData theme,
+    ColorScheme colors,
+    ScanResultModel result,
+  ) {
     return Container(
+      width: double.infinity,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
+        color: theme.cardColor,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white10),
+        border: Border.all(color: theme.dividerColor),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
+          Text(
             'Corporate News & Actions',
             style: TextStyle(
-              color: Colors.white,
+              color: colors.onSurface,
               fontWeight: FontWeight.bold,
               fontSize: 14,
             ),
           ),
           const SizedBox(height: 8),
-          const Text(
-            '• Q1 Revenue up +18% YoY; Net profit beats street estimates.',
-            style: TextStyle(color: Colors.white70, fontSize: 11),
-          ),
-          const SizedBox(height: 4),
-          const Text(
-            '• Interim Dividend declared: ₹12.50 per share (Ex-Date: Aug 14).',
-            style: TextStyle(color: Colors.cyanAccent, fontSize: 11),
+          Text(
+            'Corporate news feed unavailable for ${result.symbol}.',
+            style: TextStyle(
+              color: colors.onSurface.withValues(alpha: 0.65),
+              fontSize: 11,
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildRelatedStocksCard(List<Map<String, String>> related) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          'Sector Peers & Related Stocks',
-          style: TextStyle(
-            color: Colors.white,
-            fontWeight: FontWeight.bold,
-            fontSize: 14,
+  Widget _buildRelatedStocksCard(
+    ThemeData theme,
+    ColorScheme colors,
+    ScanResultModel result,
+  ) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: theme.cardColor,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: theme.dividerColor),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Sector Peers & Related Stocks',
+            style: TextStyle(
+              color: colors.onSurface,
+              fontWeight: FontWeight.bold,
+              fontSize: 14,
+            ),
           ),
-        ),
-        const SizedBox(height: 8),
-        SizedBox(
-          height: 70,
-          child: ListView.builder(
-            scrollDirection: Axis.horizontal,
-            itemCount: related.length,
-            itemBuilder: (ctx, i) {
-              final r = related[i];
-              return Container(
-                width: 130,
-                margin: const EdgeInsets.only(right: 8),
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF161B22),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.white10),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      r['symbol']!,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 13,
-                      ),
-                    ),
-                    Text(
-                      r['price']!,
-                      style: const TextStyle(
-                        color: Colors.greenAccent,
-                        fontSize: 11,
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            },
+          const SizedBox(height: 8),
+          Text(
+            'Live sector peer comparison unavailable (${result.sector}).',
+            style: TextStyle(
+              color: colors.onSurface.withValues(alpha: 0.65),
+              fontSize: 11,
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
-  Widget _buildQuickActionBar(ScanResultModel result) {
+  Widget _buildQuickActionBar(
+    ThemeData theme,
+    ColorScheme colors,
+    Color accentColor,
+    ScanResultModel result,
+  ) {
+    final isDark = theme.brightness == Brightness.dark;
     return Container(
       padding: const EdgeInsets.all(12),
-      decoration: const BoxDecoration(
-        color: Color(0xFF161B22),
-        border: Border(top: BorderSide(color: Colors.white10)),
+      decoration: BoxDecoration(
+        color: theme.cardColor,
+        border: Border(top: BorderSide(color: theme.dividerColor)),
       ),
       child: Row(
         children: [
           Expanded(
             child: ElevatedButton.icon(
               style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.cyanAccent,
-                foregroundColor: Colors.black,
+                backgroundColor: accentColor,
+                foregroundColor: isDark ? Colors.black : Colors.white,
                 padding: const EdgeInsets.symmetric(vertical: 12),
               ),
               icon: const Icon(Icons.show_chart, size: 16),
@@ -826,240 +1190,149 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
           ),
           const SizedBox(width: 8),
           IconButton(
-            icon: const Icon(Icons.share, color: Colors.white),
-            onPressed: () {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    'Shared ${result.symbol} trade setup link to clipboard!',
-                  ),
-                ),
-              );
-            },
+            icon: Icon(
+              Icons.share,
+              color: colors.onSurface.withValues(alpha: 0.35),
+            ),
+            tooltip: 'Share unavailable',
+            onPressed: null,
           ),
         ],
       ),
     );
   }
-
-  List<Map<String, String>> _getRelatedStocks(
-    String sector,
-    String currentSym,
-  ) {
-    if (sector.toUpperCase() == 'PHARMA' || currentSym.contains('DIVIS')) {
-      return [
-        {'symbol': 'SUNPHARMA', 'price': '₹1,640.00 (+1.8%)'},
-        {'symbol': 'CIPLA', 'price': '₹1,520.00 (+2.1%)'},
-        {'symbol': 'DRREDDY', 'price': '₹6,840.00 (+1.2%)'},
-      ];
-    } else if (sector.toUpperCase() == 'BANKING' ||
-        currentSym.contains('BANK')) {
-      return [
-        {'symbol': 'HDFCBANK', 'price': '₹1,640.00 (+0.8%)'},
-        {'symbol': 'ICICIBANK', 'price': '₹1,220.00 (+1.4%)'},
-        {'symbol': 'SBIN', 'price': '₹845.00 (+2.6%)'},
-      ];
-    } else {
-      return [
-        {'symbol': 'TCS', 'price': '₹4,250.00 (+1.1%)'},
-        {'symbol': 'INFY', 'price': '₹1,840.00 (+1.5%)'},
-        {'symbol': 'RELIANCE', 'price': '₹2,980.00 (+0.9%)'},
-      ];
-    }
-  }
 }
 
-class ChartPainter extends CustomPainter {
+class RealOhlcvChartPainter extends CustomPainter {
+  final List<StockOhlcvCandle> candles;
   final String indicator;
-  final String symbol;
-  final double basePrice;
+  final Color backgroundColor;
+  final Color gridColor;
+  final Color labelColor;
+  final Color bullColor;
+  final Color bearColor;
+  final Color overlayColor;
 
-  ChartPainter({
+  RealOhlcvChartPainter({
+    required this.candles,
     required this.indicator,
-    this.symbol = 'DEFAULT',
-    this.basePrice = 1000.0,
+    required this.backgroundColor,
+    required this.gridColor,
+    required this.labelColor,
+    required this.bullColor,
+    required this.bearColor,
+    required this.overlayColor,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
-    final bgPaint = Paint()..color = const Color(0xFF0B0E14);
+    final bgPaint = Paint()..color = backgroundColor;
     canvas.drawRect(Rect.fromLTWH(0, 0, size.width, size.height), bgPaint);
 
-    // Draw Price Grid lines & Axis labels
+    final valid = candles.where((c) => c.isValid).toList();
+    if (valid.isEmpty) return;
+
+    final h = size.height - 22;
+    final w = size.width - 48;
+    if (h <= 10 || w <= 10) return;
+
+    double minLow = valid.first.low;
+    double maxHigh = valid.first.high;
+    for (final c in valid) {
+      if (c.low < minLow) minLow = c.low;
+      if (c.high > maxHigh) maxHigh = c.high;
+    }
+    final range = (maxHigh - minLow).abs();
+    final safeRange = range > 0 ? range : math.max(maxHigh * 0.01, 1.0);
+    final topPrice = maxHigh + safeRange * 0.05;
+    final bottomPrice = math.max(0.0, minLow - safeRange * 0.05);
+    final span = math.max(topPrice - bottomPrice, 0.01);
+
+    double priceToY(double p) => h * (1.0 - ((p - bottomPrice) / span));
+
     final gridPaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.06)
+      ..color = gridColor
       ..strokeWidth = 1.0;
     final textPainter = TextPainter(textDirection: TextDirection.ltr);
-
-    final h = size.height - 25; // Save bottom 25px for time axis
-    final w = size.width - 45; // Save right 45px for price axis
 
     for (int i = 0; i <= 4; i++) {
       final y = (h / 4) * i;
       canvas.drawLine(Offset(0, y), Offset(w, y), gridPaint);
-
-      final pxPrice = basePrice * (1.05 - (i * 0.025));
+      final pxPrice = topPrice - ((span / 4) * i);
       textPainter.text = TextSpan(
         text: '₹${pxPrice.toStringAsFixed(0)}',
-        style: const TextStyle(color: Colors.grey, fontSize: 8),
+        style: TextStyle(color: labelColor, fontSize: 8),
       );
       textPainter.layout();
       textPainter.paint(canvas, Offset(w + 4, y - 5));
     }
 
-    // Time Axis Labels
-    final times = ['09:15', '11:00', '12:30', '14:00', '15:30'];
-    for (int t = 0; t < times.length; t++) {
-      final tx = (w / (times.length - 1)) * t;
+    // Time axis from real candle timestamps (first, middle, last)
+    final labelIndices = valid.length == 1
+        ? [0]
+        : valid.length == 2
+        ? [0, 1]
+        : [0, valid.length ~/ 2, valid.length - 1];
+    final stepW = w / valid.length;
+    for (final idx in labelIndices) {
+      final ts = valid[idx].timestamp;
+      final label =
+          '${ts.month.toString().padLeft(2, '0')}/${ts.day.toString().padLeft(2, '0')}';
       textPainter.text = TextSpan(
-        text: times[t],
-        style: const TextStyle(color: Colors.grey, fontSize: 8),
+        text: label,
+        style: TextStyle(color: labelColor, fontSize: 8),
       );
       textPainter.layout();
-      textPainter.paint(canvas, Offset(tx - 10, h + 8));
+      final x = ((idx + 0.5) * stepW - textPainter.width / 2)
+          .clamp(0.0, math.max<double>(0.0, w - textPainter.width))
+          .toDouble();
+      textPainter.paint(canvas, Offset(x, h + 6));
     }
 
-    // Generate unique OHLC sequence using symbol seed
-    final seed = symbol.codeUnits.fold(0, (sum, char) => sum + char);
-    final count = 16;
-    final candleWidth = w / count;
+    final bodyWidth = (stepW * 0.6).clamp(2.0, 10.0);
+    final closePoints = <Offset>[];
 
-    final emaPoints = <Offset>[];
-    final vwapPoints = <Offset>[];
+    for (int i = 0; i < valid.length; i++) {
+      final c = valid[i];
+      final isUp = c.close >= c.open;
+      final col = isUp ? bullColor : bearColor;
+      final paint = Paint()
+        ..color = col
+        ..strokeWidth = 1.4;
 
-    for (int i = 0; i < count; i++) {
-      final randVal = ((seed * (i + 1) * 37) % 100) / 100.0;
-      final isUp = randVal > 0.42;
-      final color = isUp ? Colors.greenAccent : Colors.redAccent;
-      final candlePaint = Paint()
-        ..color = color
-        ..strokeWidth = 1.5;
+      final x = (i + 0.5) * stepW;
+      final highY = priceToY(c.high);
+      final lowY = priceToY(c.low);
+      final openY = priceToY(c.open);
+      final closeY = priceToY(c.close);
 
-      final x = (i + 0.5) * candleWidth;
-      final openY = h * (0.25 + ((seed + i * 13) % 40) / 100.0);
-      final closeY = isUp
-          ? openY - 15 - (randVal * 20)
-          : openY + 15 + (randVal * 20);
-      final highY = (openY < closeY ? openY : closeY) - 8 - (randVal * 10);
-      final lowY = (openY > closeY ? openY : closeY) + 8 + (randVal * 10);
-
-      // Draw Wick
-      canvas.drawLine(Offset(x, highY), Offset(x, lowY), candlePaint);
-
-      // Draw Body
-      final bodyTop = openY < closeY ? openY : closeY;
-      final bodyHeight = (openY - closeY).abs().clamp(3.0, 40.0);
+      canvas.drawLine(Offset(x, highY), Offset(x, lowY), paint);
+      final bodyTop = math.min(openY, closeY);
+      final bodyHeight = math.max((openY - closeY).abs(), 2.0);
       canvas.drawRect(
-        Rect.fromLTWH(x - 3, bodyTop, 6, bodyHeight),
-        candlePaint,
+        Rect.fromLTWH(x - bodyWidth / 2, bodyTop, bodyWidth, bodyHeight),
+        paint,
       );
-
-      // Draw Volume Bar
-      final volHeight = (10 + (randVal * 25));
-      final volPaint = Paint()..color = color.withValues(alpha: 0.3);
-      canvas.drawRect(
-        Rect.fromLTWH(x - 3, h - volHeight, 6, volHeight),
-        volPaint,
-      );
-
-      // Calculate EMA & VWAP points
-      final emaY = (openY + closeY) / 2 + 5;
-      final vwapY = emaY - 8;
-      emaPoints.add(Offset(x, emaY));
-      vwapPoints.add(Offset(x, vwapY));
+      closePoints.add(Offset(x, closeY));
     }
 
-    // Draw EMA Line (Cyan Overlay)
-    if (indicator.contains('EMA') ||
-        indicator.contains('VWAP') ||
-        indicator == 'EMA + VWAP') {
-      final emaPaint = Paint()
-        ..color = Colors.cyanAccent
-        ..strokeWidth = 2.0
-        ..style = PaintingStyle.stroke;
-      final emaPath = Path()..moveTo(emaPoints[0].dx, emaPoints[0].dy);
-      for (int p = 1; p < emaPoints.length; p++) {
-        emaPath.lineTo(emaPoints[p].dx, emaPoints[p].dy);
-      }
-      canvas.drawPath(emaPath, emaPaint);
-
-      // Draw VWAP Line (Amber Overlay)
-      final vwapPaint = Paint()
-        ..color = Colors.amberAccent
+    if (indicator != 'None' && closePoints.length >= 2) {
+      final overlayPaint = Paint()
+        ..color = overlayColor.withValues(alpha: 0.75)
         ..strokeWidth = 1.5
         ..style = PaintingStyle.stroke;
-      final vwapPath = Path()..moveTo(vwapPoints[0].dx, vwapPoints[0].dy);
-      for (int p = 1; p < vwapPoints.length; p++) {
-        vwapPath.lineTo(vwapPoints[p].dx, vwapPoints[p].dy);
+      final path = Path()..moveTo(closePoints[0].dx, closePoints[0].dy);
+      for (int i = 1; i < closePoints.length; i++) {
+        path.lineTo(closePoints[i].dx, closePoints[i].dy);
       }
-      canvas.drawPath(vwapPath, vwapPaint);
+      canvas.drawPath(path, overlayPaint);
     }
-
-    // Draw RSI / MACD indicator subchart if selected
-    if (indicator.contains('RSI')) {
-      final rsiPaint = Paint()
-        ..color = Colors.purpleAccent
-        ..strokeWidth = 1.5
-        ..style = PaintingStyle.stroke;
-      final rsiPath = Path()..moveTo(0, h * 0.7);
-      for (int r = 1; r <= 10; r++) {
-        rsiPath.lineTo((w / 10) * r, h * 0.7 + ((r % 2 == 0) ? -15 : 15));
-      }
-      canvas.drawPath(rsiPath, rsiPaint);
-    } else if (indicator.contains('MACD')) {
-      final macdPaint = Paint()
-        ..color = Colors.greenAccent
-        ..strokeWidth = 1.5
-        ..style = PaintingStyle.stroke;
-      final macdPath = Path()..moveTo(0, h * 0.65);
-      for (int m = 1; m <= 10; m++) {
-        macdPath.lineTo((w / 10) * m, h * 0.65 + ((m % 3 == 0) ? 12 : -12));
-      }
-      canvas.drawPath(macdPath, macdPaint);
-    }
-
-    // Draw Crosshair at active candle (Center-Right)
-    final crossX = w * 0.65;
-    final crossY = h * 0.45;
-    final crossPaint = Paint()
-      ..color = Colors.cyanAccent.withValues(alpha: 0.7)
-      ..strokeWidth = 1.0;
-    canvas.drawLine(Offset(crossX, 0), Offset(crossX, h), crossPaint);
-    canvas.drawLine(Offset(0, crossY), Offset(w, crossY), crossPaint);
-
-    // Crosshair Tooltip Callout Box
-    final boxPaint = Paint()..color = const Color(0xFF161B22);
-    final borderPaint = Paint()
-      ..color = Colors.cyanAccent
-      ..strokeWidth = 1.0
-      ..style = PaintingStyle.stroke;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromLTWH(crossX - 45, crossY - 22, 90, 18),
-        const Radius.circular(4),
-      ),
-      boxPaint,
-    );
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromLTWH(crossX - 45, crossY - 22, 90, 18),
-        const Radius.circular(4),
-      ),
-      borderPaint,
-    );
-
-    textPainter.text = TextSpan(
-      text: 'CMP: ₹${basePrice.toStringAsFixed(1)}',
-      style: const TextStyle(
-        color: Colors.cyanAccent,
-        fontSize: 9,
-        fontWeight: FontWeight.bold,
-      ),
-    );
-    textPainter.layout();
-    textPainter.paint(canvas, Offset(crossX - 40, crossY - 19));
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
+  bool shouldRepaint(covariant RealOhlcvChartPainter oldDelegate) {
+    return oldDelegate.candles != candles ||
+        oldDelegate.indicator != indicator ||
+        oldDelegate.backgroundColor != backgroundColor;
+  }
 }

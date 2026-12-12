@@ -27,6 +27,57 @@ class PaperTradingRepository {
     return http.get(url, headers: headers);
   }
 
+  Future<http.Response> _post(
+    Uri url, {
+    Map<String, String>? headers,
+    Object? body,
+  }) {
+    final c = client;
+    if (c != null) {
+      return c.post(url, headers: headers, body: body);
+    }
+    return http.post(url, headers: headers, body: body);
+  }
+
+  Future<Map<String, dynamic>> closePosition(
+    String posId, {
+    required double exitPrice,
+    String reason = 'MANUAL_EXIT',
+  }) async {
+    final cleanId = posId.trim();
+    if (cleanId.isEmpty) {
+      throw ArgumentError('Position ID is required to close a paper position.');
+    }
+    if (!exitPrice.isFinite || exitPrice <= 0) {
+      throw ArgumentError('A valid positive exit price is required.');
+    }
+    final uri = Uri.parse(
+      '${ApiConfig.baseUrl}/paper-trading/positions/${Uri.encodeComponent(cleanId)}/close',
+    );
+    final response = await _post(
+      uri,
+      headers: {
+        ...ApiConfig.defaultHeaders(),
+        'Content-Type': 'application/json',
+      },
+      body: json.encode({'exit_price': exitPrice, 'reason': reason}),
+    ).timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
+
+    if (response.statusCode == 200) {
+      final decoded = json.decode(response.body);
+      if (decoded is Map<String, dynamic> && decoded['success'] == true) {
+        return decoded;
+      }
+      throw Exception('Paper position close was not confirmed by server.');
+    }
+    if (response.statusCode == 404) {
+      throw Exception('Paper position not found or already closed.');
+    }
+    throw Exception(
+      'Failed to close paper position. Status: ${response.statusCode}',
+    );
+  }
+
   Future<T> _fetchResource<T>(
     String endpoint,
     String resourceName,

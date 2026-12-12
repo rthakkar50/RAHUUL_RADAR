@@ -2,28 +2,50 @@ import 'package:flutter/material.dart';
 import '../../../data/models/fno_model.dart';
 import '../../../data/repositories/fno_repository.dart';
 
+typedef FnoPositionsLoader = Future<List<FnoPositionModel>> Function();
+
 class FnoScreen extends StatefulWidget {
-  const FnoScreen({super.key});
+  final FnoRepository? repository;
+  final FnoPositionsLoader? positionsLoader;
+
+  const FnoScreen({
+    super.key,
+    this.repository,
+    this.positionsLoader,
+  });
 
   @override
   State<FnoScreen> createState() => _FnoScreenState();
 }
 
-class _FnoScreenState extends State<FnoScreen> with SingleTickerProviderStateMixin {
-  final FnoRepository _repository = FnoRepository();
+class _FnoScreenState extends State<FnoScreen>
+    with SingleTickerProviderStateMixin {
+  late final FnoRepository _repository = widget.repository ?? FnoRepository();
   FnoOverviewModel? _data;
+  List<FnoPositionModel> _positions = const [];
   bool _isLoading = false;
+  bool _isPositionsLoading = false;
   String? _error;
+  String? _positionsError;
   String _selectedSymbol = 'NIFTY';
   late TabController _tabController;
 
-  final List<String> _symbols = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'];
+  final List<String> _symbols = const [
+    'NIFTY',
+    'BANKNIFTY',
+    'FINNIFTY',
+    'MIDCPNIFTY',
+    'SENSEX',
+  ];
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 6, vsync: this);
     _fetchFno();
+    if (widget.positionsLoader != null) {
+      _fetchPositions();
+    }
   }
 
   @override
@@ -43,6 +65,7 @@ class _FnoScreenState extends State<FnoScreen> with SingleTickerProviderStateMix
       if (mounted) {
         setState(() {
           _data = data;
+          _error = data.errorMessage;
           _isLoading = false;
         });
       }
@@ -56,13 +79,75 @@ class _FnoScreenState extends State<FnoScreen> with SingleTickerProviderStateMix
     }
   }
 
-  void _showOptionDetail(String title, double strike, double premium, String type, double iv, double delta) {
+  Future<void> _fetchPositions() async {
+    final loader = widget.positionsLoader;
+    if (loader == null) return;
+    setState(() {
+      _isPositionsLoading = true;
+      _positionsError = null;
+    });
+    try {
+      final list = await loader();
+      if (mounted) {
+        setState(() {
+          _positions = list;
+          _isPositionsLoading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _positions = const [];
+          _positionsError = e.toString();
+          _isPositionsLoading = false;
+        });
+      }
+    }
+  }
+
+  String _fmtNum(
+    double? value, {
+    int decimals = 2,
+    String prefix = '',
+    String suffix = '',
+  }) {
+    if (value == null || !value.isFinite) return 'N/A';
+    return '$prefix${value.toStringAsFixed(decimals)}$suffix';
+  }
+
+  bool get _hasVerifiedChain =>
+      _data != null &&
+      _data!.isVerifiedLive &&
+      !_data!.isSynthetic &&
+      _data!.optionChain.isNotEmpty;
+
+  void _showOptionDetail(
+    String title,
+    OptionChainStrikeModel strikeRow,
+    String type,
+  ) {
+    final isCall = type == 'CE';
+    final premium = isCall ? strikeRow.callPrice : strikeRow.putPrice;
+    final oi = isCall ? strikeRow.callOi : strikeRow.putOi;
+    final iv = isCall ? strikeRow.callIv : strikeRow.putIv;
+    final greeks = isCall ? strikeRow.callGreeks : strikeRow.putGreeks;
+    final expiryLabel = _data?.expiryDate ?? 'N/A';
+    final pcrLabel = _fmtNum(_data?.pcr, decimals: 2);
+    final statusBadge = (_data?.isStale ?? false) ? 'STALE' : 'VERIFIED';
+
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF161B22),
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (_) {
+      backgroundColor: Theme.of(context).cardColor,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetCtx) {
+        final theme = Theme.of(sheetCtx);
+        final colors = theme.colorScheme;
+        final isDark = theme.brightness == Brightness.dark;
+        final accent = isDark ? Colors.cyanAccent : colors.primary;
+
         return Padding(
           padding: const EdgeInsets.all(20),
           child: Column(
@@ -72,53 +157,120 @@ class _FnoScreenState extends State<FnoScreen> with SingleTickerProviderStateMix
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('$title ₹${strike.toStringAsFixed(0)} $type', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18)),
-                      const Text('LIVE 🟢 • Expiry: 06-AUG-2026', style: TextStyle(color: Colors.greenAccent, fontSize: 11)),
-                    ],
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '$title ₹${strikeRow.strike.toStringAsFixed(0)} $type',
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: colors.onSurface,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 18,
+                          ),
+                        ),
+                        Text(
+                          '$statusBadge • Expiry: $expiryLabel',
+                          style: TextStyle(
+                            color: (_data?.isStale ?? false)
+                                ? Colors.orangeAccent
+                                : (isDark
+                                      ? Colors.greenAccent
+                                      : Colors.green.shade700),
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                  IconButton(icon: const Icon(Icons.close, color: Colors.grey), onPressed: () => Navigator.pop(context)),
+                  IconButton(
+                    icon: Icon(
+                      Icons.close,
+                      color: colors.onSurface.withValues(alpha: 0.6),
+                    ),
+                    onPressed: () => Navigator.pop(sheetCtx),
+                  ),
                 ],
               ),
-              const Divider(color: Colors.white10),
+              Divider(color: theme.dividerColor),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  _statBox('LTP Premium', '₹${premium.toStringAsFixed(2)}', Colors.cyanAccent),
-                  _statBox('OI Contracts', '4.2M (+14.2%)', Colors.greenAccent),
-                  _statBox('Implied Vol (IV)', '${iv.toStringAsFixed(1)}%', Colors.amberAccent),
+                  _statBox(
+                    colors,
+                    'LTP Premium',
+                    _fmtNum(premium, decimals: 2, prefix: '₹'),
+                    accent,
+                  ),
+                  _statBox(
+                    colors,
+                    'OI Contracts',
+                    _fmtNum(oi, decimals: 0),
+                    isDark ? Colors.greenAccent : Colors.green.shade700,
+                  ),
+                  _statBox(
+                    colors,
+                    'Implied Vol (IV)',
+                    _fmtNum(iv, decimals: 1, suffix: '%'),
+                    isDark ? Colors.amberAccent : Colors.orange.shade800,
+                  ),
                 ],
               ),
               const SizedBox(height: 14),
-              const Text('Option Greeks Suite', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
+              Text(
+                'Option Greeks Suite',
+                style: TextStyle(
+                  color: colors.onSurface,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 13,
+                ),
+              ),
               const SizedBox(height: 8),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  _greekBadge('Delta', delta.toStringAsFixed(2), Colors.cyanAccent),
-                  _greekBadge('Gamma', '0.0028', Colors.purpleAccent),
-                  _greekBadge('Theta', '-12.4', Colors.redAccent),
-                  _greekBadge('Vega', '18.2', Colors.amberAccent),
+                  _greekBadge(
+                    colors,
+                    'Delta',
+                    _fmtNum(greeks.delta, decimals: 2),
+                    accent,
+                  ),
+                  _greekBadge(
+                    colors,
+                    'Gamma',
+                    _fmtNum(greeks.gamma, decimals: 4),
+                    isDark ? Colors.purpleAccent : Colors.purple.shade700,
+                  ),
+                  _greekBadge(
+                    colors,
+                    'Theta',
+                    _fmtNum(greeks.theta, decimals: 1),
+                    isDark ? Colors.redAccent : Colors.red.shade700,
+                  ),
+                  _greekBadge(
+                    colors,
+                    'Vega',
+                    _fmtNum(greeks.vega, decimals: 1),
+                    isDark ? Colors.amberAccent : Colors.orange.shade800,
+                  ),
                 ],
               ),
               const SizedBox(height: 14),
-              const Text('Trade Plan & Targets', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
-              const SizedBox(height: 4),
-              Text('Entry: ₹${premium.toStringAsFixed(1)} • SL: ₹${(premium * 0.75).toStringAsFixed(1)} • T1: ₹${(premium * 1.35).toStringAsFixed(1)} • T2: ₹${(premium * 1.70).toStringAsFixed(1)}', style: const TextStyle(color: Colors.white70, fontSize: 11)),
-              Text('PCR: 1.34 (Bullish) • Expected Move: ±185 pts', style: const TextStyle(color: Colors.greenAccent, fontSize: 11)),
+              Text(
+                'PCR: $pcrLabel',
+                style: TextStyle(
+                  color: colors.onSurface.withValues(alpha: 0.75),
+                  fontSize: 11,
+                ),
+              ),
               const SizedBox(height: 16),
               SizedBox(
                 width: double.infinity,
                 child: ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(backgroundColor: Colors.purpleAccent, foregroundColor: Colors.white),
-                  icon: const Icon(Icons.flash_on, size: 16),
-                  label: const Text('Add to Option Watchlist'),
-                  onPressed: () {
-                    Navigator.pop(context);
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Added $title ₹${strike.toStringAsFixed(0)} $type to Watchlist')));
-                  },
+                  icon: const Icon(Icons.star_border, size: 16),
+                  label: const Text('Option Watchlist Unavailable'),
+                  onPressed: null,
                 ),
               ),
             ],
@@ -128,115 +280,215 @@ class _FnoScreenState extends State<FnoScreen> with SingleTickerProviderStateMix
     );
   }
 
-  void _showStrategyDetail(String strategyName, String idealMarket, String riskReward, double margin) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: const Color(0xFF161B22),
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (_) {
-        return Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(strategyName, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18)),
-                  IconButton(icon: const Icon(Icons.close, color: Colors.grey), onPressed: () => Navigator.pop(context)),
-                ],
-              ),
-              const Divider(color: Colors.white10),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  _statBox('Ideal Market', idealMarket, Colors.cyanAccent),
-                  _statBox('Risk/Reward', riskReward, Colors.greenAccent),
-                  _statBox('Margin Required', '₹${margin.toStringAsFixed(0)}', Colors.amberAccent),
-                ],
-              ),
-              const SizedBox(height: 14),
-              const Text('Strategy Structure & Legs', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
-              const SizedBox(height: 6),
-              const Text('• LEG 1: Buy 1x NIFTY 24,500 CE @ ₹145.00', style: TextStyle(color: Colors.greenAccent, fontSize: 11)),
-              const Text('• LEG 2: Sell 1x NIFTY 24,700 CE @ ₹65.00', style: TextStyle(color: Colors.redAccent, fontSize: 11)),
-              const SizedBox(height: 12),
-              Text('Max Profit: ₹5,500.00 • Max Loss: ₹4,000.00 • Breakeven: 24,580', style: const TextStyle(color: Colors.white, fontSize: 11)),
-              Text('Suitable IV: 12% - 16% • Expiry Proximity: 3-5 Days', style: const TextStyle(color: Colors.white70, fontSize: 10)),
-              const SizedBox(height: 16),
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(backgroundColor: Colors.cyanAccent, foregroundColor: Colors.black),
-                  icon: const Icon(Icons.play_arrow, size: 16),
-                  label: const Text('Execute Strategy Preview'),
-                  onPressed: () {
-                    Navigator.pop(context);
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Simulated $strategyName Order Preview')));
-                  },
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _statBox(String label, String val, Color col) {
+  Widget _statBox(ColorScheme colors, String label, String val, Color col) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: const TextStyle(color: Colors.grey, fontSize: 10)),
+        Text(
+          label,
+          style: TextStyle(
+            color: colors.onSurface.withValues(alpha: 0.6),
+            fontSize: 10,
+          ),
+        ),
         const SizedBox(height: 2),
-        Text(val, style: TextStyle(color: col, fontWeight: FontWeight.bold, fontSize: 12)),
+        Text(
+          val,
+          style: TextStyle(
+            color: col,
+            fontWeight: FontWeight.bold,
+            fontSize: 12,
+          ),
+        ),
       ],
     );
   }
 
-  Widget _greekBadge(String label, String val, Color col) {
+  Widget _greekBadge(
+    ColorScheme colors,
+    String label,
+    String val,
+    Color col,
+  ) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(color: col.withValues(alpha: 0.15), borderRadius: BorderRadius.circular(6)),
+      decoration: BoxDecoration(
+        color: col.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(6),
+      ),
       child: Column(
         children: [
-          Text(label, style: TextStyle(color: col, fontSize: 10, fontWeight: FontWeight.bold)),
-          Text(val, style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold)),
+          Text(
+            label,
+            style: TextStyle(
+              color: col,
+              fontSize: 10,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          Text(
+            val,
+            style: TextStyle(
+              color: colors.onSurface,
+              fontSize: 11,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
         ],
       ),
     );
   }
 
+  Widget _buildUnavailableState({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    bool isError = false,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 36,
+              color: isError
+                  ? colors.error
+                  : colors.onSurface.withValues(alpha: 0.45),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: isError ? colors.error : colors.onSurface,
+                fontWeight: FontWeight.bold,
+                fontSize: 14,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              subtitle,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: colors.onSurface.withValues(alpha: 0.68),
+                fontSize: 12,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildProvenanceBanner() {
+    final data = _data;
+    if (data == null || !data.isVerifiedLive) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isStale = data.isStale;
+    final bannerColor = isStale ? Colors.orange : Colors.green;
+    final parts = <String>[
+      isStale ? 'STALE DATA' : 'VERIFIED OPTION CHAIN',
+      if (data.provider != null) 'Provider: ${data.provider}',
+      if (data.timestamp != null) 'Time: ${data.timestamp}',
+      if (data.expiryDate != null) 'Expiry: ${data.expiryDate}',
+    ];
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: bannerColor.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: bannerColor.withValues(alpha: 0.45)),
+      ),
+      child: Text(
+        parts.join(' • '),
+        style: TextStyle(
+          color: colors.onSurface,
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
+  String _chainUnavailableSubtitle() {
+    if (_error != null && _error!.isNotEmpty) {
+      return _error!;
+    }
+    if (_data?.isSynthetic == true) {
+      return 'Backend option-chain feed is synthetic/unverified and cannot be displayed as live market data.';
+    }
+    return 'No verified live option-chain data available for $_selectedSymbol.';
+  }
+
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final accent = isDark ? Colors.cyanAccent : colors.primary;
+
     return Scaffold(
-      backgroundColor: const Color(0xFF0B0E14),
+      backgroundColor: theme.scaffoldBackgroundColor,
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B0E14),
+        backgroundColor: theme.scaffoldBackgroundColor,
         title: Row(
           children: [
             Container(
               padding: const EdgeInsets.all(6),
               decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [Colors.purpleAccent, Colors.deepPurple],
+                gradient: LinearGradient(
+                  colors: [
+                    isDark ? Colors.purpleAccent : colors.primary,
+                    Colors.deepPurple,
+                  ],
                 ),
                 borderRadius: BorderRadius.circular(8),
               ),
-              child: const Icon(Icons.show_chart, color: Colors.white, size: 18),
+              child: const Icon(
+                Icons.show_chart,
+                color: Colors.white,
+                size: 18,
+              ),
             ),
             const SizedBox(width: 8),
-            const Text('F&O Trading Center', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+            const Flexible(
+              child: Text(
+                'F&O Trading Center',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+              ),
+            ),
           ],
         ),
         actions: [
           DropdownButton<String>(
             value: _selectedSymbol,
-            dropdownColor: const Color(0xFF161B22),
+            dropdownColor: theme.cardColor,
             underline: const SizedBox(),
-            items: _symbols.map((s) => DropdownMenuItem(value: s, child: Text(s, style: const TextStyle(color: Colors.cyanAccent, fontSize: 11, fontWeight: FontWeight.bold)))).toList(),
+            items: _symbols
+                .map(
+                  (s) => DropdownMenuItem(
+                    value: s,
+                    child: Text(
+                      s,
+                      style: TextStyle(
+                        color: accent,
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                )
+                .toList(),
             onChanged: (v) {
               if (v != null) {
                 setState(() => _selectedSymbol = v);
@@ -268,11 +520,7 @@ class _FnoScreenState extends State<FnoScreen> with SingleTickerProviderStateMix
 
   Widget _buildBody() {
     if (_isLoading && _data == null) {
-      return const Center(child: CircularProgressIndicator(color: Colors.purpleAccent));
-    }
-
-    if (_error != null && _data == null) {
-      return Center(child: Text(_error!, style: const TextStyle(color: Colors.redAccent)));
+      return const Center(child: CircularProgressIndicator());
     }
 
     return TabBarView(
@@ -289,206 +537,481 @@ class _FnoScreenState extends State<FnoScreen> with SingleTickerProviderStateMix
   }
 
   Widget _buildOptionScannerTab() {
-    final chain = _data?.optionChain ?? [];
-    if (chain.isEmpty) {
-      return const Center(child: Text('No Option Setups Found', style: TextStyle(color: Colors.grey)));
+    if (!_hasVerifiedChain) {
+      return _buildUnavailableState(
+        icon: Icons.cloud_off_outlined,
+        title: 'OPTION CHAIN UNAVAILABLE',
+        subtitle: _chainUnavailableSubtitle(),
+        isError: _error != null,
+      );
     }
 
-    return ListView.builder(
-      padding: const EdgeInsets.all(16),
-      itemCount: chain.length,
-      itemBuilder: (ctx, i) {
-        final item = chain[i];
-        return Card(
-          color: const Color(0xFF161B22),
-          margin: const EdgeInsets.only(bottom: 12),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14), side: const BorderSide(color: Colors.purpleAccent, width: 1)),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(14),
-            onTap: () => _showOptionDetail(_selectedSymbol, item.strike, item.callPrice, 'CE', item.callIv, item.callGreeks.delta),
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text('$_selectedSymbol ₹${item.strike.toStringAsFixed(0)} CE', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(color: Colors.greenAccent.withValues(alpha: 0.2), borderRadius: BorderRadius.circular(4)),
-                        child: Text(item.buildupType, style: const TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 11)),
-                      ),
-                    ],
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final chain = _data!.optionChain;
+
+    return Column(
+      children: [
+        _buildProvenanceBanner(),
+        Expanded(
+          child: ListView.builder(
+            padding: const EdgeInsets.all(16),
+            itemCount: chain.length,
+            itemBuilder: (ctx, i) {
+              final item = chain[i];
+              return Card(
+                color: theme.cardColor,
+                margin: const EdgeInsets.only(bottom: 12),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(
+                    color: (isDark ? Colors.purpleAccent : colors.primary)
+                        .withValues(alpha: 0.6),
+                    width: 1,
                   ),
-                  const SizedBox(height: 8),
-                  Text('Premium LTP: ₹${item.callPrice.toStringAsFixed(2)} • IV: ${item.callIv.toStringAsFixed(1)}% • Delta: ${item.callGreeks.delta.toStringAsFixed(2)}', style: const TextStyle(color: Colors.cyanAccent, fontSize: 12)),
-                  Text('OI: ${item.callOi} (Contracts) • Scalp R:R: 1:3.0', style: const TextStyle(color: Colors.white70, fontSize: 11)),
-                ],
-              ),
-            ),
+                ),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: () => _showOptionDetail(_selectedSymbol, item, 'CE'),
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              '$_selectedSymbol ₹${item.strike.toStringAsFixed(0)} CE',
+                              style: TextStyle(
+                                color: colors.onSurface,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 16,
+                              ),
+                            ),
+                            if (item.buildupType != null)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.green.withValues(alpha: 0.16),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  item.buildupType!,
+                                  style: TextStyle(
+                                    color: isDark
+                                        ? Colors.greenAccent
+                                        : Colors.green.shade700,
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Premium LTP: ${_fmtNum(item.callPrice, decimals: 2, prefix: '₹')} • IV: ${_fmtNum(item.callIv, decimals: 1, suffix: '%')} • Delta: ${_fmtNum(item.callGreeks.delta, decimals: 2)}',
+                          style: TextStyle(
+                            color: isDark ? Colors.cyanAccent : colors.primary,
+                            fontSize: 12,
+                          ),
+                        ),
+                        Text(
+                          'OI: ${_fmtNum(item.callOi, decimals: 0)} (Contracts)',
+                          style: TextStyle(
+                            color: colors.onSurface.withValues(alpha: 0.72),
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
-        );
-      },
+        ),
+      ],
     );
   }
 
   Widget _buildOptionChainTab() {
-    final chain = _data?.optionChain ?? [];
-    if (chain.isEmpty) return const Center(child: Text('No Option Chain Data', style: TextStyle(color: Colors.grey)));
+    if (!_hasVerifiedChain) {
+      return _buildUnavailableState(
+        icon: Icons.table_chart_outlined,
+        title: 'OPTION CHAIN UNAVAILABLE',
+        subtitle: _chainUnavailableSubtitle(),
+        isError: _error != null,
+      );
+    }
 
-    return SingleChildScrollView(
-      scrollDirection: Axis.vertical,
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: DataTable(
-          headingRowColor: WidgetStateProperty.all(const Color(0xFF161B22)),
-          columns: const [
-            DataColumn(label: Text('Call OI', style: TextStyle(color: Colors.greenAccent, fontSize: 11))),
-            DataColumn(label: Text('Call LTP', style: TextStyle(color: Colors.greenAccent, fontSize: 11))),
-            DataColumn(label: Text('Strike', style: TextStyle(color: Colors.cyanAccent, fontSize: 11, fontWeight: FontWeight.bold))),
-            DataColumn(label: Text('Put LTP', style: TextStyle(color: Colors.redAccent, fontSize: 11))),
-            DataColumn(label: Text('Put OI', style: TextStyle(color: Colors.redAccent, fontSize: 11))),
-          ],
-          rows: chain.map((row) {
-            return DataRow(
-              cells: [
-                DataCell(Text(row.callOi.toString(), style: const TextStyle(color: Colors.white70, fontSize: 11))),
-                DataCell(Text('₹${row.callPrice}', style: const TextStyle(color: Colors.greenAccent, fontSize: 11))),
-                DataCell(
-                  InkWell(
-                    onTap: () => _showOptionDetail(_selectedSymbol, row.strike, row.callPrice, 'CE', 14.5, 0.50),
-                    child: Text('₹${row.strike}', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12)),
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final chain = _data!.optionChain;
+    final green = isDark ? Colors.greenAccent : Colors.green.shade700;
+    final red = isDark ? Colors.redAccent : Colors.red.shade700;
+    final accent = isDark ? Colors.cyanAccent : colors.primary;
+
+    return Column(
+      children: [
+        _buildProvenanceBanner(),
+        Expanded(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.vertical,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: DataTable(
+                headingRowColor: WidgetStateProperty.all(theme.cardColor),
+                columns: [
+                  DataColumn(
+                    label: Text(
+                      'Call OI',
+                      style: TextStyle(color: green, fontSize: 11),
+                    ),
                   ),
-                ),
-                DataCell(Text('₹${row.putPrice}', style: const TextStyle(color: Colors.redAccent, fontSize: 11))),
-                DataCell(Text(row.putOi.toString(), style: const TextStyle(color: Colors.white70, fontSize: 11))),
-              ],
-            );
-          }).toList(),
+                  DataColumn(
+                    label: Text(
+                      'Call LTP',
+                      style: TextStyle(color: green, fontSize: 11),
+                    ),
+                  ),
+                  DataColumn(
+                    label: Text(
+                      'Strike',
+                      style: TextStyle(
+                        color: accent,
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  DataColumn(
+                    label: Text(
+                      'Put LTP',
+                      style: TextStyle(color: red, fontSize: 11),
+                    ),
+                  ),
+                  DataColumn(
+                    label: Text(
+                      'Put OI',
+                      style: TextStyle(color: red, fontSize: 11),
+                    ),
+                  ),
+                ],
+                rows: chain.map((row) {
+                  return DataRow(
+                    cells: [
+                      DataCell(
+                        Text(
+                          _fmtNum(row.callOi, decimals: 0),
+                          style: TextStyle(
+                            color: colors.onSurface.withValues(alpha: 0.75),
+                            fontSize: 11,
+                          ),
+                        ),
+                      ),
+                      DataCell(
+                        Text(
+                          _fmtNum(row.callPrice, decimals: 2, prefix: '₹'),
+                          style: TextStyle(color: green, fontSize: 11),
+                        ),
+                      ),
+                      DataCell(
+                        InkWell(
+                          onTap: () =>
+                              _showOptionDetail(_selectedSymbol, row, 'CE'),
+                          child: Text(
+                            '₹${row.strike.toStringAsFixed(0)}',
+                            style: TextStyle(
+                              color: colors.onSurface,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                      ),
+                      DataCell(
+                        Text(
+                          _fmtNum(row.putPrice, decimals: 2, prefix: '₹'),
+                          style: TextStyle(color: red, fontSize: 11),
+                        ),
+                      ),
+                      DataCell(
+                        Text(
+                          _fmtNum(row.putOi, decimals: 0),
+                          style: TextStyle(
+                            color: colors.onSurface.withValues(alpha: 0.75),
+                            fontSize: 11,
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                }).toList(),
+              ),
+            ),
+          ),
         ),
-      ),
+      ],
     );
   }
 
   Widget _buildGreeksTab() {
-    final chain = _data?.optionChain ?? [];
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: DataTable(
-        columns: const [
-          DataColumn(label: Text('Strike', style: TextStyle(color: Colors.cyanAccent, fontSize: 11, fontWeight: FontWeight.bold))),
-          DataColumn(label: Text('Call Delta', style: TextStyle(color: Colors.greenAccent, fontSize: 11))),
-          DataColumn(label: Text('Call Gamma', style: TextStyle(color: Colors.purpleAccent, fontSize: 11))),
-          DataColumn(label: Text('Call Theta', style: TextStyle(color: Colors.redAccent, fontSize: 11))),
-          DataColumn(label: Text('Call Vega', style: TextStyle(color: Colors.amberAccent, fontSize: 11))),
-          DataColumn(label: Text('Put Delta', style: TextStyle(color: Colors.redAccent, fontSize: 11))),
-          DataColumn(label: Text('IV %', style: TextStyle(color: Colors.white, fontSize: 11))),
-        ],
-        rows: chain.map((row) {
-          return DataRow(cells: [
-            DataCell(Text('₹${row.strike}', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 11))),
-            DataCell(Text(row.callGreeks.delta.toStringAsFixed(2), style: const TextStyle(color: Colors.white70, fontSize: 11))),
-            DataCell(Text(row.callGreeks.gamma.toStringAsFixed(4), style: const TextStyle(color: Colors.purpleAccent, fontSize: 11))),
-            DataCell(Text(row.callGreeks.theta.toStringAsFixed(1), style: const TextStyle(color: Colors.redAccent, fontSize: 11))),
-            DataCell(Text(row.callGreeks.vega.toStringAsFixed(1), style: const TextStyle(color: Colors.amberAccent, fontSize: 11))),
-            DataCell(Text(row.putGreeks.delta.toStringAsFixed(2), style: const TextStyle(color: Colors.white70, fontSize: 11))),
-            DataCell(Text('${row.callIv}%', style: const TextStyle(color: Colors.cyanAccent, fontSize: 11))),
-          ]);
-        }).toList(),
-      ),
+    if (!_hasVerifiedChain) {
+      return _buildUnavailableState(
+        icon: Icons.analytics_outlined,
+        title: 'OPTION CHAIN UNAVAILABLE',
+        subtitle: _chainUnavailableSubtitle(),
+        isError: _error != null,
+      );
+    }
+
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final chain = _data!.optionChain;
+    final accent = isDark ? Colors.cyanAccent : colors.primary;
+
+    return Column(
+      children: [
+        _buildProvenanceBanner(),
+        Expanded(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: DataTable(
+              columns: [
+                DataColumn(
+                  label: Text(
+                    'Strike',
+                    style: TextStyle(
+                      color: accent,
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+                const DataColumn(
+                  label: Text('Call Delta', style: TextStyle(fontSize: 11)),
+                ),
+                const DataColumn(
+                  label: Text('Call Gamma', style: TextStyle(fontSize: 11)),
+                ),
+                const DataColumn(
+                  label: Text('Call Theta', style: TextStyle(fontSize: 11)),
+                ),
+                const DataColumn(
+                  label: Text('Call Vega', style: TextStyle(fontSize: 11)),
+                ),
+                const DataColumn(
+                  label: Text('Put Delta', style: TextStyle(fontSize: 11)),
+                ),
+                const DataColumn(
+                  label: Text('IV %', style: TextStyle(fontSize: 11)),
+                ),
+              ],
+              rows: chain.map((row) {
+                return DataRow(
+                  cells: [
+                    DataCell(
+                      Text(
+                        '₹${row.strike.toStringAsFixed(0)}',
+                        style: TextStyle(
+                          color: colors.onSurface,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ),
+                    DataCell(
+                      Text(
+                        _fmtNum(row.callGreeks.delta, decimals: 2),
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                    DataCell(
+                      Text(
+                        _fmtNum(row.callGreeks.gamma, decimals: 4),
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                    DataCell(
+                      Text(
+                        _fmtNum(row.callGreeks.theta, decimals: 1),
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                    DataCell(
+                      Text(
+                        _fmtNum(row.callGreeks.vega, decimals: 1),
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                    DataCell(
+                      Text(
+                        _fmtNum(row.putGreeks.delta, decimals: 2),
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                    DataCell(
+                      Text(
+                        _fmtNum(row.callIv, decimals: 1, suffix: '%'),
+                        style: TextStyle(color: accent, fontSize: 11),
+                      ),
+                    ),
+                  ],
+                );
+              }).toList(),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
   Widget _buildStrategyBuilderTab() {
-    final strategies = [
-      {'name': 'Bull Call Spread', 'market': 'BULLISH', 'rr': '1:2.5', 'margin': 42500.0},
-      {'name': 'Iron Condor', 'market': 'RANGEBOUND', 'rr': '1:1.8', 'margin': 68000.0},
-      {'name': 'Short Straddle', 'market': 'LOW VOLATILITY', 'rr': '1:1.5', 'margin': 125000.0},
-      {'name': 'Long Butterfly', 'market': 'NEUTRAL', 'rr': '1:3.2', 'margin': 34000.0},
-    ];
-    return ListView.builder(
-      padding: const EdgeInsets.all(16),
-      itemCount: strategies.length,
-      itemBuilder: (ctx, i) {
-        final item = strategies[i];
-        return Card(
-          color: const Color(0xFF161B22),
-          margin: const EdgeInsets.only(bottom: 12),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14), side: const BorderSide(color: Colors.cyanAccent, width: 1)),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(14),
-            onTap: () => _showStrategyDetail(item['name'] as String, item['market'] as String, item['rr'] as String, item['margin'] as double),
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(item['name'] as String, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
-                      Text('Margin: ₹${(item['margin'] as double).toStringAsFixed(0)}', style: const TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 12)),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text('Ideal Market: ${item['market']} • Risk/Reward: ${item['rr']}', style: const TextStyle(color: Colors.greenAccent, fontSize: 11)),
-                  const SizedBox(height: 4),
-                  const Text('Tap to view profit diagram, breakeven points & live execution parameters.', style: TextStyle(color: Colors.white70, fontSize: 10, fontStyle: FontStyle.italic)),
-                ],
-              ),
-            ),
-          ),
-        );
-      },
+    return _buildUnavailableState(
+      icon: Icons.layers_outlined,
+      title: 'STRATEGY DATA UNAVAILABLE',
+      subtitle:
+          'No verified live F&O strategy engine is connected. Static strategy templates and simulated previews are disabled.',
     );
   }
 
   Widget _buildOiAnalyticsTab() {
-    final pcrVal = _data?.pcr ?? 1.34;
-    final maxPainVal = _data?.maxPain ?? 24400.0;
-    final spotVal = _data?.spotPrice ?? 24500.0;
-    final regime = pcrVal >= 1.2 ? 'BULLISH ACCUMULATION' : (pcrVal <= 0.8 ? 'BEARISH DISTRIBUTION' : 'NEUTRAL RANGE');
-    final regColor = pcrVal >= 1.2 ? Colors.greenAccent : (pcrVal <= 0.8 ? Colors.redAccent : Colors.amberAccent);
+    if (!_hasVerifiedChain) {
+      return _buildUnavailableState(
+        icon: Icons.bar_chart_outlined,
+        title: 'OPTION CHAIN UNAVAILABLE',
+        subtitle: _chainUnavailableSubtitle(),
+        isError: _error != null,
+      );
+    }
 
-    return Padding(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final pcrVal = _data!.pcr;
+    final maxPainVal = _data!.maxPain;
+    final spotVal = _data!.spotPrice;
+    final regime = pcrVal == null
+        ? 'N/A'
+        : (pcrVal >= 1.2
+              ? 'BULLISH ACCUMULATION'
+              : (pcrVal <= 0.8 ? 'BEARISH DISTRIBUTION' : 'NEUTRAL RANGE'));
+    final regColor = pcrVal == null
+        ? colors.onSurface.withValues(alpha: 0.65)
+        : (pcrVal >= 1.2
+              ? (isDark ? Colors.greenAccent : Colors.green.shade700)
+              : (pcrVal <= 0.8
+                    ? (isDark ? Colors.redAccent : Colors.red.shade700)
+                    : (isDark ? Colors.amberAccent : Colors.orange.shade800)));
+
+    return Column(
+      children: [
+        _buildProvenanceBanner(),
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: Container(
+            width: double.infinity,
             padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(color: const Color(0xFF161B22), borderRadius: BorderRadius.circular(14), border: Border.all(color: Colors.purpleAccent.withValues(alpha: 0.3))),
+            decoration: BoxDecoration(
+              color: theme.cardColor,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: theme.dividerColor),
+            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('Open Interest (OI) Market Regime — $_selectedSymbol', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15)),
-                const SizedBox(height: 6),
-                Text('Put-Call Ratio (PCR): ${pcrVal.toStringAsFixed(2)} ($regime)', style: TextStyle(color: regColor, fontWeight: FontWeight.bold, fontSize: 12)),
-                Text('Spot CMP: ₹${spotVal.toStringAsFixed(2)} • Max Pain Strike: ₹${maxPainVal.toStringAsFixed(0)}', style: const TextStyle(color: Colors.cyanAccent, fontSize: 11)),
-                Text('Major Support: ₹${(maxPainVal - 200).toStringAsFixed(0)} (PE OI: 8.4M) • Major Resistance: ₹${(maxPainVal + 200).toStringAsFixed(0)} (CE OI: 6.2M)', style: const TextStyle(color: Colors.white70, fontSize: 11)),
+                Text(
+                  'Open Interest (OI) Market Regime — $_selectedSymbol',
+                  style: TextStyle(
+                    color: colors.onSurface,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 15,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Put-Call Ratio (PCR): ${_fmtNum(pcrVal, decimals: 2)} ($regime)',
+                  style: TextStyle(
+                    color: regColor,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Spot CMP: ${_fmtNum(spotVal, decimals: 2, prefix: '₹')} • Max Pain Strike: ${_fmtNum(maxPainVal, decimals: 0, prefix: '₹')}',
+                  style: TextStyle(
+                    color: isDark ? Colors.cyanAccent : colors.primary,
+                    fontSize: 12,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Expiry: ${_data!.expiryDate ?? "N/A"}',
+                  style: TextStyle(
+                    color: colors.onSurface.withValues(alpha: 0.72),
+                    fontSize: 11,
+                  ),
+                ),
               ],
             ),
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
   Widget _buildPositionsTab() {
-    final posSymbol = '$_selectedSymbol ${( _data?.maxPain ?? 24500.0).toStringAsFixed(0)} CE';
-    final currentLtp = _data?.spotPrice != null ? (_data!.spotPrice * 0.006) : 177.50;
-    final avgPrice = currentLtp * 0.82;
-    final pnl = (currentLtp - avgPrice) * 100;
-    final pnlPct = ((currentLtp - avgPrice) / avgPrice) * 100;
+    if (_isPositionsLoading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_positionsError != null) {
+      return _buildUnavailableState(
+        icon: Icons.error_outline,
+        title: 'F&O POSITIONS ERROR',
+        subtitle: _positionsError!,
+        isError: true,
+      );
+    }
+    if (_positions.isEmpty) {
+      return _buildUnavailableState(
+        icon: Icons.account_balance_wallet_outlined,
+        title: 'NO VERIFIED F&O POSITIONS / DATA UNAVAILABLE',
+        subtitle:
+            'No verified live or paper F&O positions source is connected.',
+      );
+    }
 
-    return ListView(
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+
+    return ListView.builder(
       padding: const EdgeInsets.all(16),
-      children: [
-        Card(
-          color: const Color(0xFF161B22),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14), side: BorderSide(color: pnl >= 0 ? Colors.greenAccent : Colors.redAccent, width: 1)),
+      itemCount: _positions.length,
+      itemBuilder: (ctx, i) {
+        final pos = _positions[i];
+        final pnl = pos.pnl;
+        final pnlColor = pnl == null
+            ? colors.onSurface.withValues(alpha: 0.65)
+            : (pnl >= 0
+                  ? (isDark ? Colors.greenAccent : Colors.green.shade700)
+                  : (isDark ? Colors.redAccent : Colors.red.shade700));
+        return Card(
+          color: theme.cardColor,
+          margin: const EdgeInsets.only(bottom: 12),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: theme.dividerColor),
+          ),
           child: Padding(
             padding: const EdgeInsets.all(14),
             child: Column(
@@ -497,30 +1020,83 @@ class _FnoScreenState extends State<FnoScreen> with SingleTickerProviderStateMix
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(posSymbol, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15)),
-                    Text('${pnl >= 0 ? '+' : ''}₹${pnl.toStringAsFixed(2)} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toStringAsFixed(1)}%)', style: TextStyle(color: pnl >= 0 ? Colors.greenAccent : Colors.redAccent, fontWeight: FontWeight.bold, fontSize: 14)),
+                    Flexible(
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: (pos.isPaper ? Colors.amber : Colors.green)
+                                  .withValues(alpha: 0.16),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text(
+                              pos.isPaper ? 'PAPER' : 'LIVE',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                color: pos.isPaper
+                                    ? Colors.amber.shade700
+                                    : Colors.green.shade700,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              pos.symbol,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: colors.onSurface,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 15,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Text(
+                      pnl != null
+                          ? '${pnl >= 0 ? '+' : ''}₹${pnl.toStringAsFixed(2)}'
+                          : 'P&L: N/A',
+                      style: TextStyle(
+                        color: pnlColor,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 14,
+                      ),
+                    ),
                   ],
                 ),
                 const SizedBox(height: 8),
-                Text('Qty: 100 • Avg Price: ₹${avgPrice.toStringAsFixed(2)} • LTP: ₹${currentLtp.toStringAsFixed(2)}', style: const TextStyle(color: Colors.white70, fontSize: 11)),
+                Text(
+                  'Qty: ${pos.quantity} • Avg Price: ${_fmtNum(pos.avgPrice, decimals: 2, prefix: '₹')} • LTP: ${_fmtNum(pos.ltp, decimals: 2, prefix: '₹')}',
+                  style: TextStyle(
+                    color: colors.onSurface.withValues(alpha: 0.72),
+                    fontSize: 11,
+                  ),
+                ),
                 const SizedBox(height: 10),
-                Row(
+                const Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
                     OutlinedButton(
-                      style: OutlinedButton.styleFrom(foregroundColor: Colors.redAccent, side: const BorderSide(color: Colors.redAccent)),
-                      onPressed: () {
-                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Position Exit Request Submitted for $posSymbol')));
-                      },
-                      child: const Text('Exit Position', style: TextStyle(fontSize: 11)),
+                      onPressed: null,
+                      child: Text(
+                        'Exit Position Unavailable',
+                        style: TextStyle(fontSize: 11),
+                      ),
                     ),
                   ],
                 ),
               ],
             ),
           ),
-        ),
-      ],
+        );
+      },
     );
   }
 }

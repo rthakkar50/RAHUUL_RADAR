@@ -8,6 +8,7 @@ import '../auth/login_screen.dart';
 class UserProfileScreen extends StatefulWidget {
   final TradingAuthManager? authManager;
   final NetworkManager? networkManager;
+  final CloudWorkspaceRepository? repository;
   final Widget? loginDestination;
   final VoidCallback? onLogoutSuccess;
 
@@ -15,6 +16,7 @@ class UserProfileScreen extends StatefulWidget {
     super.key,
     this.authManager,
     this.networkManager,
+    this.repository,
     this.loginDestination,
     this.onLogoutSuccess,
   });
@@ -25,8 +27,17 @@ class UserProfileScreen extends StatefulWidget {
 
 class _UserProfileScreenState extends State<UserProfileScreen>
     with SingleTickerProviderStateMixin {
-  final CloudWorkspaceRepository _repo = CloudWorkspaceRepository();
+  late final CloudWorkspaceRepository _repo =
+      widget.repository ?? const CloudWorkspaceRepository();
   late TabController _tabController;
+
+  bool _isLoadingWorkspace = false;
+  String? _workspaceError;
+  UserProfileModel? _user;
+  List<CloudBackupRecordModel> _backups = const [];
+  List<String> _devices = const [];
+  bool? _hasTradingKeySession;
+
   bool _isLoggingOut = false;
   String? _errorMessage;
 
@@ -34,6 +45,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   void initState() {
     super.initState();
     _tabController = TabController(length: 4, vsync: this);
+    _loadWorkspaceData();
   }
 
   @override
@@ -42,60 +54,90 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     super.dispose();
   }
 
+  Future<void> _loadWorkspaceData() async {
+    setState(() {
+      _isLoadingWorkspace = true;
+      _workspaceError = null;
+    });
+
+    final auth = widget.authManager ?? TradingAuthManager.instance;
+    try {
+      final results = await Future.wait([
+        _repo.fetchCurrentUser(),
+        _repo.fetchBackupHistory(),
+        _repo.fetchActiveDevices(),
+        auth.hasTradingKey(),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _user = results[0] as UserProfileModel?;
+        _backups = results[1] as List<CloudBackupRecordModel>;
+        _devices = results[2] as List<String>;
+        _hasTradingKeySession = results[3] as bool;
+        _isLoadingWorkspace = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _workspaceError = e.toString().replaceFirst('Exception: ', '');
+        _isLoadingWorkspace = false;
+      });
+    }
+  }
+
   Future<void> _handleLogoutPrompt() async {
     if (_isLoggingOut) return;
 
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final confirmed = await showDialog<bool>(
       context: context,
       barrierDismissible: !_isLoggingOut,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF161B22),
+        backgroundColor: theme.cardColor,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: Colors.redAccent.withValues(alpha: 0.3)),
+          side: BorderSide(color: colors.error.withValues(alpha: 0.35)),
         ),
-        title: const Row(
+        title: Row(
           children: [
-            Icon(Icons.warning_amber_rounded, color: Colors.redAccent),
-            SizedBox(width: 8),
+            Icon(Icons.warning_amber_rounded, color: colors.error),
+            const SizedBox(width: 8),
             Text(
               'Disconnect Trading Key',
               style: TextStyle(
-                color: Colors.white,
+                color: colors.onSurface,
                 fontSize: 17,
                 fontWeight: FontWeight.bold,
               ),
             ),
           ],
         ),
-        content: const Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '• This removes the Trading API key from this device.\n'
-              '• Subsequent authenticated trading requests from this device will no longer carry the key.\n'
-              '• This does NOT revoke or rotate the server-side RADAR_API_KEY.',
-              style: TextStyle(
-                color: Colors.white70,
-                fontSize: 13,
-                height: 1.5,
-              ),
-            ),
-          ],
+        content: Text(
+          '• This removes the Trading API key from this device.\n'
+          '• Subsequent authenticated trading requests from this device will no longer carry the key.\n'
+          '• This does NOT revoke or rotate the server-side RADAR_API_KEY.',
+          style: TextStyle(
+            color: colors.onSurface.withValues(alpha: 0.8),
+            fontSize: 13,
+            height: 1.5,
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('CANCEL', style: TextStyle(color: Colors.grey)),
+            child: const Text('CANCEL'),
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.redAccent,
-              foregroundColor: Colors.white,
+              backgroundColor: colors.error,
+              foregroundColor: colors.onError,
             ),
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('DISCONNECT', style: TextStyle(fontWeight: FontWeight.bold)),
+            child: const Text(
+              'DISCONNECT',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
           ),
         ],
       ),
@@ -118,32 +160,24 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     final net = widget.networkManager ?? NetworkManager.instance;
 
     try {
-      // Immediately disconnect active WebSocket and cancel any reconnect timers
       WebSocketManager.instance.disconnect();
-
-      // Step 2: Clear key from secure hardware storage
       await auth.clearTradingKey();
-
-      // Step 3: Only after secure storage deletion succeeds, clear in-memory cache
       net.clearCachedTradingKey();
 
-      // Step 4: Confirm in-memory cache no longer contains key
       if (net.hasCachedTradingKey) {
         throw Exception('Failed to clear cached trading key');
       }
 
       if (!mounted) return;
 
-      // Step 5: Navigate to LoginScreen and clear previous navigation stack
       if (widget.onLogoutSuccess != null) {
         widget.onLogoutSuccess!();
       } else {
         Navigator.of(context).pushAndRemoveUntil(
           MaterialPageRoute(
-            builder: (_) => widget.loginDestination ?? LoginScreen(
-              authManager: auth,
-              networkManager: net,
-            ),
+            builder: (_) =>
+                widget.loginDestination ??
+                LoginScreen(authManager: auth, networkManager: net),
           ),
           (route) => false,
         );
@@ -151,7 +185,6 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     } catch (_) {
       if (!mounted) return;
 
-      // In case of storage/clearing failure, keep in-memory cache consistent
       try {
         await net.reloadTradingKey(authManager: auth);
       } catch (_) {}
@@ -159,12 +192,15 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       if (!mounted) return;
 
       setState(() {
-        _errorMessage = 'Failed to remove Trading API Key from device. Please try again.';
+        _errorMessage =
+            'Failed to remove Trading API Key from device. Please try again.';
       });
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Failed to remove Trading API Key from device. Please try again.'),
+          content: Text(
+            'Failed to remove Trading API Key from device. Please try again.',
+          ),
           backgroundColor: Colors.redAccent,
         ),
       );
@@ -179,41 +215,47 @@ class _UserProfileScreenState extends State<UserProfileScreen>
 
   @override
   Widget build(BuildContext context) {
-    final user = _repo.getCurrentUser();
-    final backups = _repo.getBackupHistory();
-    final devices = _repo.getActiveDevices();
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0B0E14),
+      backgroundColor: theme.scaffoldBackgroundColor,
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0B0E14),
+        backgroundColor: theme.scaffoldBackgroundColor,
         title: Row(
           children: [
             Container(
               padding: const EdgeInsets.all(6),
               decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [Colors.cyanAccent, Colors.blueAccent],
+                gradient: LinearGradient(
+                  colors: [
+                    isDark ? Colors.cyanAccent : colors.primary,
+                    Colors.blueAccent,
+                  ],
                 ),
                 borderRadius: BorderRadius.circular(8),
               ),
-              child: const Icon(
-                Icons.cloud_done,
-                color: Colors.black,
+              child: Icon(
+                Icons.cloud_outlined,
+                color: isDark ? Colors.black : Colors.white,
                 size: 18,
               ),
             ),
             const SizedBox(width: 8),
-            const Text(
-              'Cloud Workspace & Profile Hub',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+            const Flexible(
+              child: Text(
+                'Cloud Workspace & Profile Hub',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+              ),
             ),
           ],
         ),
         actions: [
           IconButton(
             tooltip: 'Disconnect Trading Key',
-            icon: const Icon(Icons.logout, color: Colors.redAccent),
+            icon: Icon(Icons.logout, color: colors.error),
             onPressed: _isLoggingOut ? null : _handleLogoutPrompt,
           ),
         ],
@@ -230,70 +272,135 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       body: TabBarView(
         controller: _tabController,
         children: [
-          _buildProfileTab(user),
-          _buildDevicesTab(devices),
-          _buildBackupTab(backups),
-          _buildLicenseTab(user),
+          _buildProfileTab(theme),
+          _buildDevicesTab(theme),
+          _buildBackupTab(theme),
+          _buildLicenseTab(theme),
         ],
       ),
     );
   }
 
-  Widget _buildProfileTab(UserProfileModel user) {
+  Widget _buildUnavailableCard(
+    ThemeData theme, {
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    bool showRetry = false,
+  }) {
+    final colors = theme.colorScheme;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 36,
+              color: showRetry
+                  ? colors.error
+                  : colors.onSurface.withValues(alpha: 0.45),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: colors.onSurface,
+                fontWeight: FontWeight.bold,
+                fontSize: 14,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              subtitle,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: colors.onSurface.withValues(alpha: 0.68),
+                fontSize: 12,
+              ),
+            ),
+            if (showRetry) ...[
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: _isLoadingWorkspace ? null : _loadWorkspaceData,
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('Retry'),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildProfileTab(ThemeData theme) {
+    final colors = theme.colorScheme;
+    final user = _user;
+    final sessionLabel = _hasTradingKeySession == null
+        ? 'Checking...'
+        : (_hasTradingKeySession! ? 'Configured on Device' : 'Not Configured');
+
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: const Color(0xFF161B22),
+            color: theme.cardColor,
             borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: Colors.cyanAccent.withValues(alpha: 0.4)),
+            border: Border.all(color: theme.dividerColor),
           ),
           child: Row(
             children: [
-              const CircleAvatar(
+              CircleAvatar(
                 radius: 28,
-                backgroundColor: Colors.cyanAccent,
-                child: Icon(Icons.person, color: Colors.black, size: 32),
+                backgroundColor: colors.primary.withValues(alpha: 0.16),
+                child: Icon(Icons.person, color: colors.primary, size: 30),
               ),
               const SizedBox(width: 14),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    user.name,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 16,
-                    ),
-                  ),
-                  Text(
-                    user.email,
-                    style: const TextStyle(color: Colors.grey, fontSize: 12),
-                  ),
-                  const SizedBox(height: 4),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.purpleAccent.withValues(alpha: 0.2),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Text(
-                      user.planTier,
-                      style: const TextStyle(
-                        color: Colors.purpleAccent,
-                        fontSize: 10,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      user?.name ?? 'Profile Information Unavailable',
+                      style: TextStyle(
+                        color: colors.onSurface,
                         fontWeight: FontWeight.bold,
+                        fontSize: 15,
                       ),
                     ),
-                  ),
-                ],
+                    const SizedBox(height: 2),
+                    Text(
+                      _workspaceError != null
+                          ? 'Error: $_workspaceError'
+                          : (user?.email ?? 'Account Email: N/A'),
+                      style: TextStyle(
+                        color: _workspaceError != null
+                            ? colors.error
+                            : colors.onSurface.withValues(alpha: 0.65),
+                        fontSize: 12,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Trading Session: $sessionLabel',
+                      style: TextStyle(
+                        color: colors.primary,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
               ),
+              if (_workspaceError != null)
+                IconButton(
+                  icon: const Icon(Icons.refresh),
+                  onPressed: _isLoadingWorkspace ? null : _loadWorkspaceData,
+                ),
             ],
           ),
         ),
@@ -301,21 +408,21 @@ class _UserProfileScreenState extends State<UserProfileScreen>
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: const Color(0xFF161B22),
+            color: theme.cardColor,
             borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: Colors.redAccent.withValues(alpha: 0.3)),
+            border: Border.all(color: colors.error.withValues(alpha: 0.35)),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Row(
+              Row(
                 children: [
-                  Icon(Icons.security, color: Colors.redAccent, size: 20),
-                  SizedBox(width: 8),
+                  Icon(Icons.security, color: colors.error, size: 20),
+                  const SizedBox(width: 8),
                   Text(
                     'Trading Authentication',
                     style: TextStyle(
-                      color: Colors.white,
+                      color: colors.onSurface,
                       fontWeight: FontWeight.bold,
                       fontSize: 14,
                     ),
@@ -323,22 +430,27 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                 ],
               ),
               const SizedBox(height: 8),
-              const Text(
+              Text(
                 'Disconnect this device by removing the locally stored Trading API Key. Server-side credentials remain unaffected.',
-                style: TextStyle(color: Colors.grey, fontSize: 12),
+                style: TextStyle(
+                  color: colors.onSurface.withValues(alpha: 0.7),
+                  fontSize: 12,
+                ),
               ),
               if (_errorMessage != null) ...[
                 const SizedBox(height: 12),
                 Container(
                   padding: const EdgeInsets.all(8),
                   decoration: BoxDecoration(
-                    color: Colors.red.withValues(alpha: 0.1),
+                    color: colors.error.withValues(alpha: 0.1),
                     borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: Colors.redAccent.withValues(alpha: 0.4)),
+                    border: Border.all(
+                      color: colors.error.withValues(alpha: 0.4),
+                    ),
                   ),
                   child: Text(
                     _errorMessage!,
-                    style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                    style: TextStyle(color: colors.error, fontSize: 12),
                   ),
                 ),
               ],
@@ -351,18 +463,23 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                       ? const SizedBox(
                           width: 16,
                           height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
                         )
                       : const Icon(Icons.logout, size: 18),
                   label: Text(
-                    _isLoggingOut ? 'DISCONNECTING...' : 'DISCONNECT TRADING KEY',
+                    _isLoggingOut
+                        ? 'DISCONNECTING...'
+                        : 'DISCONNECT TRADING KEY',
                     style: const TextStyle(
                       fontWeight: FontWeight.bold,
                       letterSpacing: 1,
                     ),
                   ),
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.red.shade900.withValues(alpha: 0.8),
+                    backgroundColor: Colors.red.shade900.withValues(alpha: 0.85),
                     foregroundColor: Colors.white,
                     padding: const EdgeInsets.symmetric(vertical: 14),
                     shape: RoundedRectangleBorder(
@@ -378,23 +495,50 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     );
   }
 
-  Widget _buildDevicesTab(List<String> devices) {
+  Widget _buildDevicesTab(ThemeData theme) {
+    if (_isLoadingWorkspace) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_workspaceError != null) {
+      return _buildUnavailableCard(
+        theme,
+        icon: Icons.error_outline,
+        title: 'DEVICE INFORMATION UNAVAILABLE',
+        subtitle: _workspaceError!,
+        showRetry: true,
+      );
+    }
+    if (_devices.isEmpty) {
+      return _buildUnavailableCard(
+        theme,
+        icon: Icons.devices_other,
+        title: 'DEVICE INFORMATION UNAVAILABLE',
+        subtitle:
+            'No verified device-management service is connected. Device revocation is disabled.',
+      );
+    }
+
+    final colors = theme.colorScheme;
     return ListView.builder(
       padding: const EdgeInsets.all(16),
-      itemCount: devices.length,
+      itemCount: _devices.length,
       itemBuilder: (ctx, i) {
         return Card(
-          color: const Color(0xFF161B22),
+          color: theme.cardColor,
           margin: const EdgeInsets.only(bottom: 10),
           child: ListTile(
-            leading: const Icon(Icons.devices, color: Colors.cyanAccent),
+            leading: Icon(Icons.devices, color: colors.primary),
             title: Text(
-              devices[i],
-              style: const TextStyle(
-                color: Colors.white,
+              _devices[i],
+              style: TextStyle(
+                color: colors.onSurface,
                 fontSize: 12,
                 fontWeight: FontWeight.bold,
               ),
+            ),
+            trailing: const OutlinedButton(
+              onPressed: null,
+              child: Text('Revoke Unavailable', style: TextStyle(fontSize: 10)),
             ),
           ),
         );
@@ -402,31 +546,80 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     );
   }
 
-  Widget _buildBackupTab(List<CloudBackupRecordModel> backups) {
+  Widget _buildBackupTab(ThemeData theme) {
+    if (_isLoadingWorkspace) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_workspaceError != null) {
+      return _buildUnavailableCard(
+        theme,
+        icon: Icons.error_outline,
+        title: 'CLOUD BACKUP UNAVAILABLE',
+        subtitle: _workspaceError!,
+        showRetry: true,
+      );
+    }
+    if (_backups.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            _buildUnavailableCard(
+              theme,
+              icon: Icons.cloud_off_outlined,
+              title: 'CLOUD BACKUP UNAVAILABLE',
+              subtitle:
+                  'No verified cloud backup service is connected. Create, Restore, and Delete actions are disabled.',
+            ),
+            const SizedBox(height: 12),
+            const Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                OutlinedButton(
+                  onPressed: null,
+                  child: Text('Create Backup'),
+                ),
+                SizedBox(width: 8),
+                OutlinedButton(
+                  onPressed: null,
+                  child: Text('Restore'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
+    final colors = theme.colorScheme;
     return ListView.builder(
       padding: const EdgeInsets.all(16),
-      itemCount: backups.length,
+      itemCount: _backups.length,
       itemBuilder: (ctx, i) {
-        final bk = backups[i];
+        final bk = _backups[i];
         return Card(
-          color: const Color(0xFF161B22),
+          color: theme.cardColor,
           margin: const EdgeInsets.only(bottom: 10),
           child: ListTile(
             title: Text(
               '${bk.backupId} (${bk.sizeKb})',
-              style: const TextStyle(
-                color: Colors.white,
+              style: TextStyle(
+                color: colors.onSurface,
                 fontWeight: FontWeight.bold,
                 fontSize: 13,
               ),
             ),
             subtitle: Text(
               'Device: ${bk.deviceName} • Saved: ${bk.timestamp}',
-              style: const TextStyle(color: Colors.grey, fontSize: 11),
+              style: TextStyle(
+                color: colors.onSurface.withValues(alpha: 0.65),
+                fontSize: 11,
+              ),
             ),
-            trailing: const Icon(
-              Icons.cloud_download_outlined,
-              color: Colors.greenAccent,
+            trailing: const OutlinedButton(
+              onPressed: null,
+              child: Text('Restore', style: TextStyle(fontSize: 10)),
             ),
           ),
         );
@@ -434,43 +627,41 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     );
   }
 
-  Widget _buildLicenseTab(UserProfileModel user) {
+  Widget _buildLicenseTab(ThemeData theme) {
+    final user = _user;
+    if (_isLoadingWorkspace) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (user == null || user.planTier == null) {
+      return _buildUnavailableCard(
+        theme,
+        icon: Icons.verified_user_outlined,
+        title: 'LICENSE INFORMATION UNAVAILABLE',
+        subtitle:
+            _workspaceError ??
+            'No verified account licensing service is connected.',
+        showRetry: _workspaceError != null,
+      );
+    }
+
+    final colors = theme.colorScheme;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: const Color(0xFF161B22),
+            color: theme.cardColor,
             borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: Colors.purpleAccent.withValues(alpha: 0.4),
-            ),
+            border: Border.all(color: theme.dividerColor),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Module 6 — Active License: ${user.planTier}',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 14,
-                ),
-              ),
-              const SizedBox(height: 10),
-              const Text(
-                '• Unlimited Multi-Broker Connections.\n'
-                '• AI Master Decision Engine AMD v1 Enabled.\n'
-                '• Real-time Encrypted Cloud Sync across 5 devices.\n'
-                '• 24/7 Priority SLA & Dedicated Cloud Instance.',
-                style: TextStyle(
-                  color: Colors.white70,
-                  fontSize: 12,
-                  height: 1.4,
-                ),
-              ),
-            ],
+          child: Text(
+            'Plan Tier: ${user.planTier}',
+            style: TextStyle(
+              color: colors.onSurface,
+              fontWeight: FontWeight.bold,
+              fontSize: 14,
+            ),
           ),
         ),
       ],
