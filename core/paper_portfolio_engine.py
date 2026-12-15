@@ -111,9 +111,13 @@ class PaperPortfolioEngine:
         """
         if pos_id in self.open_positions:
             pos = self.open_positions[pos_id]
-            
+            if exit_price <= 0 or exit_price != exit_price or exit_price == float("inf"):
+                raise ValueError("exit_price must be a finite positive number.")
+            if close_qty is not None and (close_qty <= 0 or close_qty > pos.qty):
+                raise ValueError(f"close_qty must be between 1 and {pos.qty}.")
+
             # Determine how much to close
-            if close_qty is None or close_qty >= pos.qty:
+            if close_qty is None or close_qty == pos.qty:
                 actual_close_qty = pos.qty
                 is_partial = False
             else:

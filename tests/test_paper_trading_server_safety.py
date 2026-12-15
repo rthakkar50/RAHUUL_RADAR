@@ -51,7 +51,13 @@ def _isolated_sqlite_proxy(db_file: str):
     orig_connect = sqlite3.connect
 
     def _redirect_connect(path, *args, **kwargs):
-        target = db_file if path == "data/paper_trading.db" else path
+        norm = os.path.normpath(str(path))
+        target = (
+            db_file
+            if norm == os.path.join("data", "paper_trading.db")
+            or norm.endswith(os.sep + os.path.join("data", "paper_trading.db"))
+            else path
+        )
         return orig_connect(target, *args, **kwargs)
 
     proxy.connect = _redirect_connect
@@ -201,7 +207,8 @@ def test_10_engine_instantiation_config_schema_and_emit_sites(tmp_path):
     headless.PaperTradingEngine._instance = None
 
     engine = headless.PaperTradingEngine()
-    assert engine.db_path == "data/paper_trading.db"
+    assert os.path.isabs(engine.db_path)
+    assert engine.db_path.endswith(os.path.join("data", "paper_trading.db"))
     assert engine.engine.starting_capital == 1000000.0
 
     conn = sqlite3.connect(db_file)

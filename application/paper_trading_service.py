@@ -1,7 +1,10 @@
+import math
+import os
 import sqlite3
 import logging
 import threading
 from datetime import datetime
+from typing import Optional
 import pandas as pd
 
 try:
@@ -75,17 +78,23 @@ class PaperTradingEngine:
     _instance = None
 
     @classmethod
-    def get_instance(cls):
+    def get_instance(cls, db_path: Optional[str] = None):
         if cls._instance is None:
-            cls._instance = cls()
+            cls._instance = cls(db_path=db_path)
         return cls._instance
 
-    def __init__(self):
+    def __init__(self, db_path: Optional[str] = None):
         if PaperTradingEngine._instance is not None:
             raise Exception("Singleton class!")
-            
+
         self.signals = PaperTradingSignals()
-        self.db_path = "data/paper_trading.db"
+        self._lock = threading.RLock()
+        default_db = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "data",
+            "paper_trading.db",
+        )
+        self.db_path = os.path.abspath(db_path) if db_path else default_db
         
         # We assume config is already loaded globally or we load a fresh instance
         from config.config import AppConfig
@@ -334,17 +343,125 @@ class PaperTradingEngine:
 
         self._emit_portfolio_update()
 
-    def close_position(self, pos_id, exit_price, reason="Manual"):
-        if pos_id in self.engine.open_positions:
-            self.engine.close_position(pos_id, exit_price, reason)
-            
-            # The last closed position
-            pos = self.engine.closed_positions[-1]
-            self._save_position(pos)
+    def close_position(self, pos_id, exit_price, reason="Manual", close_qty: Optional[int] = None):
+        if not isinstance(exit_price, (int, float)) or isinstance(exit_price, bool) or not math.isfinite(exit_price) or exit_price <= 0:
+            raise ValueError("exit_price must be a finite positive number.")
+
+        with self._lock:
+            if pos_id not in self.engine.open_positions:
+                self._load_state()
+            if pos_id not in self.engine.open_positions:
+                raise KeyError(f"Paper position '{pos_id}' not found or already closed.")
+
+            pos_before = self.engine.open_positions[pos_id]
+            orig_qty = pos_before.qty
+            if close_qty is not None:
+                if not isinstance(close_qty, int) or isinstance(close_qty, bool) or close_qty <= 0 or close_qty > orig_qty:
+                    raise ValueError(f"close_qty must be between 1 and {orig_qty}.")
+
+            self.engine.close_position(pos_id, float(exit_price), reason, close_qty=close_qty)
+
+            if pos_id in self.engine.open_positions:
+                updated_pos = self.engine.open_positions[pos_id]
+                self._save_position(updated_pos)
+                self._save_portfolio()
+                self._emit_portfolio_update()
+                closed_qty = orig_qty - updated_pos.qty
+                self.signals.notification.emit(
+                    "Partial Exit",
+                    f"{updated_pos.symbol} partially closed ({closed_qty} qty): {reason}",
+                )
+                return {
+                    "position_id": pos_id,
+                    "symbol": updated_pos.symbol,
+                    "is_partial": True,
+                    "closed_qty": closed_qty,
+                    "remaining_qty": updated_pos.qty,
+                    "status": "OPEN",
+                }
+
+            closed_pos = self.engine.closed_positions[-1]
+            self._save_position(closed_pos)
             self._save_portfolio()
-            
             self._emit_portfolio_update()
-            self.signals.notification.emit("Position Closed", f"{pos.symbol} closed: {reason} PNL: {pos.realized_pnl:.2f}")
+            self.signals.notification.emit(
+                "Position Closed",
+                f"{closed_pos.symbol} closed: {reason} PNL: {closed_pos.realized_pnl:.2f}",
+            )
+            return {
+                "position_id": pos_id,
+                "symbol": closed_pos.symbol,
+                "is_partial": False,
+                "closed_qty": orig_qty,
+                "remaining_qty": 0,
+                "status": "CLOSED",
+            }
+
+    def modify_position_levels(
+        self,
+        pos_id: str,
+        sl: Optional[float] = None,
+        target: Optional[float] = None,
+    ):
+        if sl is None and target is None:
+            raise ValueError("At least one of sl or target must be provided.")
+
+        for label, val in (("sl", sl), ("target", target)):
+            if val is not None:
+                if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val) or val <= 0:
+                    raise ValueError(f"{label} must be a finite positive number.")
+
+        with self._lock:
+            if pos_id not in self.engine.open_positions:
+                self._load_state()
+            if pos_id not in self.engine.open_positions:
+                raise KeyError(f"Paper position '{pos_id}' not found or already closed.")
+
+            pos = self.engine.open_positions[pos_id]
+            ref_price = pos.current_price if pos.current_price > 0 else pos.entry_price
+            is_buy = (pos.direction or "BUY").upper() == "BUY"
+            effective_sl = float(sl) if sl is not None else pos.sl
+            effective_target = float(target) if target is not None else pos.target
+
+            if sl is not None and ref_price > 0:
+                if is_buy and effective_sl >= ref_price:
+                    raise ValueError("BUY Stop Loss must be below current/entry price.")
+                if not is_buy and effective_sl <= ref_price:
+                    raise ValueError("SELL Stop Loss must be above current/entry price.")
+
+            if target is not None and ref_price > 0:
+                if is_buy and effective_target <= ref_price:
+                    raise ValueError("BUY Target must be above current/entry price.")
+                if not is_buy and effective_target >= ref_price:
+                    raise ValueError("SELL Target must be below current/entry price.")
+
+            if effective_sl > 0 and effective_target > 0:
+                if is_buy and effective_sl >= effective_target:
+                    raise ValueError("BUY Stop Loss must be below Target.")
+                if not is_buy and effective_sl <= effective_target:
+                    raise ValueError("SELL Stop Loss must be above Target.")
+
+            pos.sl = effective_sl
+            pos.target = effective_target
+            self._save_position(pos)
+            self.signals.position_updated.emit(
+                {
+                    "id": pos.position_id,
+                    "symbol": pos.symbol,
+                    "direction": pos.direction,
+                    "qty": pos.qty,
+                    "sl": pos.sl,
+                    "target": pos.target,
+                }
+            )
+            return {
+                "position_id": pos.position_id,
+                "symbol": pos.symbol,
+                "direction": pos.direction,
+                "sl": pos.sl,
+                "target": pos.target,
+                "status": pos.status,
+            }
 
     def has_open_position(self, symbol: str) -> bool:
         """

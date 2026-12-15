@@ -90,6 +90,33 @@ class PositionModel {
 
   double get pnlPct =>
       entryPrice > 0 ? (unrealizedPnl / (entryPrice * qty) * 100) : 0.0;
+
+  PositionModel copyWith({
+    int? qty,
+    double? cmp,
+    double? sl,
+    double? target,
+    double? unrealizedPnl,
+    double? usedMargin,
+    String? status,
+  }) {
+    return PositionModel(
+      id: id,
+      symbol: symbol,
+      direction: direction,
+      exchange: exchange,
+      qty: qty ?? this.qty,
+      entryPrice: entryPrice,
+      cmp: cmp ?? this.cmp,
+      sl: sl ?? this.sl,
+      target: target ?? this.target,
+      unrealizedPnl: unrealizedPnl ?? this.unrealizedPnl,
+      usedMargin: usedMargin ?? this.usedMargin,
+      entryTime: entryTime,
+      riskReward: riskReward,
+      status: status ?? this.status,
+    );
+  }
 }
 
 class ClosedPositionModel {

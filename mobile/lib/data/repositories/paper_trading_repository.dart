@@ -43,6 +43,7 @@ class PaperTradingRepository {
     String posId, {
     required double exitPrice,
     String reason = 'MANUAL_EXIT',
+    int? closeQty,
   }) async {
     final cleanId = posId.trim();
     if (cleanId.isEmpty) {
@@ -51,16 +52,24 @@ class PaperTradingRepository {
     if (!exitPrice.isFinite || exitPrice <= 0) {
       throw ArgumentError('A valid positive exit price is required.');
     }
+    if (closeQty != null && closeQty <= 0) {
+      throw ArgumentError('closeQty must be a positive integer.');
+    }
     final uri = Uri.parse(
       '${ApiConfig.baseUrl}/paper-trading/positions/${Uri.encodeComponent(cleanId)}/close',
     );
+    final payload = <String, dynamic>{
+      'exit_price': exitPrice,
+      'reason': reason,
+      'close_qty': ?closeQty,
+    };
     final response = await _post(
       uri,
       headers: {
         ...ApiConfig.defaultHeaders(),
         'Content-Type': 'application/json',
       },
-      body: json.encode({'exit_price': exitPrice, 'reason': reason}),
+      body: json.encode(payload),
     ).timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
 
     if (response.statusCode == 200) {
@@ -70,12 +79,78 @@ class PaperTradingRepository {
       }
       throw Exception('Paper position close was not confirmed by server.');
     }
+    if (response.statusCode == 400) {
+      throw Exception(_extractErrorDetail(response.body, 'Invalid close request.'));
+    }
     if (response.statusCode == 404) {
       throw Exception('Paper position not found or already closed.');
     }
     throw Exception(
       'Failed to close paper position. Status: ${response.statusCode}',
     );
+  }
+
+  Future<Map<String, dynamic>> modifyPositionLevels(
+    String posId, {
+    double? sl,
+    double? target,
+  }) async {
+    final cleanId = posId.trim();
+    if (cleanId.isEmpty) {
+      throw ArgumentError('Position ID is required to modify paper levels.');
+    }
+    if (sl == null && target == null) {
+      throw ArgumentError('At least one of sl or target must be provided.');
+    }
+    if (sl != null && (!sl.isFinite || sl <= 0)) {
+      throw ArgumentError('Stop Loss must be a finite positive price.');
+    }
+    if (target != null && (!target.isFinite || target <= 0)) {
+      throw ArgumentError('Target must be a finite positive price.');
+    }
+    final uri = Uri.parse(
+      '${ApiConfig.baseUrl}/paper-trading/positions/${Uri.encodeComponent(cleanId)}/modify-levels',
+    );
+    final payload = <String, dynamic>{
+      'sl': ?sl,
+      'target': ?target,
+    };
+    final response = await _post(
+      uri,
+      headers: {
+        ...ApiConfig.defaultHeaders(),
+        'Content-Type': 'application/json',
+      },
+      body: json.encode(payload),
+    ).timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
+
+    if (response.statusCode == 200) {
+      final decoded = json.decode(response.body);
+      if (decoded is Map<String, dynamic> && decoded['success'] == true) {
+        return decoded;
+      }
+      throw Exception('Paper level update was not confirmed by server.');
+    }
+    if (response.statusCode == 400) {
+      throw Exception(_extractErrorDetail(response.body, 'Invalid SL/Target values.'));
+    }
+    if (response.statusCode == 404) {
+      throw Exception('Paper position not found or already closed.');
+    }
+    throw Exception(
+      'Failed to modify paper position levels. Status: ${response.statusCode}',
+    );
+  }
+
+  String _extractErrorDetail(String body, String fallback) {
+    try {
+      final decoded = json.decode(body);
+      if (decoded is Map && decoded['detail'] != null) {
+        final detail = decoded['detail'].toString().trim();
+        if (detail.isNotEmpty) return detail;
+      }
+    } catch (_) {}
+    return fallback;
   }
 
   Future<T> _fetchResource<T>(

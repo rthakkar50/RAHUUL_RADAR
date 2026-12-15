@@ -5553,6 +5553,10 @@ class PaperCloseReq(BaseModel):
     reason: str = Field("Manual Exit", example="Manual Exit")
     close_qty: Optional[int] = Field(None, gt=0)
 
+class PaperModifyLevelsReq(BaseModel):
+    sl: Optional[float] = Field(None, gt=0.0)
+    target: Optional[float] = Field(None, gt=0.0)
+
 @v1_router.get("/paper-trading/account", tags=["Paper Trading"])
 async def get_paper_account(request: Request = None):
     if request is not None:
@@ -5756,28 +5760,88 @@ async def get_paper_positions(request: Request = None):
 async def close_paper_position(pos_id: str, req: PaperCloseReq, request: Request = None):
     if request is not None:
         _validate_trading_token(request)
-    logger.info(f"Closing paper position {pos_id} @ {req.exit_price}")
+    if not math.isfinite(req.exit_price) or req.exit_price <= 0:
+        raise HTTPException(status_code=400, detail="exit_price must be a finite positive number.")
+    logger.info(f"Closing paper position {pos_id} @ {req.exit_price} (qty={req.close_qty})")
     try:
         from application.paper_trading_service import PaperTradingEngine
         pte = PaperTradingEngine.get_instance()
-        
-        if pos_id not in pte.engine.open_positions:
-            raise HTTPException(status_code=404, detail="Paper position not found or already closed.")
-            
-        pte.close_position(pos_id, exit_price=req.exit_price, reason=req.reason)
+
+        result = pte.close_position(
+            pos_id,
+            exit_price=req.exit_price,
+            reason=req.reason,
+            close_qty=req.close_qty,
+        )
         meta = _get_provider_metadata()
-        
+
         return {
             "success": True,
             "position_id": pos_id,
             "exit_price": req.exit_price,
             "reason": req.reason,
-            "message": f"Paper position {pos_id} closed successfully.",
+            "is_partial": result["is_partial"],
+            "closed_qty": result["closed_qty"],
+            "remaining_qty": result["remaining_qty"],
+            "status": result["status"],
+            "message": (
+                f"Paper position {pos_id} partially closed ({result['closed_qty']} qty)."
+                if result["is_partial"]
+                else f"Paper position {pos_id} closed successfully."
+            ),
             "is_paper_trading": True,
-            **meta
+            "broker_order_placed": False,
+            **meta,
         }
+    except HTTPException:
+        raise
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Paper position not found or already closed.")
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         logger.error(f"Error closing paper position {pos_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@v1_router.post("/paper-trading/positions/{pos_id}/modify-levels", tags=["Paper Trading"])
+async def modify_paper_position_levels(
+    pos_id: str,
+    req: PaperModifyLevelsReq,
+    request: Request = None,
+):
+    if request is not None:
+        _validate_trading_token(request)
+    if req.sl is None and req.target is None:
+        raise HTTPException(status_code=400, detail="At least one of sl or target is required.")
+    for label, val in (("sl", req.sl), ("target", req.target)):
+        if val is not None and (not math.isfinite(val) or val <= 0):
+            raise HTTPException(status_code=400, detail=f"{label} must be a finite positive number.")
+    logger.info(f"Modifying paper position {pos_id} levels (sl={req.sl}, target={req.target})")
+    try:
+        from application.paper_trading_service import PaperTradingEngine
+        pte = PaperTradingEngine.get_instance()
+        updated = pte.modify_position_levels(pos_id, sl=req.sl, target=req.target)
+        meta = _get_provider_metadata()
+        return {
+            "success": True,
+            "position_id": pos_id,
+            "sl": updated["sl"],
+            "target": updated["target"],
+            "status": updated["status"],
+            "message": f"Paper position {pos_id} levels updated.",
+            "is_paper_trading": True,
+            "broker_order_placed": False,
+            **meta,
+        }
+    except HTTPException:
+        raise
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Paper position not found or already closed.")
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error modifying paper position {pos_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @v1_router.get("/paper-trading/journal", tags=["Paper Trading"])

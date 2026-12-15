@@ -3,17 +3,20 @@ import 'package:flutter/material.dart';
 import '../../../data/models/live_holdings_model.dart';
 import '../../../data/models/portfolio_model.dart';
 import '../../../data/repositories/live_holdings_repository.dart';
+import '../../../data/repositories/paper_trading_repository.dart';
 import '../../../data/repositories/portfolio_repository.dart';
 import 'position_detail_screen.dart';
 
 class PortfolioScreen extends StatefulWidget {
   final PortfolioRepository? portfolioRepository;
   final LiveHoldingsRepository? liveHoldingsRepository;
+  final PaperTradingRepository? paperTradingRepository;
 
   const PortfolioScreen({
     super.key,
     this.portfolioRepository,
     this.liveHoldingsRepository,
+    this.paperTradingRepository,
   });
 
   @override
@@ -26,6 +29,8 @@ class _PortfolioScreenState extends State<PortfolioScreen>
       widget.portfolioRepository ?? PortfolioRepository();
   late final LiveHoldingsRepository _liveRepository =
       widget.liveHoldingsRepository ?? LiveHoldingsRepository();
+  late final PaperTradingRepository _paperActionsRepository =
+      widget.paperTradingRepository ?? PaperTradingRepository();
 
   LiveHoldingsResponseModel? _liveData;
   bool _isLiveLoading = false;
@@ -556,7 +561,16 @@ class _PortfolioScreenState extends State<PortfolioScreen>
         onTap: () {
           Navigator.push(
             context,
-            MaterialPageRoute(builder: (_) => PositionDetailScreen(position: p)),
+            MaterialPageRoute(
+              builder: (_) => PositionDetailScreen(
+                position: p,
+                source: PositionSource.paper,
+                paperActions: BackendPaperPositionActions(
+                  repository: _paperActionsRepository,
+                  onMutated: () => _fetchPaperPortfolio(silent: true),
+                ),
+              ),
+            ),
           );
         },
         title: Text(

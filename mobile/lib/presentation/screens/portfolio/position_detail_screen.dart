@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../../data/models/portfolio_model.dart';
+import '../../../data/repositories/paper_trading_repository.dart';
 
 enum PositionSource { paper, live, unknown }
 
@@ -41,6 +42,7 @@ class _PositionDetailScreenState extends State<PositionDetailScreen> {
   bool get _isVerifiedPaper => widget.source == PositionSource.paper;
   bool get _isOpen => _position.status.trim().toUpperCase() == 'OPEN';
   bool get _hasValidId => _position.id.trim().isNotEmpty;
+  bool get _hasValidExitPrice => _position.cmp.isFinite && _position.cmp > 0;
   bool get _canRunPaperActions =>
       _isVerifiedPaper &&
       widget.paperActions != null &&
@@ -75,7 +77,10 @@ class _PositionDetailScreenState extends State<PositionDetailScreen> {
     if (widget.paperActions == null) {
       return 'No verified paper-position mutation endpoint is connected for this view.';
     }
-    return 'Unsupported actions are disabled until backend endpoints are connected.';
+    if (!_hasValidExitPrice) {
+      return 'Current market price (CMP) is unavailable; Exit is disabled.';
+    }
+    return 'Paper actions execute against Paper Trading backend only.';
   }
 
   Color _dirColor(bool isDark) =>
@@ -307,9 +312,12 @@ class _PositionDetailScreenState extends State<PositionDetailScreen> {
     final cap = widget.paperActions is PaperPositionCapability
         ? widget.paperActions as PaperPositionCapability
         : null;
-    final exitEnabled = _canRunPaperActions;
+    final exitEnabled = _canRunPaperActions && _hasValidExitPrice;
     final exitHalfEnabled =
-        _canRunPaperActions && (cap?.supportsExitHalf ?? false) && _position.qty >= 2;
+        _canRunPaperActions &&
+        _hasValidExitPrice &&
+        (cap?.supportsExitHalf ?? false) &&
+        _position.qty >= 2;
     final modifySlEnabled =
         _canRunPaperActions && (cap?.supportsModifySl ?? false);
     final modifyTargetEnabled =
@@ -663,4 +671,93 @@ abstract class PaperPositionCapability extends PaperPositionActions {
     PositionModel position,
     double newTarget,
   );
+}
+
+class BackendPaperPositionActions extends PaperPositionCapability {
+  final PaperTradingRepository repository;
+  final Future<void> Function()? onMutated;
+
+  BackendPaperPositionActions({
+    required this.repository,
+    this.onMutated,
+  });
+
+  @override
+  bool get supportsExitHalf => true;
+
+  @override
+  bool get supportsModifySl => true;
+
+  @override
+  bool get supportsModifyTarget => true;
+
+  @override
+  Future<PositionModel> exitPosition(PositionModel position) async {
+    if (!position.cmp.isFinite || position.cmp <= 0) {
+      throw ArgumentError('Valid current market price (CMP) is required to exit.');
+    }
+    final res = await repository.closePosition(
+      position.id,
+      exitPrice: position.cmp,
+      reason: 'MANUAL_EXIT',
+    );
+    await onMutated?.call();
+    return position.copyWith(
+      qty: (res['remaining_qty'] as num?)?.toInt() ?? 0,
+      status: res['status']?.toString() ?? 'CLOSED',
+    );
+  }
+
+  @override
+  Future<PositionModel> exitHalfPosition(
+    PositionModel position,
+    int exitQty,
+  ) async {
+    if (!position.cmp.isFinite || position.cmp <= 0) {
+      throw ArgumentError('Valid current market price (CMP) is required to exit.');
+    }
+    if (exitQty <= 0 || exitQty >= position.qty) {
+      throw ArgumentError('Invalid partial exit quantity.');
+    }
+    final res = await repository.closePosition(
+      position.id,
+      exitPrice: position.cmp,
+      reason: 'PARTIAL_EXIT',
+      closeQty: exitQty,
+    );
+    await onMutated?.call();
+    return position.copyWith(
+      qty: (res['remaining_qty'] as num?)?.toInt() ?? (position.qty - exitQty),
+      status: res['status']?.toString() ?? 'OPEN',
+    );
+  }
+
+  @override
+  Future<PositionModel> modifyStopLoss(
+    PositionModel position,
+    double newSl,
+  ) async {
+    final res = await repository.modifyPositionLevels(position.id, sl: newSl);
+    await onMutated?.call();
+    return position.copyWith(
+      sl: (res['sl'] as num?)?.toDouble() ?? newSl,
+      target: (res['target'] as num?)?.toDouble() ?? position.target,
+    );
+  }
+
+  @override
+  Future<PositionModel> modifyTarget(
+    PositionModel position,
+    double newTarget,
+  ) async {
+    final res = await repository.modifyPositionLevels(
+      position.id,
+      target: newTarget,
+    );
+    await onMutated?.call();
+    return position.copyWith(
+      sl: (res['sl'] as num?)?.toDouble() ?? position.sl,
+      target: (res['target'] as num?)?.toDouble() ?? newTarget,
+    );
+  }
 }
