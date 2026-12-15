@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
+import '../config/qa_config.dart';
 import '../network/api_config.dart';
 import '../network/network_manager.dart';
 
@@ -150,6 +151,10 @@ class PaytmOAuthService extends ChangeNotifier {
   }
 
   Future<bool> startOAuth() async {
+    if (QaConfig.isQaMode) {
+      _setFailure('Paytm OAuth is disabled in QA mode.');
+      return false;
+    }
     if (_isStarting) {
       return false;
     }
@@ -238,6 +243,9 @@ class PaytmOAuthService extends ChangeNotifier {
   }
 
   Future<void> checkStatus() async {
+    if (QaConfig.isQaMode) {
+      return;
+    }
     final txId = _transactionId;
     if (txId == null || txId.isEmpty || _isCheckingStatus) {
       return;

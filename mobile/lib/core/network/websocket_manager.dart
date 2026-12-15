@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import '../auth/trading_auth_manager.dart';
+import '../config/qa_config.dart';
 import 'api_config.dart';
 
 enum WebSocketConnectionState {
@@ -114,6 +115,12 @@ class WebSocketManager {
   /// - Never transmits credentials via query parameters.
   /// - Never uses Administrator tokens.
   void connect({String? url}) {
+    if (QaConfig.isQaMode) {
+      debugPrint('[WebSocketManager] Disabled in RR_QA_MODE.');
+      _cleanupSocket();
+      _setConnectionState(WebSocketConnectionState.disconnected);
+      return;
+    }
     if (_connectionState == WebSocketConnectionState.connected ||
         _connectionState == WebSocketConnectionState.connecting) {
       debugPrint('[WebSocketManager] Already $_connectionState. Ignoring connect().');

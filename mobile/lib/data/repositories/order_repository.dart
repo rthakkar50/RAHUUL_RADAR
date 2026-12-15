@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
+import '../../core/config/qa_config.dart';
 import '../../core/network/api_config.dart';
 import '../models/order_model.dart';
 
@@ -148,6 +149,9 @@ class OrderRepository {
     String product = 'I',
     bool confirmed = true,
   }) async {
+    if (QaConfig.isQaMode) {
+      throw UnsupportedError('Live order execution is disabled in QA mode.');
+    }
     if (stopLoss != null) {
       if (!stopLoss.isFinite || stopLoss < 0) {
         throw ArgumentError('stopLoss must be a finite non-negative number');
@@ -241,6 +245,9 @@ class OrderRepository {
   }
 
   Future<bool> cancelOrder(String orderId) async {
+    if (QaConfig.isQaMode) {
+      throw UnsupportedError('Live order cancellation is disabled in QA mode.');
+    }
     final baseUrl = ApiConfig.baseUrl;
     final url = Uri.parse('$baseUrl/orders/cancel/$orderId');
 

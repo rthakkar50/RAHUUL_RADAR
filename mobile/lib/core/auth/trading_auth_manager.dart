@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import '../config/qa_config.dart';
 
 /// Manages secure local provisioning and retrieval of the trading API key
 /// using OS-backed keystores (Android Keystore and iOS Keychain).
@@ -49,6 +50,9 @@ class TradingAuthManager {
   /// Returns `null` if no key has been provisioned, if the key is empty,
   /// or if a platform storage read error occurs. Never throws or leaks secrets.
   Future<String?> getTradingKey() async {
+    if (QaConfig.isQaMode) {
+      return QaConfig.validatedApiKey;
+    }
     try {
       final key = await _storage.read(key: _storageKey);
       if (key == null) {
@@ -68,6 +72,9 @@ class TradingAuthManager {
   /// Trims leading and trailing whitespace prior to persistence.
   /// Does NOT validate the key against the backend server.
   Future<void> setTradingKey(String key) async {
+    if (QaConfig.isQaMode) {
+      throw UnsupportedError('Trading key writes are disabled in QA mode.');
+    }
     final trimmed = key.trim();
     if (trimmed.isEmpty) {
       throw ArgumentError('Trading API key cannot be empty or whitespace-only.');
@@ -83,6 +90,9 @@ class TradingAuthManager {
 
   /// Deletes the provisioned trading API key from secure OS storage.
   Future<void> clearTradingKey() async {
+    if (QaConfig.isQaMode) {
+      throw UnsupportedError('Trading key clear is disabled in QA mode.');
+    }
     try {
       await _storage.delete(key: _storageKey);
     } catch (e) {

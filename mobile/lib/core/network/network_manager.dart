@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../auth/admin_auth_manager.dart';
 import '../auth/trading_auth_manager.dart';
+import '../config/qa_config.dart';
 
 enum NetworkState {
   connecting,
@@ -135,11 +136,14 @@ class NetworkManager {
     }
 
     if (scheme == 'http') {
+      final host = uri.host.toLowerCase();
+      if (QaConfig.isQaMode) {
+        return QaConfig.approvedLoopbackHosts.contains(host);
+      }
       // In production release builds, plaintext HTTP must never carry credentials
       if (kReleaseMode) {
         return false;
       }
-      final host = uri.host.toLowerCase();
       return approvedLoopbackHosts.contains(host);
     }
 
@@ -279,7 +283,7 @@ class NetworkManager {
     return uri.host.trim().isNotEmpty;
   }
 
-  bool isProduction() => _env == 'Production' || kReleaseMode;
+  bool isProduction() => !QaConfig.isQaMode && (_env == 'Production' || kReleaseMode);
 
   NetworkState _state = NetworkState.connecting;
   String _activeUrl = defaultRenderUrl;
@@ -365,6 +369,9 @@ class NetworkManager {
   }
 
   String get baseUrl {
+    if (QaConfig.isQaMode) {
+      return QaConfig.validatedBaseUrl;
+    }
     if (isProduction()) {
       return '$defaultProductionUrl/api/v1';
     }
@@ -404,7 +411,15 @@ class NetworkManager {
           isMatchingBearer(v, adminToken));
     }
 
-    final effectiveTarget = targetUrl ?? (isProduction() ? defaultProductionUrl : _activeUrl);
+    final effectiveTarget = targetUrl ??
+        (QaConfig.isQaMode
+            ? QaConfig.validatedBaseUrl
+            : (isProduction() ? defaultProductionUrl : _activeUrl));
+    if (QaConfig.isQaMode && !QaConfig.isApprovedLoopbackUrl(effectiveTarget)) {
+      headers.removeWhere((k, _) => k.toLowerCase() == 'x-api-key');
+      logEvent('WARNING', 'QA mode blocked non-loopback target: $effectiveTarget');
+      return headers;
+    }
     final isSecure = isSecureTransportTarget(effectiveTarget);
 
     if (!isSecure) {
@@ -542,6 +557,20 @@ class NetworkManager {
   }
 
   Future<void> init({TradingAuthManager? authManager, AdminAuthManager? adminAuthManager}) async {
+    if (QaConfig.isQaMode) {
+      final qaOrigin = QaConfig.validatedOrigin;
+      _env = 'QA';
+      _activeUrl = qaOrigin;
+      _userSavedUrl = qaOrigin;
+      _lastWorkingUrl = qaOrigin;
+      _userTunnelUrl = '';
+      _cachedTradingKey = QaConfig.validatedApiKey;
+      _cachedAdminToken = null;
+      _state = NetworkState.local;
+      _discoverySource = 'QA Loopback';
+      unawaited(startPlatformAwareDiscovery());
+      return;
+    }
     _state = NetworkState.connecting;
     final prefs = await SharedPreferences.getInstance();
     _userSavedUrl = prefs.getString(keyUserSavedUrl) ?? defaultProductionUrl;
@@ -625,6 +654,25 @@ class NetworkManager {
   }) async {
     _state = NetworkState.discovering;
     _failureReason = 'None';
+
+    if (QaConfig.isQaMode) {
+      final qaOrigin = QaConfig.validatedOrigin;
+      _activeUrl = qaOrigin;
+      _discoverySource = 'QA Loopback';
+      final isSuccess = await checkServerHealth(
+        targetUrl: qaOrigin,
+        sourceName: 'QA Loopback',
+        client: client,
+        retryDelaysMs: retryDelaysMs,
+      );
+      if (isSuccess) {
+        _state = NetworkState.local;
+      } else {
+        _state = NetworkState.error;
+        _failureReason = 'QA local backend unavailable.';
+      }
+      return qaOrigin;
+    }
 
     if (isProduction()) {
       _activeUrl = defaultProductionUrl;
@@ -779,11 +827,13 @@ class NetworkManager {
 
   Future<void> _persistLastWorkingServer(String url) async {
     _lastWorkingUrl = url;
+    if (QaConfig.isQaMode) return;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(keyLastWorkingServer, url);
   }
 
   Future<void> saveUserSettings(String url, String p, String env) async {
+    if (QaConfig.isQaMode) return;
     final cleanUrl = url.trim();
     _userSavedUrl = cleanUrl;
     _port = p.trim();
