@@ -487,12 +487,32 @@ class MarketDataManager(MarketDataProvider):
             return self.paytm.get_option_chain(symbol, expiry)
         return {}
 
+    def _resolve_paytm_security_ids(self, symbols: List[str]) -> List[str]:
+        """Resolves NSE symbols to deduplicated numeric Paytm security IDs."""
+        if not self.paytm:
+            return []
+        resolved: List[str] = []
+        seen = set()
+        for sym in symbols:
+            if hasattr(self.paytm, "_get_security_id"):
+                sec_id = str(self.paytm._get_security_id(sym) or "").strip()
+            else:
+                sec_id = str(sym or "").strip()
+            if not sec_id or not sec_id.isdigit():
+                continue
+            if sec_id not in seen:
+                seen.add(sec_id)
+                resolved.append(sec_id)
+        return resolved
+
     def subscribe(self, symbols: List[str]) -> bool:
         non_bse = [s for s in symbols if not str(s or "").strip().upper().endswith(".BO")]
         if not non_bse:
             return True
         if self.paytm and hasattr(self.paytm, 'ws_cache') and self.paytm.ws_cache:
-            sec_ids = [s.replace('.NS', '') for s in non_bse]
+            sec_ids = self._resolve_paytm_security_ids(non_bse)
+            if not sec_ids:
+                return False
             self.paytm.ws_cache.subscribe(sec_ids)
             return True
         return False
@@ -502,7 +522,9 @@ class MarketDataManager(MarketDataProvider):
         if not non_bse:
             return True
         if self.paytm and hasattr(self.paytm, 'ws_cache') and self.paytm.ws_cache:
-            sec_ids = [s.replace('.NS', '') for s in non_bse]
+            sec_ids = self._resolve_paytm_security_ids(non_bse)
+            if not sec_ids:
+                return False
             self.paytm.ws_cache.unsubscribe(sec_ids)
             return True
         return False

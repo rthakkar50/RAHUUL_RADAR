@@ -73,6 +73,7 @@ class TestWebSocketWatchdog:
     def test_stale_connection_detection(self, ws_client):
         ws_client.set_token("TEST_TOKEN")
         ws_client._connected = True
+        ws_client.subscribed_instruments.add("2885")
         ws_client.last_msg_time = time.time() - 2.0  # 2s old (threshold is 1s)
 
         close_called = False

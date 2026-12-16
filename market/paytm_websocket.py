@@ -174,8 +174,8 @@ class PaytmLiveBroadcast:
                 )
 
                 self.last_msg_time = time.time()
-                # Task 1: Heartbeat ping every 15s with 5s timeout
-                self.ws.run_forever(ping_interval=15, ping_timeout=5)
+                # Task 1: Heartbeat ping every 10s (< stale_timeout 15s) with 5s timeout
+                self.ws.run_forever(ping_interval=10, ping_timeout=5)
 
             except Exception as e:
                 logger.error(f"WebSocket execution error: {e}")
@@ -216,6 +216,32 @@ class PaytmLiveBroadcast:
 
     # ── Task 1 & 2: Heartbeat & Stale Watchdog ────────────────────────────────
 
+    def _check_stale_once(self, now: Optional[float] = None) -> bool:
+        """Checks whether an actively subscribed socket has exceeded stale_timeout."""
+        with self._lock:
+            if not self._connected or self.last_msg_time == 0.0:
+                return False
+            if not self.subscribed_instruments:
+                return False
+            last_ts = self.last_msg_time
+
+        current = time.time() if now is None else now
+        elapsed = current - last_ts
+        if elapsed > self.stale_timeout:
+            reason = (
+                f"Stale connection detected: No market ticks for {elapsed:.1f}s "
+                f"(timeout threshold: {self.stale_timeout:.1f}s)"
+            )
+            logger.error(f"🔴 {reason}. Forcing socket reconnect...")
+            self.last_disconnect_reason = reason
+            if self.ws:
+                try:
+                    self.ws.close()
+                except Exception as close_err:
+                    logger.debug(f"Socket force-close error: {close_err}")
+            return True
+        return False
+
     def _start_heartbeat_monitor(self):
         if self.monitor_thread and self.monitor_thread.is_alive():
             return
@@ -224,23 +250,7 @@ class PaytmLiveBroadcast:
             logger.info(f"Started WebSocket Watchdog (stale_timeout={self.stale_timeout}s).")
             while self._should_reconnect:
                 time.sleep(3)
-                if not self._connected or self.last_msg_time == 0.0:
-                    continue
-
-                elapsed = time.time() - self.last_msg_time
-                # Task 2: Detect stale connection
-                if elapsed > self.stale_timeout:
-                    reason = (
-                        f"Stale connection detected: No market ticks for {elapsed:.1f}s "
-                        f"(timeout threshold: {self.stale_timeout:.1f}s)"
-                    )
-                    logger.error(f"🔴 {reason}. Forcing socket reconnect...")
-                    self.last_disconnect_reason = reason
-                    if self.ws:
-                        try:
-                            self.ws.close()
-                        except Exception as close_err:
-                            logger.debug(f"Socket force-close error: {close_err}")
+                self._check_stale_once()
 
         self.monitor_thread = threading.Thread(
             target=watchdog_loop,
