@@ -381,16 +381,32 @@ def _get_provider_metadata(mode: str = "LIVE", scan_data: Optional[dict] = None)
 
     if isinstance(raw_yahoo, dict):
         yahoo_success = int(raw_yahoo.get("success", 0) or 0)
+        yahoo_has_total_key = "total_requests" in raw_yahoo
         yahoo_requests = int(raw_yahoo.get("total_requests", 0) or 0)
+        yahoo_failures = int(raw_yahoo.get("failure", 0) or 0)
+        yahoo_timeouts = int(raw_yahoo.get("timeout", 0) or 0)
+        yahoo_http_429 = int(raw_yahoo.get("http_429", 0) or 0)
         yahoo_latency = raw_yahoo.get("average_latency_ms")
+        # Guard against counter inconsistencies (e.g., pre_cache incrementing success without total_requests)
+        effective_yahoo_success = min(yahoo_success, yahoo_requests) if yahoo_has_total_key else yahoo_success
     elif isinstance(raw_yahoo, (int, float)):
         yahoo_success = int(raw_yahoo)
         yahoo_requests = int(raw_yahoo)
+        yahoo_failures = 0
+        yahoo_timeouts = 0
+        yahoo_http_429 = 0
         yahoo_latency = None
+        effective_yahoo_success = yahoo_success
     else:
         yahoo_success = 0
         yahoo_requests = 0
+        yahoo_failures = 0
+        yahoo_timeouts = 0
+        yahoo_http_429 = 0
         yahoo_latency = None
+        effective_yahoo_success = 0
+
+    has_yahoo_errors = (yahoo_failures > 0 or yahoo_timeouts > 0 or yahoo_http_429 > 0)
 
     if isinstance(raw_paytm, dict):
         paytm_success = int(raw_paytm.get("success", 0) or 0)
@@ -432,7 +448,7 @@ def _get_provider_metadata(mode: str = "LIVE", scan_data: Optional[dict] = None)
         provider_health = "UNKNOWN"
         provider_latency = None
     else:
-        if paytm_authenticated and paytm_success > 0 and yahoo_success == 0 and paytm_fallback == 0:
+        if paytm_authenticated and paytm_success > 0 and yahoo_success == 0 and paytm_fallback == 0 and not has_yahoo_errors:
             provider_name = "Paytm Money (Live)"
             fallback_used = False
             provider_health = "HEALTHY"
@@ -440,14 +456,47 @@ def _get_provider_metadata(mode: str = "LIVE", scan_data: Optional[dict] = None)
             provider_mode = "NATIVE_PAYTM"
             provider_status_detail = "Native Paytm direct feed active; zero fallback invocations."
         elif yahoo_success > 0 or paytm_fallback > 0 or not paytm_authenticated:
-            if paytm_authenticated and paytm_success > 0 and yahoo_success > 0:
+            if paytm_authenticated and paytm_success > 0 and effective_yahoo_success > 0:
                 provider_name = "Paytm Money + Yahoo Finance (Fallback)"
                 provider_mode = "HYBRID_FALLBACK"
-                provider_status_detail = (
-                    "Operating in verified hybrid mode: Daily candles from Paytm Money, "
-                    "minute candles using Yahoo Finance fallback (historically observed Paytm MINUTE HTTP 405 during API tests; "
-                    "per-request error status not recorded in summary telemetry)."
-                )
+                ws_tick_fresh = False
+                if m_status == "OPEN":
+                    try:
+                        from market.paytm_websocket import PaytmLiveBroadcast
+                        pb_ws = getattr(PaytmLiveBroadcast, "_instance", None)
+                        if pb_ws is not None and hasattr(pb_ws, "get_diagnostics"):
+                            ws_diag = pb_ws.get_diagnostics()
+                            ws_stale_threshold = float(getattr(pb_ws, "stale_timeout", 15.0) or 15.0)
+                            ws_connected = bool(ws_diag.get("websocket_connected"))
+                            ws_ticks = int(ws_diag.get("market_ticks_received_total") or 0)
+                            ws_tick_age = ws_diag.get("last_market_tick_age_seconds")
+                            ws_tick_fresh = (
+                                ws_connected
+                                and ws_ticks > 0
+                                and ws_tick_age is not None
+                                and float(ws_tick_age) <= ws_stale_threshold
+                            )
+                    except Exception:
+                        ws_tick_fresh = False
+
+                if has_yahoo_errors:
+                    provider_health = "DEGRADED"
+                    provider_status_detail = (
+                        "Operating in hybrid mode with Yahoo fallback errors recorded "
+                        "(failure/timeout/http_429 > 0)."
+                    )
+                elif m_status == "OPEN" and not ws_tick_fresh:
+                    provider_health = "DEGRADED"
+                    provider_status_detail = (
+                        "Operating in hybrid mode while market is OPEN, but Paytm WebSocket "
+                        "is disconnected or validated ticks are stale/missing."
+                    )
+                else:
+                    provider_health = "HEALTHY"
+                    provider_status_detail = (
+                        "Operating in verified hybrid mode: Paytm Money and Yahoo Finance "
+                        "fallback serving data with zero fallback errors."
+                    )
             else:
                 provider_name = "Yahoo Finance (Fallback)"
                 provider_mode = "YAHOO_FALLBACK_ONLY"
@@ -455,8 +504,8 @@ def _get_provider_metadata(mode: str = "LIVE", scan_data: Optional[dict] = None)
                     "Operating in Yahoo Finance fallback mode (Paytm unauthenticated or historical minute data unavailable; "
                     "per-request error status not recorded in summary telemetry)."
                 )
+                provider_health = "DEGRADED" if (effective_yahoo_success > 0 or paytm_success > 0) else "OFFLINE"
             fallback_used = True
-            provider_health = "DEGRADED" if (yahoo_success > 0 or paytm_success > 0) else "OFFLINE"
             provider_latency = float(yahoo_latency) if yahoo_latency is not None else None
         else:
             provider_name = "UNKNOWN"
