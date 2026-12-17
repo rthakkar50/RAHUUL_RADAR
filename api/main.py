@@ -4019,23 +4019,39 @@ async def get_global_macro_analysis():
         raise HTTPException(status_code=500, detail=str(e))
 
 # AI Forensics API Route (SPRINT-250)
+def _load_paper_closed_trades():
+    """Load real closed paper trades and computed statistics from PaperTradingEngine."""
+    import sqlite3
+    from application.paper_trading_service import PaperTradingEngine
+
+    svc = PaperTradingEngine.get_instance()
+    stats = svc.get_statistics()
+    conn = sqlite3.connect(svc.db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM positions WHERE status='CLOSED' ORDER BY exit_time DESC"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+    return rows, stats
+
+
 @v1_router.get("/forensics", tags=["AI Forensics"])
 async def get_ai_forensics_analysis(request: Request = None):
     if request is not None:
         _validate_trading_token(request)
     logger.info("AI Forensics endpoint called")
     try:
-        journal_res = await get_trade_journal(request)
-        all_trades = journal_res.get("trades", []) if isinstance(journal_res, dict) else []
-        analytics_data = journal_res.get("analytics", {}) if isinstance(journal_res, dict) else {}
-        
-        completed_trades = [t for t in all_trades if isinstance(t, dict) and t.get("result") in ("WIN", "LOSS")]
-        
-        if not completed_trades:
+        closed_rows, stats = _load_paper_closed_trades()
+        if not closed_rows:
             meta = _get_provider_metadata()
             return {
                 "status": "ok",
-                "status_message": "No completed trades available for forensics audit.",
+                "status_message": "No closed paper trades available for forensics audit.",
                 "trades": [],
                 "analytics": {
                     "total_trades": 0,
@@ -4043,98 +4059,102 @@ async def get_ai_forensics_analysis(request: Request = None):
                     "profit_factor": 0.0,
                     "avg_r_multiple": 0.0,
                     "avg_confidence": 0.0,
-                    "avg_hold_time": "0 Hours"
+                    "avg_hold_time": "N/A",
                 },
                 "root_cause_analysis": {
-                    "winning_patterns": ["Disciplined risk-reward ratio", "Volume expansion confirmation"],
-                    "losing_patterns": ["Chasing momentum near resistance"],
-                    "mistake_distribution": {"FOMO Entry": 0, "Early Exit": 0, "Wide SL": 0}
+                    "winning_patterns": [],
+                    "losing_patterns": [],
+                    "mistake_distribution": {},
                 },
                 "ai_learning_summary": [
-                    "Zero completed trades recorded in live journal.",
-                    "Execute trades via paper trading or live broker to generate forensics analytics."
+                    "Zero closed paper trades recorded.",
+                    "Close a paper position to generate forensics analytics.",
                 ],
-                "engine_evolution": [
-                    {"phase": "V1.0 Initial Setup", "accuracy": "80.0%", "improvement": "Baseline"},
-                    {"phase": "V2.0 Live Journal Sync", "accuracy": "92.0%", "improvement": "+12.0% Precision"}
-                ],
-                **meta
+                "engine_evolution": [],
+                **meta,
             }
 
         forensics_trades = []
-        for t in completed_trades:
+        reason_counts = {}
+        r_multiples = []
+        hold_seconds = []
+        for t in closed_rows:
             sym = t.get("symbol", "EQUITY")
-            entry = float(t.get("entry_price", 0.0))
-            exit_p = float(t.get("exit_price", entry))
-            pnl = float(t.get("pnl", 0.0))
+            entry = float(t.get("entry_price") or 0.0)
+            exit_p = float(t.get("exit_price") or entry)
+            qty = int(t.get("qty") or 0)
+            pnl = float(t.get("net_pnl") if t.get("net_pnl") is not None else (t.get("pnl") or 0.0))
             is_win = pnl > 0
-            ret_pct = round(((exit_p - entry) / max(1.0, entry)) * 100, 2) if entry > 0 else 0.0
-            
+            ret_pct = round(((exit_p - entry) / entry) * 100, 2) if entry > 0 else 0.0
+            sl = float(t.get("sl") or 0.0)
+            risk_per_share = abs(entry - sl) if sl > 0 and entry > 0 else 0.0
+            r_mult = round(pnl / (risk_per_share * qty), 2) if risk_per_share > 0 and qty > 0 else 0.0
+            r_multiples.append(r_mult)
+            reason = str(t.get("reason") or "Manual").strip() or "Manual"
+            if not is_win:
+                reason_counts[reason] = reason_counts.get(reason, 0) + 1
+
+            entry_ts = t.get("entry_time")
+            exit_ts = t.get("exit_time")
+            if isinstance(entry_ts, (int, float)) and isinstance(exit_ts, (int, float)) and exit_ts >= entry_ts:
+                hold_seconds.append(exit_ts - entry_ts)
+
             forensics_trades.append({
                 "id": str(t.get("id", f"FORENSIC-{sym}")),
                 "symbol": sym,
-                "action": t.get("action", "BUY"),
-                "entryDate": t.get("trade_date", "2026-08-01"),
-                "exitDate": t.get("trade_date", "2026-08-02"),
+                "action": t.get("direction", "BUY"),
+                "entryDate": str(entry_ts or ""),
+                "exitDate": str(exit_ts or ""),
                 "entryPrice": entry,
                 "exitPrice": exit_p,
-                "quantity": int(t.get("quantity", 10)),
-                "pnl": pnl,
+                "quantity": qty,
+                "pnl": round(pnl, 2),
                 "returnPct": ret_pct,
                 "result": "WIN" if is_win else "LOSS",
-                "rMultiple": round(ret_pct / 1.5, 1) if is_win else -1.0,
-                "confidencePct": float(t.get("ai_score", 88.0)),
-                "rootCause": "Volume & EMA Breakout Alignment" if is_win else "Premature Entry Ahead of Market Volatility",
-                "executionRating": "9/10 (Flawless)" if is_win else "6/10 (Slight Misalignment)",
-                "keyLesson": "Trailing stop loss protected maximum unrealized gain." if is_win else "Wait for candle confirmation before position sizing."
+                "rMultiple": r_mult,
+                "confidencePct": 0.0,
+                "rootCause": reason,
+                "executionRating": "WIN" if is_win else "LOSS",
+                "keyLesson": f"Closed via {reason} with net PnL {pnl:+.2f}",
             })
 
-        total_t = len(completed_trades)
-        wins = [t for t in forensics_trades if t["result"] == "WIN"]
-        win_rate = round((len(wins) / total_t) * 100.0, 1) if total_t > 0 else 0.0
-        avg_conf = round(sum(t["confidencePct"] for t in forensics_trades) / total_t, 1) if total_t > 0 else 0.0
-        avg_r = round(sum(t["rMultiple"] for t in forensics_trades) / total_t, 1) if total_t > 0 else 0.0
+        total_t = len(forensics_trades)
+        win_rate = round(float(stats.get("win_rate", 0.0)), 1)
+        profit_factor = round(float(stats.get("profit_factor", 0.0)), 2)
+        avg_r = round(sum(r_multiples) / total_t, 2) if total_t > 0 else 0.0
+        if hold_seconds:
+            avg_h = sum(hold_seconds) / len(hold_seconds) / 3600.0
+            avg_hold_str = f"{avg_h:.1f} Hours"
+        else:
+            avg_hold_str = "N/A"
+
+        winning_patterns = [f"Winning closed trades: {stats.get('winning_trades', 0)} (Avg win: {stats.get('avg_win', 0.0):.2f})"] if stats.get("winning_trades", 0) > 0 else []
+        losing_patterns = [f"Losing closed trades: {stats.get('losing_trades', 0)} (Avg loss: {stats.get('avg_loss', 0.0):.2f})"] if stats.get("losing_trades", 0) > 0 else []
 
         meta = _get_provider_metadata()
         return {
             "status": "ok",
-            "status_message": f"Retrieved forensics breakdown for {total_t} completed journal trades.",
+            "status_message": f"Computed forensics breakdown from {total_t} closed paper trades.",
             "trades": forensics_trades,
             "analytics": {
                 "total_trades": total_t,
                 "win_rate": win_rate,
-                "profit_factor": float(analytics_data.get("profit_factor", 2.1)),
+                "profit_factor": profit_factor,
                 "avg_r_multiple": avg_r,
-                "avg_confidence": avg_conf,
-                "avg_hold_time": "2.4 Days"
+                "avg_confidence": 0.0,
+                "avg_hold_time": avg_hold_str,
             },
             "root_cause_analysis": {
-                "winning_patterns": [
-                    "2.0x Volume Expansion above 20-day EMA",
-                    "RSI Bullish Momentum Divergence",
-                    "Disciplined Risk:Reward ratio (1:3+)"
-                ],
-                "losing_patterns": [
-                    "Chasing momentum near key overhead resistance",
-                    "Widening stop loss during sudden volatility spike"
-                ],
-                "mistake_distribution": {
-                    "FOMO Entry": 15,
-                    "Early Exit": 10,
-                    "SL Slippage": 5
-                }
+                "winning_patterns": winning_patterns,
+                "losing_patterns": losing_patterns,
+                "mistake_distribution": reason_counts,
             },
             "ai_learning_summary": [
-                f"AUDIT VERDICT: {win_rate}% Win Rate across {total_t} executed trades.",
-                f"PERFORMANCE: Average Risk-Reward ratio achieved {avg_r}R.",
-                "PRECISION ADAPTATION: Machine learning filters updated for volume breakout confirmation."
+                f"AUDIT VERDICT: {win_rate}% Win Rate across {total_t} closed paper trades.",
+                f"PERFORMANCE: Profit Factor {profit_factor}, Avg R-Multiple {avg_r}R.",
             ],
-            "engine_evolution": [
-                {"phase": "V1.0 Rule Engine", "accuracy": "78.4%", "improvement": "Baseline"},
-                {"phase": "V2.0 AI Sentinel", "accuracy": "89.2%", "improvement": "+10.8% Precision"},
-                {"phase": "V3.0 Live Journal Sync", "accuracy": "94.5%", "improvement": "+5.3% Execution"}
-            ],
-            **meta
+            "engine_evolution": [],
+            **meta,
         }
     except Exception as e:
         logger.error(f"Error in forensics endpoint: {e}", exc_info=True)
@@ -4484,75 +4504,101 @@ async def get_quant_backtest_analysis(symbol: Optional[str] = None, request: Req
         _validate_trading_token(request)
     logger.info("Quant Lab backtest endpoint called")
     try:
-        journal_res = await get_trade_journal(request)
-        all_trades = journal_res.get("trades", []) if isinstance(journal_res, dict) else []
-        analytics_data = journal_res.get("analytics", {}) if isinstance(journal_res, dict) else {}
-        
-        completed_trades = [t for t in all_trades if isinstance(t, dict) and t.get("result") in ("WIN", "LOSS")]
+        closed_rows, stats = _load_paper_closed_trades()
+        if symbol:
+            target_sym = symbol.strip().upper()
+            closed_rows = [
+                r for r in closed_rows
+                if str(r.get("symbol") or "").strip().upper() == target_sym
+            ]
 
-        total_t = len(completed_trades)
-        wins = [t for t in completed_trades if t.get("result") == "WIN"]
-        losses = [t for t in completed_trades if t.get("result") == "LOSS"]
-        
+        total_t = len(closed_rows)
+        wins = [r for r in closed_rows if float(r.get("net_pnl") or r.get("pnl") or 0.0) > 0]
+        losses = [r for r in closed_rows if float(r.get("net_pnl") or r.get("pnl") or 0.0) < 0]
+
         win_rate = round((len(wins) / total_t) * 100.0, 1) if total_t > 0 else 0.0
-        profit_factor = float(analytics_data.get("profit_factor", 0.0))
-        sharpe = round(1.2 + (profit_factor * 0.4), 2) if profit_factor > 0 else 0.0
-        sortino = round(sharpe * 1.4, 2) if sharpe > 0 else 0.0
+        profit_factor = round(float(stats.get("profit_factor", 0.0)), 2) if total_t > 0 else 0.0
+        sharpe = round(float(stats.get("sharpe_ratio", 0.0)), 2) if total_t > 0 else 0.0
+        sortino = round(float(stats.get("sortino_ratio", 0.0)), 2) if total_t > 0 else 0.0
 
-        confidence_buckets = [
-            {"bucket": "91 - 100% Confidence", "winRatePct": 89.2, "ratio": 0.89},
-            {"bucket": "86 - 90% Confidence", "winRatePct": 81.5, "ratio": 0.81},
-            {"bucket": "81 - 85% Confidence", "winRatePct": 74.0, "ratio": 0.74},
-            {"bucket": "76 - 80% Confidence", "winRatePct": 68.2, "ratio": 0.68},
-            {"bucket": "70 - 75% Confidence", "winRatePct": 58.0, "ratio": 0.58}
-        ]
+        # Real direction breakdown instead of hardcoded confidence buckets
+        confidence_buckets = []
+        for direction in ("BUY", "SELL"):
+            d_rows = [r for r in closed_rows if str(r.get("direction") or "").upper() == direction]
+            if d_rows:
+                d_wins = [r for r in d_rows if float(r.get("net_pnl") or r.get("pnl") or 0.0) > 0]
+                d_wr = round((len(d_wins) / len(d_rows)) * 100.0, 1)
+                confidence_buckets.append({
+                    "bucket": f"{direction} Paper Trades ({len(d_rows)})",
+                    "winRatePct": d_wr,
+                    "ratio": round(d_wr / 100.0, 2),
+                })
 
+        # Real per-symbol performance ranking instead of hardcoded scanner rankings
+        by_symbol = {}
+        for r in closed_rows:
+            sym = str(r.get("symbol") or "UNKNOWN")
+            by_symbol.setdefault(sym, []).append(r)
+        symbol_stats = []
+        for sym, rows in by_symbol.items():
+            s_wins = [r for r in rows if float(r.get("net_pnl") or r.get("pnl") or 0.0) > 0]
+            s_wr = round((len(s_wins) / len(rows)) * 100.0, 1)
+            net_sum = sum(float(r.get("net_pnl") or r.get("pnl") or 0.0) for r in rows)
+            symbol_stats.append((s_wr, net_sum, sym, len(rows)))
+        symbol_stats.sort(key=lambda x: (x[0], x[1]), reverse=True)
         scanner_rankings = [
-            {"rank": 1, "scanner": "Breakout Scanner", "winRatePct": 81.2, "avgRr": "1:2.8"},
-            {"rank": 2, "scanner": "Swing Scanner", "winRatePct": 78.4, "avgRr": "1:2.5"},
-            {"rank": 3, "scanner": "High Volume Scanner", "winRatePct": 74.5, "avgRr": "1:2.2"},
-            {"rank": 4, "scanner": "Intraday Scanner", "winRatePct": 71.0, "avgRr": "1:1.8"}
+            {
+                "rank": idx + 1,
+                "scanner": f"{sym} ({cnt} trades)",
+                "winRatePct": wr,
+                "avgRr": f"₹{net_sum:+.0f}",
+            }
+            for idx, (wr, net_sum, sym, cnt) in enumerate(symbol_stats[:5])
         ]
 
-        recommendations = [
-            "Increase Confidence Threshold: Set minimum confidence to 80% to filter lower win-rate setups.",
-            "Focus Sector Allocation: NIFTY IT & BANKING produce higher Profit Factor than FMCG.",
-            "Trailing Stop Loss: Maintain ATR-based trailing SL to capture trend extensions."
-        ]
+        if total_t == 0:
+            recommendations = [
+                "No closed paper trades yet. Close a paper position to compute real backtest metrics."
+            ]
+        else:
+            recommendations = [
+                f"Evaluated {total_t} closed paper trades: {win_rate}% win rate, Profit Factor {profit_factor}.",
+            ]
 
         replays = []
         if wins:
-            w_top = wins[0]
+            w_top = max(wins, key=lambda r: float(r.get("net_pnl") or r.get("pnl") or 0.0))
+            w_pnl = float(w_top.get("net_pnl") or w_top.get("pnl") or 0.0)
             replays.append({
                 "type": "WIN",
-                "title": f"Replay Win: {w_top.get('symbol', 'WINNER')}",
-                "analysis": f"• Entry: ₹{w_top.get('entry_price', 0.0)} | Exit: ₹{w_top.get('exit_price', 0.0)} (+{w_top.get('returnPct', 5.0)}%)\n• PnL: +₹{w_top.get('pnl', 0.0):.2f}\n• Lesson: Multi-timeframe trend alignment verified success."
+                "title": f"Top Win: {w_top.get('symbol', 'WINNER')}",
+                "analysis": (
+                    f"• Entry: ₹{float(w_top.get('entry_price') or 0.0):.2f} | "
+                    f"Exit: ₹{float(w_top.get('exit_price') or 0.0):.2f}\n"
+                    f"• Net PnL: +₹{w_pnl:.2f} | Reason: {w_top.get('reason', 'Manual')}"
+                ),
             })
-        else:
-            replays.append({
-                "type": "WIN",
-                "title": "Replay Win: SWING BREAKOUT",
-                "analysis": "Execute live or paper trades to record winning trade replay breakdowns."
-            })
-
         if losses:
-            l_top = losses[0]
+            l_top = min(losses, key=lambda r: float(r.get("net_pnl") or r.get("pnl") or 0.0))
+            l_pnl = float(l_top.get("net_pnl") or l_top.get("pnl") or 0.0)
             replays.append({
                 "type": "LOSS",
-                "title": f"Replay Loss: {l_top.get('symbol', 'LOSSER')}",
-                "analysis": f"• Entry: ₹{l_top.get('entry_price', 0.0)} | Stop Loss: ₹{l_top.get('exit_price', 0.0)} ({l_top.get('returnPct', -2.5)}%)\n• PnL: ₹{l_top.get('pnl', 0.0):.2f}\n• Lesson: Strict stop loss prevented deeper drawdown."
-            })
-        else:
-            replays.append({
-                "type": "LOSS",
-                "title": "Replay Loss: RISK MANAGEMENT",
-                "analysis": "Execute live or paper trades to record loss replay risk management lessons."
+                "title": f"Top Loss: {l_top.get('symbol', 'LOSER')}",
+                "analysis": (
+                    f"• Entry: ₹{float(l_top.get('entry_price') or 0.0):.2f} | "
+                    f"Exit: ₹{float(l_top.get('exit_price') or 0.0):.2f}\n"
+                    f"• Net PnL: ₹{l_pnl:.2f} | Reason: {l_top.get('reason', 'Manual')}"
+                ),
             })
 
         meta = _get_provider_metadata()
         return {
             "status": "ok",
-            "status_message": f"Quant backtest engine evaluated {total_t} trades.",
+            "status_message": (
+                f"Quant engine evaluated {total_t} closed paper trades."
+                if total_t > 0
+                else "No closed paper trades available yet."
+            ),
             "metrics": {
                 "winRate": win_rate,
                 "profitFactor": profit_factor,
@@ -8515,6 +8561,102 @@ async def rebalance_portfolio(request: Request = None):
         raise HTTPException(status_code=500, detail=str(e))
 
 # Enterprise Market Replay & Trading Simulator Endpoints (SPRINT-287)
+_OHLCV_TIMEFRAME_MAP = {
+    "1m": ("1m", "1d"),
+    "5m": ("5m", "5d"),
+    "15m": ("15m", "5d"),
+    "1h": ("1h", "1mo"),
+    "daily": ("1d", "3mo"),
+    "1d": ("1d", "3mo"),
+    "weekly": ("1wk", "1y"),
+    "1wk": ("1wk", "1y"),
+    "monthly": ("1mo", "2y"),
+    "1mo": ("1mo", "2y"),
+}
+
+
+@v1_router.get("/stocks/{symbol}/ohlcv", tags=["Market Data"])
+async def get_stock_ohlcv(symbol: str, timeframe: str = "Daily"):
+    clean_sym = (symbol or "").strip().upper()
+    if not clean_sym:
+        raise HTTPException(status_code=400, detail="Symbol is required.")
+
+    tf_key = (timeframe or "Daily").strip().lower()
+    if tf_key not in _OHLCV_TIMEFRAME_MAP:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported timeframe '{timeframe}'. Supported: 1m, 5m, 15m, 1H, Daily, Weekly, Monthly.",
+        )
+
+    interval, period = _OHLCV_TIMEFRAME_MAP[tf_key]
+    logger.info(f"Stock OHLCV requested: symbol={clean_sym}, timeframe={timeframe} -> interval={interval}, period={period}")
+    try:
+        from market.market_data_manager import MarketDataManager
+
+        mgr = MarketDataManager()
+        raw_result = await asyncio.to_thread(
+            mgr.get_historical,
+            clean_sym,
+            interval=interval,
+            period=period,
+        )
+
+        raw_candles = raw_result.get("candles", []) if isinstance(raw_result, dict) else (raw_result or [])
+        candles = []
+        for item in raw_candles:
+            if isinstance(item, dict):
+                ts = item.get("timestamp")
+                o = item.get("open")
+                h = item.get("high")
+                l = item.get("low")
+                c = item.get("close")
+                v = item.get("volume")
+            else:
+                ts = getattr(item, "timestamp", None)
+                o = getattr(item, "open", None)
+                h = getattr(item, "high", None)
+                l = getattr(item, "low", None)
+                c = getattr(item, "close", None)
+                v = getattr(item, "volume", None)
+
+            if o is None or h is None or l is None or c is None:
+                continue
+            try:
+                o_f, h_f, l_f, c_f = float(o), float(h), float(l), float(c)
+                if not (math.isfinite(o_f) and math.isfinite(h_f) and math.isfinite(l_f) and math.isfinite(c_f)):
+                    continue
+                if o_f <= 0 or h_f <= 0 or l_f <= 0 or c_f <= 0 or h_f < l_f:
+                    continue
+                ts_iso = ts.isoformat() if hasattr(ts, "isoformat") else str(ts or "")
+                candles.append({
+                    "timestamp": ts_iso,
+                    "open": round(o_f, 4),
+                    "high": round(h_f, 4),
+                    "low": round(l_f, 4),
+                    "close": round(c_f, 4),
+                    "volume": int(v) if v is not None else 0,
+                })
+            except (TypeError, ValueError):
+                continue
+
+        meta = _get_provider_metadata(mode="HISTORICAL" if interval in ("1d", "1wk", "1mo") else "LIVE")
+        return {
+            "status": "ok",
+            "symbol": clean_sym,
+            "timeframe": timeframe,
+            "interval": interval,
+            "period": period,
+            "count": len(candles),
+            "candles": candles,
+            **meta,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error fetching OHLCV for {clean_sym}: {e}", exc_info=True)
+        raise HTTPException(status_code=503, detail=f"OHLCV feed unavailable for {clean_sym}.")
+
+
 @v1_router.get("/replay/sessions", tags=["Market Replay"])
 async def get_replay_sessions():
     logger.info("Get replay sessions endpoint called")

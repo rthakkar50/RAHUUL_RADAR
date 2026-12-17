@@ -41,16 +41,23 @@ typedef StockOhlcvLoader = Future<List<StockOhlcvCandle>> Function(
   String timeframe,
 );
 
+typedef WatchlistStatusLoader = Future<bool> Function(String symbol);
+typedef WatchlistToggleHandler = Future<bool> Function(String symbol);
+
 class StockDetailScreen extends StatefulWidget {
   final ScanResultModel result;
   final StockOhlcvLoader? ohlcvLoader;
   final List<StockOhlcvCandle>? initialCandles;
+  final WatchlistStatusLoader? watchlistStatusLoader;
+  final WatchlistToggleHandler? watchlistToggleHandler;
 
   const StockDetailScreen({
     super.key,
     required this.result,
     this.ohlcvLoader,
     this.initialCandles,
+    this.watchlistStatusLoader,
+    this.watchlistToggleHandler,
   });
 
   @override
@@ -73,6 +80,8 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
   bool _isLoadingChart = false;
   String? _chartError;
   bool _hasInvalidCandles = false;
+  bool _isWatchlisted = false;
+  bool _isUpdatingWatchlist = false;
 
   @override
   void initState() {
@@ -81,6 +90,60 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
       _applyCandles(widget.initialCandles!);
     } else if (widget.ohlcvLoader != null) {
       _loadChartData(_selectedTimeframe);
+    }
+    if (widget.watchlistStatusLoader != null) {
+      _loadWatchlistStatus();
+    }
+  }
+
+  Future<void> _loadWatchlistStatus() async {
+    final loader = widget.watchlistStatusLoader;
+    if (loader == null) return;
+    try {
+      final saved = await loader(widget.result.symbol);
+      if (!mounted) return;
+      setState(() {
+        _isWatchlisted = saved;
+      });
+    } catch (_) {
+      // Keep default false silently on initial star-state fetch
+    }
+  }
+
+  Future<void> _toggleWatchlist() async {
+    final handler = widget.watchlistToggleHandler;
+    if (handler == null || _isUpdatingWatchlist) return;
+    setState(() {
+      _isUpdatingWatchlist = true;
+    });
+    try {
+      final nextState = await handler(widget.result.symbol);
+      if (!mounted) return;
+      setState(() {
+        _isWatchlisted = nextState;
+        _isUpdatingWatchlist = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            nextState
+                ? '${widget.result.symbol} added to Watchlist'
+                : '${widget.result.symbol} removed from Watchlist',
+          ),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isUpdatingWatchlist = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Watchlist update failed: $e'),
+          duration: const Duration(seconds: 3),
+        ),
+      );
     }
   }
 
@@ -226,12 +289,26 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
         ),
         actions: [
           IconButton(
-            icon: Icon(
-              Icons.star_border,
-              color: colors.onSurface.withValues(alpha: 0.35),
-            ),
-            tooltip: 'Watchlist unavailable (read-only)',
-            onPressed: null,
+            icon: _isUpdatingWatchlist
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Icon(
+                    _isWatchlisted ? Icons.star : Icons.star_border,
+                    color: widget.watchlistToggleHandler == null
+                        ? colors.onSurface.withValues(alpha: 0.35)
+                        : (_isWatchlisted ? Colors.amber : colors.onSurface),
+                  ),
+            tooltip: widget.watchlistToggleHandler == null
+                ? 'Watchlist unavailable (read-only)'
+                : (_isWatchlisted
+                    ? 'Remove from Watchlist'
+                    : 'Add to Watchlist'),
+            onPressed: widget.watchlistToggleHandler == null
+                ? null
+                : _toggleWatchlist,
           ),
           IconButton(
             icon: Icon(

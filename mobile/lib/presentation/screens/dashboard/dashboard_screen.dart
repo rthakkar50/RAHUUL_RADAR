@@ -4,6 +4,8 @@ import '../../../core/theme/app_design_system.dart';
 import '../../../data/models/dashboard_data_model.dart';
 import '../../../data/models/scan_result_model.dart';
 import '../../../data/repositories/dashboard_repository.dart';
+import '../../../data/repositories/stock_ohlcv_repository.dart';
+import '../../../data/repositories/watchlist_repository.dart';
 import '../news/ai_news_screen.dart';
 import '../notifications/notification_screen.dart';
 import '../profile/user_profile_screen.dart';
@@ -619,7 +621,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return InkWell(
       onTap: () => Navigator.push(
         context,
-        MaterialPageRoute(builder: (_) => StockDetailScreen(result: item)),
+        MaterialPageRoute(
+          builder: (_) => StockDetailScreen(
+            result: item,
+            ohlcvLoader: StockOhlcvRepository().fetchOhlcv,
+            watchlistStatusLoader: WatchlistRepository().isWatchlisted,
+            watchlistToggleHandler: WatchlistRepository().toggleSymbol,
+          ),
+        ),
       ),
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 11),

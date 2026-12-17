@@ -290,6 +290,8 @@ class TestStep199SecurityRemediation(unittest.TestCase):
             ("GET", "/api/v1/risk/drawdown/audit"),
             # Stage-11B paper position SL/Target modification (_validate_trading_token)
             ("POST", "/api/v1/paper-trading/positions/{pos_id}/modify-levels"),
+            # Stage-15A stock historical OHLCV endpoint
+            ("GET", "/api/v1/stocks/{symbol}/ohlcv"),
         }
         self.assertEqual(extra, approved_extension_routes, f"Unexpected extra routes: {extra - approved_extension_routes}")
         self.assertEqual(len(registered_set), len(approved_87_routes) + len(approved_extension_routes))

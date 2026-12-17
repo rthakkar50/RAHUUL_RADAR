@@ -8,6 +8,8 @@ import '../../../data/models/scan_result_model.dart';
 import '../../../data/repositories/live_holdings_repository.dart';
 import '../../../data/repositories/order_repository.dart';
 import '../../../data/repositories/scanner_repository.dart';
+import '../../../data/repositories/stock_ohlcv_repository.dart';
+import '../../../data/repositories/watchlist_repository.dart';
 import '../../widgets/scanner_loading_shimmer.dart';
 import '../stock_detail/stock_detail_screen.dart';
 import 'widgets/scanner_summary_panel.dart';
@@ -699,6 +701,9 @@ class _ScannerScreenState extends State<ScannerScreen>
 
   final Set<String> _heldSymbols = {};
   final Set<String> _pendingOrderSymbols = {};
+  List<String> _savedWatchlistSymbols = [];
+  bool _isSavedWatchlistLoading = false;
+  String? _savedWatchlistError;
 
   ScanResultModel? _compareItemA;
   ScanResultModel? _compareItemB;
@@ -1052,15 +1057,58 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
+  Future<void> _fetchSavedWatchlist() async {
+    if (_isSavedWatchlistLoading) return;
+    _isSavedWatchlistLoading = true;
+    try {
+      final symbols = await WatchlistRepository().fetchDefaultWatchlistSymbols();
+      if (!mounted) return;
+      setState(() {
+        _savedWatchlistSymbols = symbols;
+        _savedWatchlistError = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _savedWatchlistError = e.toString();
+      });
+    } finally {
+      _isSavedWatchlistLoading = false;
+    }
+  }
+
+  Future<void> _removeSavedWatchlistSymbol(String symbol) async {
+    try {
+      await WatchlistRepository().toggleSymbol(symbol);
+      await _fetchSavedWatchlist();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not remove $symbol: $e')),
+      );
+    }
+  }
+
   Future<void> _fetchWatchlistData() async {
-    await Future.wait([_fetchWatchlistHoldings(), _fetchWatchlistOrders()]);
+    await Future.wait([
+      _fetchWatchlistHoldings(),
+      _fetchWatchlistOrders(),
+      _fetchSavedWatchlist(),
+    ]);
   }
 
   void _openDetail(ScanResultModel item) {
     Navigator.push(
       context,
-      MaterialPageRoute(builder: (_) => StockDetailScreen(result: item)),
-    );
+      MaterialPageRoute(
+        builder: (_) => StockDetailScreen(
+          result: item,
+          ohlcvLoader: StockOhlcvRepository().fetchOhlcv,
+          watchlistStatusLoader: WatchlistRepository().isWatchlisted,
+          watchlistToggleHandler: WatchlistRepository().toggleSymbol,
+        ),
+      ),
+    ).then((_) => _fetchSavedWatchlist());
   }
 
   void _showCompareModal(ScanResultModel a, ScanResultModel b) {
@@ -2796,6 +2844,73 @@ class _ScannerScreenState extends State<ScannerScreen>
     return widgets;
   }
 
+  List<Widget> _buildSavedWatchlistSectionWidgets() {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final widgets = <Widget>[
+      _buildWatchlistSectionHeader(
+        title: 'SAVED WATCHLIST',
+        accentColor: colors.primary,
+        badgeText: '${_savedWatchlistSymbols.length} SAVED',
+      ),
+    ];
+
+    if (_savedWatchlistError != null && _savedWatchlistSymbols.isEmpty) {
+      widgets.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Text(
+            'Saved watchlist unavailable: $_savedWatchlistError',
+            style: TextStyle(fontSize: 12, color: colors.error),
+          ),
+        ),
+      );
+      return widgets;
+    }
+
+    if (_savedWatchlistSymbols.isEmpty) {
+      widgets.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          child: Text(
+            'No saved watchlist symbols yet. Tap the star icon on any stock to save it.',
+            style: TextStyle(
+              fontSize: 12,
+              color: colors.onSurface.withValues(alpha: 0.65),
+            ),
+          ),
+        ),
+      );
+      return widgets;
+    }
+
+    for (final sym in _savedWatchlistSymbols) {
+      widgets.add(
+        Card(
+          margin: const EdgeInsets.only(bottom: 8),
+          child: ListTile(
+            dense: true,
+            leading: const Icon(Icons.star, color: Colors.amber, size: 20),
+            title: Text(
+              sym,
+              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+            ),
+            subtitle: const Text(
+              'Primary Breakouts',
+              style: TextStyle(fontSize: 11),
+            ),
+            trailing: IconButton(
+              icon: const Icon(Icons.delete_outline, size: 18),
+              tooltip: 'Remove from Watchlist',
+              onPressed: () => _removeSavedWatchlistSymbol(sym),
+            ),
+          ),
+        ),
+      );
+    }
+    return widgets;
+  }
+
   Widget _buildWatchlistTab() {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
@@ -2803,11 +2918,15 @@ class _ScannerScreenState extends State<ScannerScreen>
       ('ALL', 'ALL'),
       ('HOLDINGS', 'HOLDINGS'),
       ('PENDING ORDERS', 'Pending Orders'),
+      ('SAVED', 'Saved'),
     ];
     final showHoldings =
         _watchlistFilter == 'ALL' || _watchlistFilter == 'HOLDINGS';
     final showOrders =
         _watchlistFilter == 'ALL' || _watchlistFilter == 'PENDING ORDERS';
+    final showSaved =
+        _watchlistFilter == 'SAVED' ||
+        (_watchlistFilter == 'ALL' && _savedWatchlistSymbols.isNotEmpty);
 
     return Column(
       children: [
@@ -2863,6 +2982,7 @@ class _ScannerScreenState extends State<ScannerScreen>
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
               children: [
+                if (showSaved) ..._buildSavedWatchlistSectionWidgets(),
                 if (showHoldings) ..._buildLiveHoldingsSectionWidgets(),
                 if (showOrders) ..._buildPendingOrdersSectionWidgets(),
               ],

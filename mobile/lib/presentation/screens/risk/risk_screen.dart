@@ -126,7 +126,7 @@ class RiskRepository {
     http.Client? client,
     String? baseUrl,
     NetworkManager? networkManager,
-  })  : _client = client,
+  }) : _client = client, // ignore: prefer_initializing_formals
         _baseOverride = baseUrl,
         _net = networkManager ?? NetworkManager.instance;
 

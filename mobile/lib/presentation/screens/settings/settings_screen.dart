@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import '../../../core/network/api_config.dart';
 import '../../../core/network/network_manager.dart';
 import '../../../core/theme/theme_controller.dart';
+import '../forensics/ai_forensics_screen.dart';
 import '../profile/user_profile_screen.dart';
+import '../quant_lab/quant_lab_screen.dart';
 import '../risk/ai_risk_command_center_screen.dart';
 import '../risk/risk_screen.dart';
 import 'broker_settings_screen.dart';
@@ -336,6 +338,62 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     context,
                     MaterialPageRoute(
                       builder: (_) => const AiRiskCommandCenterScreen(),
+                    ),
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(
+                    Icons.science_outlined,
+                    color: Colors.cyanAccent,
+                  ),
+                  title: const Text(
+                    'Quant Lab',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                  ),
+                  subtitle: Text(
+                    'Paper trade backtest metrics & direction breakdown',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.onSurface.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: colors.onSurface.withValues(alpha: 0.5),
+                  ),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => const QuantLabScreen(),
+                    ),
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(
+                    Icons.biotech_outlined,
+                    color: Colors.amberAccent,
+                  ),
+                  title: const Text(
+                    'AI Forensics',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                  ),
+                  subtitle: Text(
+                    'Closed paper trade root-cause & R-multiple audit',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.onSurface.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: colors.onSurface.withValues(alpha: 0.5),
+                  ),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => const AiForensicsScreen(),
                     ),
                   ),
                 ),

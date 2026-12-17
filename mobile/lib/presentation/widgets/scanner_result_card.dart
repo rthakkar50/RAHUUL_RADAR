@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../data/models/scan_result_model.dart';
+import '../../data/repositories/stock_ohlcv_repository.dart';
+import '../../data/repositories/watchlist_repository.dart';
 import '../screens/stock_detail/stock_detail_screen.dart';
 
 class ScannerResultCard extends StatelessWidget {
@@ -27,7 +29,12 @@ class ScannerResultCard extends StatelessWidget {
           Navigator.push(
             context,
             MaterialPageRoute(
-              builder: (_) => StockDetailScreen(result: result),
+              builder: (_) => StockDetailScreen(
+                result: result,
+                ohlcvLoader: StockOhlcvRepository().fetchOhlcv,
+                watchlistStatusLoader: WatchlistRepository().isWatchlisted,
+                watchlistToggleHandler: WatchlistRepository().toggleSymbol,
+              ),
             ),
           );
         },

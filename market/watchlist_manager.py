@@ -21,7 +21,9 @@ class WatchlistManager:
         return conn
 
     def _init_db(self):
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        db_dir = os.path.dirname(self.db_path)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
         conn = self._get_connection()
         cursor = conn.cursor()
         

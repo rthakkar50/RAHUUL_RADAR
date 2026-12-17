@@ -1,9 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/presentation/screens/dashboard/dashboard_screen.dart';
-import 'package:mobile/presentation/screens/forensics/ai_forensics_screen.dart';
 import 'package:mobile/presentation/screens/news/ai_news_screen.dart';
-import 'package:mobile/presentation/screens/quant_lab/quant_lab_screen.dart';
 import 'package:mobile/presentation/screens/risk/ai_risk_command_center_screen.dart';
 import 'package:mobile/presentation/screens/sentinel/ai_sentinel_screen.dart';
 import 'package:mobile/presentation/screens/settings/settings_screen.dart';
@@ -91,21 +89,12 @@ void main() {
     );
 
     testWidgets(
-      'Blocked screens (QuantLabScreen, AiForensicsScreen) remain unlinked from Settings & Dashboard',
+      'QuantLabScreen and AiForensicsScreen are linked from Settings (Stage-15C)',
       (tester) async {
         await tester.pumpWidget(const MaterialApp(home: SettingsScreen()));
         await tester.pump();
-        expect(find.text('Quant Lab'), findsNothing);
-        expect(find.text('AI Forensics'), findsNothing);
-        expect(find.byType(QuantLabScreen), findsNothing);
-        expect(find.byType(AiForensicsScreen), findsNothing);
-
-        await tester.pumpWidget(
-          MaterialApp(home: DashboardScreen(onNavigate: (_) {})),
-        );
-        await tester.pump();
-        expect(find.byTooltip('Quant Lab'), findsNothing);
-        expect(find.byTooltip('AI Forensics'), findsNothing);
+        expect(find.text('Quant Lab'), findsOneWidget);
+        expect(find.text('AI Forensics'), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 10));

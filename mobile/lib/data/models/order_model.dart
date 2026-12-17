@@ -153,8 +153,9 @@ class OrderBookItemModel {
       if (parsedNum == null ||
           parsedNum.isNaN ||
           parsedNum.isInfinite ||
-          parsedNum < 0)
+          parsedNum < 0) {
         return null;
+      }
       if (parsedNum == parsedNum.truncateToDouble()) return parsedNum.toInt();
       return null;
     }
@@ -171,8 +172,9 @@ class OrderBookItemModel {
       final s = val.trim();
       if (s.isEmpty) return null;
       final parsed = double.tryParse(s);
-      if (parsed == null || parsed.isNaN || parsed.isInfinite || parsed < 0)
+      if (parsed == null || parsed.isNaN || parsed.isInfinite || parsed < 0) {
         return null;
+      }
       return parsed;
     }
     return null;
