@@ -78,55 +78,53 @@ class GlobalMacroRepository {
   factory GlobalMacroRepository() => _instance;
   GlobalMacroRepository._internal();
 
-  Future<GlobalMacroResponseModel> getMacroData() async {
-    final url = '${ApiConfig.baseUrl}/macro';
+  Future<GlobalMacroResponseModel> getMacroData({
+    http.Client? client,
+    String? baseUrl,
+  }) async {
+    final url = '${baseUrl ?? ApiConfig.baseUrl}/macro';
     debugPrint('[RUN-AUDIT] [GlobalMacroRepository] Fetching live Global Macro from: $url');
 
-    try {
-      final response = await http
-          .get(Uri.parse(url), headers: ApiConfig.defaultHeaders())
-          .timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
+    final uri = Uri.parse(url);
+    final headers = ApiConfig.defaultHeaders();
+    final response = client != null
+        ? await client.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds))
+        : await http.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
 
-      debugPrint('[RUN-AUDIT] [GlobalMacroRepository] Response status: ${response.statusCode}');
+    debugPrint('[RUN-AUDIT] [GlobalMacroRepository] Response status: ${response.statusCode}');
 
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> data = json.decode(response.body);
+    if (response.statusCode == 200) {
+      final Map<String, dynamic> data = json.decode(response.body) as Map<String, dynamic>;
 
-        final rawIndices = data['global_indices'] as List<dynamic>? ?? [];
-        final indices = rawIndices
-            .map((item) => GlobalMarketTickerModel.fromJson(item as Map<String, dynamic>))
-            .toList();
+      final rawIndices = data['global_indices'] as List<dynamic>? ?? [];
+      final indices = rawIndices
+          .map((item) => GlobalMarketTickerModel.fromJson(item as Map<String, dynamic>))
+          .toList();
 
-        final rawCommodities = data['commodities'] as List<dynamic>? ?? [];
-        final commodities = rawCommodities
-            .map((item) => GlobalMarketTickerModel.fromJson(item as Map<String, dynamic>))
-            .toList();
+      final rawCommodities = data['commodities'] as List<dynamic>? ?? [];
+      final commodities = rawCommodities
+          .map((item) => GlobalMarketTickerModel.fromJson(item as Map<String, dynamic>))
+          .toList();
 
-        final rawCalendar = data['economic_calendar'] as List<dynamic>? ?? [];
-        final calendar = rawCalendar
-            .map((item) => EconomicEventModel.fromJson(item as Map<String, dynamic>))
-            .toList();
+      final rawCalendar = data['economic_calendar'] as List<dynamic>? ?? [];
+      final calendar = rawCalendar
+          .map((item) => EconomicEventModel.fromJson(item as Map<String, dynamic>))
+          .toList();
 
-        final rawBriefing = data['daily_briefing'] as List<dynamic>? ?? [];
-        final briefing = rawBriefing.map((e) => e.toString()).toList();
+      final rawBriefing = data['daily_briefing'] as List<dynamic>? ?? [];
+      final briefing = rawBriefing.map((e) => e.toString()).toList();
 
-        return GlobalMacroResponseModel(
-          globalIndices: indices,
-          commodities: commodities,
-          economicCalendar: calendar,
-          dailyBriefing: briefing,
-        );
-      }
-    } catch (e, st) {
-      debugPrint('[RUN-AUDIT] [GlobalMacroRepository] EXCEPTION: $e\n$st');
+      return GlobalMacroResponseModel(
+        globalIndices: indices,
+        commodities: commodities,
+        economicCalendar: calendar,
+        dailyBriefing: briefing,
+      );
     }
-
-    return GlobalMacroResponseModel(
-      globalIndices: getGlobalIndices(),
-      commodities: getCommodities(),
-      economicCalendar: getEconomicCalendar(),
-      dailyBriefing: getDailyBriefing(),
-    );
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      throw Exception('Authentication required for Global Macro (HTTP ${response.statusCode}).');
+    }
+    throw Exception('Failed to load Global Macro (HTTP ${response.statusCode}).');
   }
 
   List<GlobalMarketTickerModel> getGlobalIndices() {

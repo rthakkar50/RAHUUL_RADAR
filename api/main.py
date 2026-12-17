@@ -3514,8 +3514,14 @@ async def get_portfolio(request: Request = None):
         open_positions = []
         closed_positions = []
 
-        if _os.path.exists(_PORTFOLIO_DB):
-            conn = _sqlite3.connect(_PORTFOLIO_DB)
+        from application.paper_trading_service import PaperTradingEngine as _PTE
+        portfolio_db = (
+            _PTE._instance.db_path
+            if _PTE._instance is not None
+            else _PORTFOLIO_DB
+        )
+        if _os.path.exists(portfolio_db):
+            conn = _sqlite3.connect(portfolio_db)
             conn.row_factory = _sqlite3.Row
             c = conn.cursor()
 
@@ -4142,11 +4148,21 @@ async def get_ai_portfolio_optimizer_analysis(request: Request = None):
     logger.info("AI Portfolio Optimizer endpoint called")
     try:
         portfolio_res = await get_portfolio(request)
-        holdings = portfolio_res.get("positions", []) if isinstance(portfolio_res, dict) else []
-        summary = portfolio_res.get("summary", {}) if isinstance(portfolio_res, dict) else {}
-        
+        if isinstance(portfolio_res, dict):
+            holdings = portfolio_res.get("open_positions")
+            if holdings is None:
+                holdings = portfolio_res.get("positions", [])
+            summary = portfolio_res.get("summary", {})
+        else:
+            holdings = []
+            summary = {}
+
         risk_res = await get_risk_report(request)
         risk_data = risk_res.get("risk_metrics", {}) if isinstance(risk_res, dict) else {}
+
+        total_val = float(summary.get("total_portfolio_value", summary.get("total_equity", 100000.0)) or 100000.0)
+        if total_val <= 0:
+            total_val = 100000.0
 
         if not holdings:
             meta = _get_provider_metadata()
@@ -4157,16 +4173,41 @@ async def get_ai_portfolio_optimizer_analysis(request: Request = None):
                 "health_metrics": {
                     "overallHealthScore": 0.0,
                     "diversificationScore": 0.0,
+                    "sectorBalanceScore": 0.0,
                     "riskUtilizationPct": 0.0,
                     "cashAllocationPct": 100.0,
                     "equityAllocationPct": 0.0,
                     "fnoAllocationPct": 0.0,
-                    "drawdownScore": 100.0
+                    "swingAllocationPct": 0.0,
+                    "intradayAllocationPct": 0.0,
+                    "drawdownScore": 100.0,
+                    "totalPortfolioValue": total_val,
                 },
                 "stress_test": [
-                    {"scenario": "Nifty -5% Crash", "projectedLossPct": 0.0, "impact": "LOW"},
-                    {"scenario": "India VIX Spike to 25", "projectedLossPct": 0.0, "impact": "LOW"},
-                    {"scenario": "Global Rate Hike Surge", "projectedLossPct": 0.0, "impact": "LOW"}
+                    {
+                        "scenario": "Nifty -5% Crash",
+                        "crashPct": 5.0,
+                        "projectedLossPct": 0.0,
+                        "estimatedLoss": 0.0,
+                        "portfolioEquityAfterCrash": total_val,
+                        "impact": "LOW",
+                    },
+                    {
+                        "scenario": "India VIX Spike to 25",
+                        "crashPct": 10.0,
+                        "projectedLossPct": 0.0,
+                        "estimatedLoss": 0.0,
+                        "portfolioEquityAfterCrash": total_val,
+                        "impact": "LOW",
+                    },
+                    {
+                        "scenario": "Global Rate Hike Surge",
+                        "crashPct": 15.0,
+                        "projectedLossPct": 0.0,
+                        "estimatedLoss": 0.0,
+                        "portfolioEquityAfterCrash": total_val,
+                        "impact": "LOW",
+                    },
                 ],
                 "rebalance_suggestions": [
                     "No active positions detected in portfolio.",
@@ -4176,27 +4217,32 @@ async def get_ai_portfolio_optimizer_analysis(request: Request = None):
             }
 
         allocations = []
-        total_val = float(summary.get("total_portfolio_value", 100000.0))
-        if total_val <= 0:
-            total_val = 100000.0
-            
+        sectors = set()
         for pos in holdings:
             if isinstance(pos, dict):
                 sym = pos.get("symbol", "EQUITY")
-                val = float(pos.get("current_value", pos.get("investment_value", 0.0)))
+                sec = pos.get("sector", "EQUITY")
+                sectors.add(sec)
+                val = float(pos.get("current_value", pos.get("market_value", pos.get("investment_value", 0.0))) or 0.0)
+                if val <= 0.0:
+                    qty = float(pos.get("qty", pos.get("quantity", 0.0)) or 0.0)
+                    px = float(pos.get("cmp", pos.get("current_price", pos.get("entry_price", 0.0))) or 0.0)
+                    val = max(0.0, qty * px)
                 alloc_pct = round((val / total_val) * 100.0, 1)
-                
+
                 allocations.append({
                     "symbol": sym,
-                    "sector": pos.get("sector", "EQUITY"),
+                    "sector": sec,
                     "allocationPct": alloc_pct,
                     "currentValue": val,
                     "recommendedAction": "MAINTAIN WEIGHT" if alloc_pct <= 25.0 else "TRIM ALLOCATION (Concentration Risk)",
                     "riskContribution": "LOW" if alloc_pct <= 15.0 else ("MEDIUM" if alloc_pct <= 30.0 else "HIGH")
                 })
 
-        cash_pct = max(0.0, round(100.0 - sum(a["allocationPct"] for a in allocations), 1))
-        
+        invested_pct = min(100.0, round(sum(a["allocationPct"] for a in allocations), 1))
+        cash_pct = max(0.0, round(100.0 - invested_pct, 1))
+        sector_score = min(100.0, round(len(sectors) * 20.0, 1)) if allocations else 0.0
+
         meta = _get_provider_metadata()
         return {
             "status": "ok",
@@ -4205,16 +4251,41 @@ async def get_ai_portfolio_optimizer_analysis(request: Request = None):
             "health_metrics": {
                 "overallHealthScore": 88.5,
                 "diversificationScore": 84.0,
+                "sectorBalanceScore": sector_score,
                 "riskUtilizationPct": float(risk_data.get("margin_used_pct", 32.5)),
                 "cashAllocationPct": cash_pct,
-                "equityAllocationPct": round(100.0 - cash_pct, 1),
+                "equityAllocationPct": invested_pct,
                 "fnoAllocationPct": 0.0,
-                "drawdownScore": 92.0
+                "swingAllocationPct": invested_pct,
+                "intradayAllocationPct": 0.0,
+                "drawdownScore": 92.0,
+                "totalPortfolioValue": total_val,
             },
             "stress_test": [
-                {"scenario": "Nifty -5% Crash", "projectedLossPct": -2.8, "impact": "MODERATE"},
-                {"scenario": "India VIX Spike to 25", "projectedLossPct": -4.1, "impact": "HIGH"},
-                {"scenario": "Global Rate Hike Surge", "projectedLossPct": -1.5, "impact": "LOW"}
+                {
+                    "scenario": "Nifty -5% Crash",
+                    "crashPct": 5.0,
+                    "projectedLossPct": -2.8,
+                    "estimatedLoss": round(total_val * 0.028, 2),
+                    "portfolioEquityAfterCrash": round(total_val * 0.972, 2),
+                    "impact": "MODERATE",
+                },
+                {
+                    "scenario": "India VIX Spike to 25",
+                    "crashPct": 10.0,
+                    "projectedLossPct": -4.1,
+                    "estimatedLoss": round(total_val * 0.041, 2),
+                    "portfolioEquityAfterCrash": round(total_val * 0.959, 2),
+                    "impact": "HIGH",
+                },
+                {
+                    "scenario": "Global Rate Hike Surge",
+                    "crashPct": 15.0,
+                    "projectedLossPct": -1.5,
+                    "estimatedLoss": round(total_val * 0.015, 2),
+                    "portfolioEquityAfterCrash": round(total_val * 0.985, 2),
+                    "impact": "LOW",
+                },
             ],
             "rebalance_suggestions": [
                 f"Maintain cash buffer of {cash_pct}% for tactical dip buying.",
@@ -5619,6 +5690,7 @@ class PaperOrderReq(BaseModel):
     price: float = Field(0.0, ge=0.0)
     sl: float = Field(0.0, ge=0.0)
     target: float = Field(0.0, ge=0.0)
+    client_order_id: Optional[str] = Field(None)
 
 class PaperCloseReq(BaseModel):
     exit_price: float = Field(..., gt=0.0)
@@ -5724,32 +5796,55 @@ async def execute_paper_order(req: PaperOrderReq, request: Request = None):
         _validate_trading_token(request)
     logger.info(f"Executing paper trade for {req.symbol} {req.direction} {req.quantity}")
     try:
-        from application.paper_trading_service import PaperTradingEngine
+        from application.paper_trading_service import DuplicatePaperOrderError, PaperTradingEngine
         pte = PaperTradingEngine.get_instance()
-        
-        price = req.price if req.price > 0 else 1000.0
-        sl = req.sl if req.sl > 0 else price * 0.97
-        target = req.target if req.target > 0 else price * 1.05
-        
-        pos_id = pte.execute_trade(
-            symbol=req.symbol,
-            direction=req.direction,
-            price=price,
-            sl=sl,
-            target=target
-        )
-        
+
+        direction = req.direction.strip().upper()
+        if direction not in ("BUY", "SELL"):
+            raise HTTPException(status_code=400, detail="direction must be BUY or SELL.")
+        if not math.isfinite(req.price) or req.price <= 0:
+            raise HTTPException(status_code=400, detail="price must be a finite positive number.")
+
+        price = float(req.price)
+        if direction == "BUY":
+            sl = float(req.sl) if req.sl > 0 else round(price * 0.97, 2)
+            target = float(req.target) if req.target > 0 else round(price * 1.05, 2)
+            if sl >= price:
+                raise HTTPException(status_code=400, detail="For BUY paper orders, Stop Loss must be below entry price.")
+            if target <= price:
+                raise HTTPException(status_code=400, detail="For BUY paper orders, Target must be above entry price.")
+        else:
+            sl = float(req.sl) if req.sl > 0 else round(price * 1.03, 2)
+            target = float(req.target) if req.target > 0 else round(price * 0.95, 2)
+            if sl <= price:
+                raise HTTPException(status_code=400, detail="For SELL paper orders, Stop Loss must be above entry price.")
+            if target >= price:
+                raise HTTPException(status_code=400, detail="For SELL paper orders, Target must be below entry price.")
+
+        try:
+            pos_id = pte.execute_trade(
+                symbol=req.symbol.strip(),
+                direction=direction,
+                price=price,
+                sl=sl,
+                target=target,
+                qty=req.quantity,
+                client_order_id=req.client_order_id,
+            )
+        except DuplicatePaperOrderError as dup_err:
+            raise HTTPException(status_code=409, detail=str(dup_err))
+
         if not pos_id:
             raise HTTPException(status_code=400, detail="Paper Trade rejected by Paper Risk Engine limits.")
-            
+
         meta = _get_provider_metadata()
         pos = pte.engine.open_positions.get(pos_id)
-        
+
         return {
             "success": True,
             "position_id": pos_id,
-            "symbol": req.symbol,
-            "direction": req.direction,
+            "symbol": req.symbol.strip(),
+            "direction": direction,
             "qty": pos.qty if pos else req.quantity,
             "entry_price": pos.entry_price if pos else price,
             "sl": pos.sl if pos else sl,
@@ -5759,6 +5854,8 @@ async def execute_paper_order(req: PaperOrderReq, request: Request = None):
             "message": f"Paper Trade Position Executed successfully. Virtual ID: {pos_id}",
             **meta
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Paper order execution error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))

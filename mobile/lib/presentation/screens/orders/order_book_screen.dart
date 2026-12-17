@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../../data/models/order_model.dart';
 import '../../../data/repositories/order_repository.dart';
+import 'order_entry_screen.dart';
 
 class OrderBookScreen extends StatefulWidget {
   final OrderRepository? repository;
@@ -655,10 +656,26 @@ class _OrderBookScreenState extends State<OrderBookScreen> with SingleTickerProv
               child: const Icon(Icons.receipt_long, color: Colors.black, size: 18),
             ),
             const SizedBox(width: 8),
-            const Text('Institutional Order & Trade Terminal', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+            const Expanded(
+              child: Text(
+                'Institutional Order & Trade Terminal',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+              ),
+            ),
           ],
         ),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.note_add_outlined),
+            tooltip: 'Order Entry',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => const OrderEntryScreen(),
+              ),
+            ),
+          ),
           IconButton(icon: const Icon(Icons.refresh), onPressed: _refreshAll),
         ],
         bottom: TabBar(

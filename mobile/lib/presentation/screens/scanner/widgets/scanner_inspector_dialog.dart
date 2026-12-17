@@ -276,31 +276,11 @@ class ScannerInspectorDialog extends StatelessWidget {
                   ),
                   child: Column(
                     children: [
-                      _buildScoreRow(
-                        'Trend Score',
-                        scores['trend'] ?? 50.0,
-                        theme,
-                      ),
-                      _buildScoreRow(
-                        'Momentum Score',
-                        scores['momentum'] ?? 50.0,
-                        theme,
-                      ),
-                      _buildScoreRow(
-                        'Structure Score',
-                        scores['structure'] ?? 50.0,
-                        theme,
-                      ),
-                      _buildScoreRow(
-                        'Volume Score',
-                        scores['volume'] ?? 50.0,
-                        theme,
-                      ),
-                      _buildScoreRow(
-                        'Risk Score',
-                        scores['risk'] ?? 50.0,
-                        theme,
-                      ),
+                      _buildScoreRow('Trend Score', scores['trend'], theme),
+                      _buildScoreRow('Momentum Score', scores['momentum'], theme),
+                      _buildScoreRow('Structure Score', scores['structure'], theme),
+                      _buildScoreRow('Volume Score', scores['volume'], theme),
+                      _buildScoreRow('Risk Score', scores['risk'], theme),
                     ],
                   ),
                 ),
@@ -326,40 +306,36 @@ class ScannerInspectorDialog extends StatelessWidget {
                     children: [
                       _buildIndicatorChip(
                         'RSI (14)',
-                        (indicators['rsi'] as num?)?.toStringAsFixed(1) ??
-                            '55.0',
+                        _formatNumber(indicators['rsi'], decimals: 1),
                       ),
                       _buildIndicatorChip(
                         'ADX (14)',
-                        (indicators['adx'] as num?)?.toStringAsFixed(1) ??
-                            '25.0',
+                        _formatNumber(indicators['adx'], decimals: 1),
                       ),
                       _buildIndicatorChip(
                         'EMA 20',
-                        '₹${(indicators['ema_20'] as num?)?.toStringAsFixed(1) ?? '--'}',
+                        _formatCurrency(indicators['ema_20'], decimals: 1),
                       ),
                       _buildIndicatorChip(
                         'EMA 50',
-                        '₹${(indicators['ema_50'] as num?)?.toStringAsFixed(1) ?? '--'}',
+                        _formatCurrency(indicators['ema_50'], decimals: 1),
                       ),
                       _buildIndicatorChip(
                         'VWAP',
-                        '₹${(indicators['vwap'] as num?)?.toStringAsFixed(1) ?? '--'}',
+                        _formatCurrency(indicators['vwap'], decimals: 1),
                       ),
                       _buildIndicatorChip(
                         'ATR (14)',
-                        '₹${(indicators['atr'] as num?)?.toStringAsFixed(2) ?? '--'}',
+                        _formatCurrency(indicators['atr'], decimals: 2),
                       ),
                       _buildIndicatorChip('Volume', item.volume),
                       _buildIndicatorChip(
                         'Delivery',
-                        '${(indicators['delivery_pct'] as num?)?.toStringAsFixed(0) ?? '45'}%',
+                        _formatPercent(indicators['delivery_pct']),
                       ),
                       _buildIndicatorChip(
                         'Rel Strength',
-                        item.rsScore != null
-                            ? item.rsScore!.toStringAsFixed(1)
-                            : '--',
+                        _formatNumber(item.rsScore, decimals: 1),
                       ),
                     ],
                   ),
@@ -413,8 +389,30 @@ class ScannerInspectorDialog extends StatelessWidget {
     );
   }
 
+  String _formatNumber(dynamic raw, {int decimals = 1}) {
+    if (raw is num && raw.isFinite) {
+      return raw.toStringAsFixed(decimals);
+    }
+    return 'N/A';
+  }
+
+  String _formatCurrency(dynamic raw, {int decimals = 1}) {
+    if (raw is num && raw.isFinite) {
+      return '₹${raw.toStringAsFixed(decimals)}';
+    }
+    return 'N/A';
+  }
+
+  String _formatPercent(dynamic raw) {
+    if (raw is num && raw.isFinite) {
+      return '${raw.toStringAsFixed(0)}%';
+    }
+    return 'N/A';
+  }
+
   Widget _buildScoreRow(String label, dynamic val, ThemeData theme) {
-    final double v = (val as num?)?.toDouble() ?? 50.0;
+    final bool hasValue = val is num && val.isFinite;
+    final double v = hasValue ? val.toDouble() : 0.0;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
@@ -425,17 +423,19 @@ class ScannerInspectorDialog extends StatelessWidget {
           ),
           Expanded(
             child: LinearProgressIndicator(
-              value: (v / 100.0).clamp(0.0, 1.0),
+              value: hasValue ? (v / 100.0).clamp(0.0, 1.0) : 0.0,
               backgroundColor: Colors.grey.withValues(alpha: 0.2),
-              color: v >= 70
-                  ? Colors.green
-                  : (v >= 50 ? Colors.blue : Colors.orange),
+              color: !hasValue
+                  ? Colors.grey
+                  : (v >= 70
+                      ? Colors.green
+                      : (v >= 50 ? Colors.blue : Colors.orange)),
               minHeight: 6,
             ),
           ),
           const SizedBox(width: 12),
           Text(
-            '${v.toStringAsFixed(0)}/100',
+            hasValue ? '${v.toStringAsFixed(0)}/100' : 'N/A',
             style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
           ),
         ],

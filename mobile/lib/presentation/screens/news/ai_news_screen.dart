@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import '../../../data/repositories/news_repository.dart';
 
 class AiNewsScreen extends StatefulWidget {
-  const AiNewsScreen({super.key});
+  const AiNewsScreen({super.key, this.httpClient});
+
+  final http.Client? httpClient;
 
   @override
   State<AiNewsScreen> createState() => _AiNewsScreenState();
@@ -31,7 +34,7 @@ class _AiNewsScreenState extends State<AiNewsScreen>
     });
 
     try {
-      final res = await _repo.getLatestNews();
+      final res = await _repo.getLatestNews(client: widget.httpClient);
       if (mounted) {
         setState(() {
           _newsList = res;
@@ -56,8 +59,8 @@ class _AiNewsScreenState extends State<AiNewsScreen>
 
   @override
   Widget build(BuildContext context) {
-    final newsList = _newsList.isNotEmpty ? _newsList : _repo.getFallbackNews();
-    final topNews = newsList.isNotEmpty ? newsList.first : _repo.getFallbackNews().first;
+    final newsList = _newsList;
+    final topNews = newsList.isNotEmpty ? newsList.first : null;
 
     return Scaffold(
       backgroundColor: const Color(0xFF0B0E14),
@@ -120,23 +123,108 @@ class _AiNewsScreenState extends State<AiNewsScreen>
                     ],
                   ),
                 )
-              : RefreshIndicator(
-                  onRefresh: _fetchData,
-                  color: Colors.cyanAccent,
-                  backgroundColor: const Color(0xFF161B22),
-                  child: TabBarView(
-                    controller: _tabController,
-                    children: [
-                      _buildLiveFeedTab(newsList),
-                      _buildPortfolioImpactTab(topNews),
-                      _buildSentimentHeatmapTab(),
-                    ],
-                  ),
+              : Column(
+                  children: [
+                    _buildProvenanceBanner(),
+                    Expanded(
+                      child: RefreshIndicator(
+                        onRefresh: _fetchData,
+                        color: Colors.cyanAccent,
+                        backgroundColor: const Color(0xFF161B22),
+                        child: TabBarView(
+                          controller: _tabController,
+                          children: [
+                            _buildLiveFeedTab(newsList),
+                            _buildPortfolioImpactTab(topNews),
+                            _buildSentimentHeatmapTab(),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
     );
   }
 
+  Widget _buildProvenanceBanner() {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.cyanAccent.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.cyanAccent.withValues(alpha: 0.35)),
+      ),
+      child: const Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'RAHUUL_RADAR-GENERATED MARKET COMMENTARY',
+            style: TextStyle(
+              color: Colors.cyanAccent,
+              fontSize: 11,
+              fontWeight: FontWeight.bold,
+              letterSpacing: 0.5,
+            ),
+          ),
+          SizedBox(height: 4),
+          Text(
+            'Insights generated from RAHUUL_RADAR market overview and scanner data. These are not independently sourced external news headlines.',
+            style: TextStyle(color: Colors.white70, fontSize: 11),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyState() {
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.all(24),
+      children: [
+        const SizedBox(height: 48),
+        const Icon(Icons.info_outline, color: Colors.cyanAccent, size: 44),
+        const SizedBox(height: 12),
+        const Text(
+          'No Market Commentary Available Right Now.',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 15,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'No scanner or market overview commentary items were returned by the server.',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: Colors.white70, fontSize: 12),
+        ),
+        const SizedBox(height: 16),
+        Center(
+          child: ElevatedButton(
+            onPressed: _fetchData,
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.cyanAccent),
+            child: const Text('Retry', style: TextStyle(color: Colors.black)),
+          ),
+        ),
+      ],
+    );
+  }
+
+  String _displayCategory(String rawCategory) {
+    final upper = rawCategory.trim().toUpperCase();
+    if (upper.isEmpty || upper == 'BREAKING') {
+      return 'RADAR COMMENTARY';
+    }
+    return rawCategory;
+  }
+
   Widget _buildLiveFeedTab(List<NewsItemModel> newsList) {
+    if (newsList.isEmpty) {
+      return _buildEmptyState();
+    }
     return ListView.builder(
       padding: const EdgeInsets.all(16),
       itemCount: newsList.length,
@@ -166,7 +254,7 @@ class _AiNewsScreenState extends State<AiNewsScreen>
                         borderRadius: BorderRadius.circular(4),
                       ),
                       child: Text(
-                        item.category,
+                        _displayCategory(item.category),
                         style: const TextStyle(
                           color: Colors.redAccent,
                           fontSize: 9,
@@ -254,7 +342,10 @@ class _AiNewsScreenState extends State<AiNewsScreen>
     );
   }
 
-  Widget _buildPortfolioImpactTab(NewsItemModel item) {
+  Widget _buildPortfolioImpactTab(NewsItemModel? item) {
+    if (item == null) {
+      return _buildEmptyState();
+    }
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -290,7 +381,7 @@ class _AiNewsScreenState extends State<AiNewsScreen>
               ),
               const SizedBox(height: 12),
               Text(
-                'Matched Holding: ${item.affectedSymbol} (Qty: 25 shares)',
+                'Affected Symbol: ${item.affectedSymbol}',
                 style: const TextStyle(
                   color: Colors.cyanAccent,
                   fontWeight: FontWeight.bold,
@@ -299,13 +390,13 @@ class _AiNewsScreenState extends State<AiNewsScreen>
               ),
               const SizedBox(height: 6),
               Text(
-                'Breaking Event: ${item.title}',
+                'Event: ${item.title}',
                 style: const TextStyle(color: Colors.white70, fontSize: 12),
               ),
               const SizedBox(height: 8),
-              const Text(
-                'AI Expected Impact: POSITIVE (+3.5% to +5.0% price expansion)',
-                style: TextStyle(
+              Text(
+                'Sentiment: ${item.sentiment}',
+                style: const TextStyle(
                   color: Colors.greenAccent,
                   fontWeight: FontWeight.bold,
                   fontSize: 12,
@@ -328,54 +419,37 @@ class _AiNewsScreenState extends State<AiNewsScreen>
   }
 
   Widget _buildSentimentHeatmapTab() {
-    final heatmap = [
-      {
-        'sector': 'PHARMA',
-        'sentiment': 'VERY BULLISH (94%)',
-        'col': Colors.greenAccent,
-      },
-      {'sector': 'IT', 'sentiment': 'BULLISH (86%)', 'col': Colors.greenAccent},
-      {
-        'sector': 'ENERGY',
-        'sentiment': 'BULLISH (82%)',
-        'col': Colors.cyanAccent,
-      },
-      {
-        'sector': 'AUTO',
-        'sentiment': 'NEUTRAL (55%)',
-        'col': Colors.amberAccent,
-      },
-      {
-        'sector': 'METALS',
-        'sentiment': 'BEARISH (32%)',
-        'col': Colors.redAccent,
-      },
-    ];
+    if (_newsList.isEmpty) {
+      return _buildEmptyState();
+    }
+    final byCategory = <String, List<NewsItemModel>>{};
+    for (final n in _newsList) {
+      byCategory.putIfAbsent(_displayCategory(n.category), () => []).add(n);
+    }
+    final entries = byCategory.entries.toList();
 
     return ListView.builder(
       padding: const EdgeInsets.all(16),
-      itemCount: heatmap.length,
+      itemCount: entries.length,
       itemBuilder: (ctx, i) {
-        final item = heatmap[i];
+        final e = entries[i];
+        final latest = e.value.first;
+        final col = latest.sentiment.toUpperCase().contains('BEAR')
+            ? Colors.redAccent
+            : (latest.sentiment.toUpperCase().contains('BULL')
+                ? Colors.greenAccent
+                : Colors.amberAccent);
         return Card(
           color: const Color(0xFF161B22),
           margin: const EdgeInsets.only(bottom: 10),
           child: ListTile(
             title: Text(
-              item['sector'] as String,
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-                fontSize: 14,
-              ),
+              '${e.key} (${e.value.length} items)',
+              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
             ),
             trailing: Text(
-              item['sentiment'] as String,
-              style: TextStyle(
-                color: item['col'] as Color,
-                fontWeight: FontWeight.bold,
-                fontSize: 12,
-              ),
+              latest.sentiment,
+              style: TextStyle(color: col, fontWeight: FontWeight.bold, fontSize: 12),
             ),
           ),
         );

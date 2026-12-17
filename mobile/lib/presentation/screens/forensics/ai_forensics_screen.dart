@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import '../../../data/repositories/trade_forensics_repository.dart';
 
 class AiForensicsScreen extends StatefulWidget {
-  const AiForensicsScreen({super.key});
+  const AiForensicsScreen({super.key, this.httpClient});
+
+  final http.Client? httpClient;
 
   @override
   State<AiForensicsScreen> createState() => _AiForensicsScreenState();
@@ -31,7 +34,7 @@ class _AiForensicsScreenState extends State<AiForensicsScreen>
     });
 
     try {
-      final res = await _repo.getForensicsData();
+      final res = await _repo.getForensicsData(client: widget.httpClient);
       if (mounted) {
         setState(() {
           _data = res;
@@ -165,184 +168,65 @@ class _AiForensicsScreenState extends State<AiForensicsScreen>
   }
 
   Widget _buildLearningDashboardTab() {
+    final summary = _data?.aiLearningSummary ?? const [];
+    final evolution = _data?.evolutionTimeline ?? const [];
+    final latestAcc = evolution.isNotEmpty ? evolution.last.accuracyPct : 0.0;
+    final hasData = summary.isNotEmpty || evolution.isNotEmpty;
+
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        _buildAccuracyCard(),
-        const SizedBox(height: 16),
-        _buildSelfImprovementCard(),
-        const SizedBox(height: 16),
-        _buildFailureAnalysisCard(),
-      ],
-    );
-  }
-
-  Widget _buildAccuracyCard() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.purpleAccent.withValues(alpha: 0.4)),
-      ),
-      child: Column(
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: const Color(0xFF161B22),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: Colors.purpleAccent.withValues(alpha: 0.4)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                'AI Calibration Accuracy',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 14,
-                ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'AI Calibration Accuracy',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
+                    ),
+                  ),
+                  Text(
+                    evolution.isNotEmpty
+                        ? '${latestAcc.toStringAsFixed(1)}%'
+                        : 'UNAVAILABLE',
+                    style: TextStyle(
+                      color: evolution.isNotEmpty ? Colors.greenAccent : Colors.white54,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13,
+                    ),
+                  ),
+                ],
               ),
+              const SizedBox(height: 12),
+              LinearProgressIndicator(
+                value: (latestAcc / 100.0).clamp(0.0, 1.0),
+                color: Colors.greenAccent,
+                backgroundColor: Colors.white10,
+                minHeight: 8,
+              ),
+              const SizedBox(height: 12),
               Text(
-                '88.4% (HIGHLY ACCURATE)',
-                style: TextStyle(
-                  color: Colors.greenAccent,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13,
-                ),
+                hasData
+                    ? summary.map((s) => '• $s').join('\n')
+                    : 'No trade forensics summary available.',
+                style: const TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
               ),
             ],
-          ),
-          SizedBox(height: 12),
-          LinearProgressIndicator(
-            value: 0.884,
-            color: Colors.greenAccent,
-            backgroundColor: Colors.white10,
-            minHeight: 8,
-          ),
-          SizedBox(height: 14),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              _metricTile('Calibration Error', '2.1%', Colors.greenAccent),
-              _metricTile(
-                'Prediction Drift',
-                '0.04 (STABLE)',
-                Colors.cyanAccent,
-              ),
-              _metricTile(
-                'Best Strategy',
-                'Breakout Momentum',
-                Colors.purpleAccent,
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _metricTile(String label, String val, Color col) {
-    return Column(
-      children: [
-        Text(label, style: const TextStyle(color: Colors.grey, fontSize: 10)),
-        const SizedBox(height: 3),
-        Text(
-          val,
-          style: TextStyle(
-            color: col,
-            fontWeight: FontWeight.bold,
-            fontSize: 12,
           ),
         ),
       ],
-    );
-  }
-
-  Widget _buildSelfImprovementCard() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white10),
-      ),
-      child: const Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.auto_graph, color: Colors.cyanAccent, size: 18),
-              SizedBox(width: 8),
-              Text(
-                'Module 6 — AI Self-Improvement Recommendations',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13,
-                ),
-              ),
-            ],
-          ),
-          SizedBox(height: 10),
-          Text(
-            '• Auto-adjusted confidence threshold for Sideways Market Regimes (-5.0%).\n'
-            '• Increased weight on Volume Confirmation (from 15% to 20% total weight).\n'
-            '• Implemented dynamic position reduction during India VIX > 16.5.\n'
-            '• Sector Filter: Overweight Pharma & IT (+12.5% win rate correlation).',
-            style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildFailureAnalysisCard() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white10),
-      ),
-      child: const Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Module 3 — Root Cause Failure Breakdown',
-            style: TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.bold,
-              fontSize: 13,
-            ),
-          ),
-          SizedBox(height: 10),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                'High VIX Whipsaw: 42%',
-                style: TextStyle(
-                  color: Colors.orangeAccent,
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              Text(
-                'False Breakout: 28%',
-                style: TextStyle(
-                  color: Colors.redAccent,
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              Text(
-                'Sector Drag: 18%',
-                style: TextStyle(
-                  color: Colors.amberAccent,
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
     );
   }
 

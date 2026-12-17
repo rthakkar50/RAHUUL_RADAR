@@ -4,8 +4,10 @@ import '../../../core/theme/app_design_system.dart';
 import '../../../data/models/dashboard_data_model.dart';
 import '../../../data/models/scan_result_model.dart';
 import '../../../data/repositories/dashboard_repository.dart';
+import '../news/ai_news_screen.dart';
 import '../notifications/notification_screen.dart';
 import '../profile/user_profile_screen.dart';
+import '../sentinel/ai_sentinel_screen.dart';
 import '../stock_detail/stock_detail_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -134,6 +136,28 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'AI Sentinel',
+            icon: Icon(
+              Icons.psychology_alt_outlined,
+              color: colors.onSurface.withValues(alpha: 0.75),
+            ),
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const AiSentinelScreen()),
+            ),
+          ),
+          IconButton(
+            tooltip: 'AI News',
+            icon: Icon(
+              Icons.newspaper_outlined,
+              color: colors.onSurface.withValues(alpha: 0.75),
+            ),
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const AiNewsScreen()),
+            ),
+          ),
           IconButton(
             icon: Icon(
               Icons.notifications_none_outlined,

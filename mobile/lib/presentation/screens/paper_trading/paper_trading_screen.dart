@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import '../../../data/models/paper_trading_api_models.dart';
+import '../../../data/models/portfolio_model.dart';
 import '../../../data/repositories/paper_trading_repository.dart';
+import '../portfolio/position_detail_screen.dart';
 
 class PaperTradingScreen extends StatefulWidget {
   final PaperTradingRepository? repository;
@@ -558,43 +560,96 @@ class _PaperTradingScreenState extends State<PaperTradingScreen>
     );
   }
 
+  PositionModel _toPositionModel(PaperPositionModel pos) {
+    final entry = pos.entryPrice ?? 0.0;
+    final sl = pos.sl ?? 0.0;
+    final target = pos.target ?? 0.0;
+    final risk = sl > 0 ? (entry - sl).abs() : 0.0;
+    final reward = target > 0 ? (target - entry).abs() : 0.0;
+    final rr = (risk > 0 && reward > 0)
+        ? '1 : ${(reward / risk).toStringAsFixed(2)}'
+        : 'N/A';
+    return PositionModel(
+      id: pos.id ?? '',
+      symbol: pos.symbol ?? '',
+      direction: pos.direction ?? 'BUY',
+      exchange: 'NSE',
+      qty: pos.qty ?? 0,
+      entryPrice: entry,
+      cmp: pos.cmp ?? entry,
+      sl: sl,
+      target: target,
+      unrealizedPnl: pos.unrealizedPnl ?? 0.0,
+      usedMargin: pos.usedMargin ?? (entry * (pos.qty ?? 0)),
+      entryTime: pos.entryTime?.toString() ?? '',
+      riskReward: rr,
+      status: pos.status ?? 'OPEN',
+    );
+  }
+
+  void _openPositionDetail(PaperPositionModel pos) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PositionDetailScreen(
+          position: _toPositionModel(pos),
+          source: PositionSource.paper,
+          paperActions: BackendPaperPositionActions(
+            repository: _repository,
+            onMutated: () => _loadAll(),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildOpenPositionRow(PaperPositionModel pos) {
     final symbol = pos.symbol ?? '—';
     final direction = pos.direction ?? '—';
     final qty = _formatInt(pos.qty);
     final status = pos.status ?? 'OPEN';
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                '$symbol ($direction) • Qty: $qty',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
+    return InkWell(
+      onTap: () => _openPositionDetail(pos),
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  '$symbol ($direction) • Qty: $qty',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
-              Text(
-                _formatSignedCurrency(pos.unrealizedPnl),
-                style: TextStyle(
-                  color: _pnlColor(pos.unrealizedPnl),
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13,
+                Row(
+                  children: [
+                    Text(
+                      _formatSignedCurrency(pos.unrealizedPnl),
+                      style: TextStyle(
+                        color: _pnlColor(pos.unrealizedPnl),
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    const Icon(Icons.chevron_right, size: 16, color: Colors.grey),
+                  ],
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 2),
-          Text(
-            '$status • Entry: ${_formatCurrency(pos.entryPrice)} • CMP: ${_formatCurrency(pos.cmp)} • SL: ${_formatCurrency(pos.sl)} • Tgt: ${_formatCurrency(pos.target)}',
-            style: const TextStyle(color: Colors.grey, fontSize: 11),
-          ),
-        ],
+              ],
+            ),
+            const SizedBox(height: 2),
+            Text(
+              '$status • Entry: ${_formatCurrency(pos.entryPrice)} • CMP: ${_formatCurrency(pos.cmp)} • SL: ${_formatCurrency(pos.sl)} • Tgt: ${_formatCurrency(pos.target)}',
+              style: const TextStyle(color: Colors.grey, fontSize: 11),
+            ),
+          ],
+        ),
       ),
     );
   }

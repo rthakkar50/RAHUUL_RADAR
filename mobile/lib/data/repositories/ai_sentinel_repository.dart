@@ -112,111 +112,45 @@ class AiSentinelRepository {
   factory AiSentinelRepository() => _instance;
   AiSentinelRepository._internal();
 
-  Future<AiSentinelResponseModel> getSentinelData() async {
-    final url = '${ApiConfig.baseUrl}/sentinel';
+  Future<AiSentinelResponseModel> getSentinelData({
+    http.Client? client,
+    String? baseUrl,
+  }) async {
+    final url = '${baseUrl ?? ApiConfig.baseUrl}/sentinel';
     debugPrint('[RUN-AUDIT] [AiSentinelRepository] Fetching live AI Sentinel data from: $url');
 
-    try {
-      final response = await http
-          .get(Uri.parse(url), headers: ApiConfig.defaultHeaders())
-          .timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
+    final uri = Uri.parse(url);
+    final headers = ApiConfig.defaultHeaders();
+    final response = client != null
+        ? await client.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds))
+        : await http.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
 
-      debugPrint('[RUN-AUDIT] [AiSentinelRepository] Response status: ${response.statusCode}');
+    debugPrint('[RUN-AUDIT] [AiSentinelRepository] Response status: ${response.statusCode}');
 
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> data = json.decode(response.body);
-        
-        final mood = MarketSentinelMoodModel.fromJson(
-          data['market_mood'] as Map<String, dynamic>? ?? {},
-        );
+    if (response.statusCode == 200) {
+      final Map<String, dynamic> data = json.decode(response.body) as Map<String, dynamic>;
 
-        final rawOpps = data['ranked_opportunities'] as List<dynamic>? ?? [];
-        final opps = rawOpps
-            .map((item) => SentinelOpportunityModel.fromJson(item as Map<String, dynamic>))
-            .toList();
+      final mood = MarketSentinelMoodModel.fromJson(
+        data['market_mood'] as Map<String, dynamic>? ?? {},
+      );
 
-        final rawMission = data['daily_mission'] as List<dynamic>? ?? [];
-        final mission = rawMission.map((e) => e.toString()).toList();
+      final rawOpps = data['ranked_opportunities'] as List<dynamic>? ?? [];
+      final opps = rawOpps
+          .map((item) => SentinelOpportunityModel.fromJson(item as Map<String, dynamic>))
+          .toList();
 
-        return AiSentinelResponseModel(
-          mood: mood,
-          opportunities: opps,
-          dailyMission: mission,
-        );
-      }
-    } catch (e, st) {
-      debugPrint('[RUN-AUDIT] [AiSentinelRepository] EXCEPTION: $e\n$st');
+      final rawMission = data['daily_mission'] as List<dynamic>? ?? [];
+      final mission = rawMission.map((e) => e.toString()).toList();
+
+      return AiSentinelResponseModel(
+        mood: mood,
+        opportunities: opps,
+        dailyMission: mission,
+      );
     }
-
-    // Fallback to initial seed models if offline or network error occurs
-    return AiSentinelResponseModel(
-      mood: getMarketMood(),
-      opportunities: getRankedOpportunities(),
-      dailyMission: getDailyMission(),
-    );
-  }
-
-  MarketSentinelMoodModel getMarketMood() {
-    return const MarketSentinelMoodModel(
-      overallMood: 'STRONG BULLISH',
-      confidencePct: 92.0,
-      indiaVix: 13.82,
-      pcr: 1.28,
-      fiiFlow: '+₹2,140 Cr (Net Buy)',
-      diiFlow: '+₹2,250 Cr (Net Buy)',
-      marketBreadth: '3.4 : 1 (Advances / Declines)',
-    );
-  }
-
-  List<SentinelOpportunityModel> getRankedOpportunities() {
-    return const [
-      SentinelOpportunityModel(
-        symbol: 'DIVISLAB',
-        company: 'Divi\'s Laboratories Ltd.',
-        sector: 'PHARMA',
-        priorityScore: 96.5,
-        signal: 'STRONG BUY',
-        entryPrice: 4850.0,
-        stopLoss: 4720.0,
-        target1: 4980.0,
-        target2: 5100.0,
-        target3: 5250.0,
-        expectedReturnPct: 5.8,
-        recommendedQty: 25,
-        capitalRequired: 121250.0,
-        confidencePct: '94.2%',
-        holdingPeriod: '2 - 3 Days',
-        aiRationale:
-            'FDA approval catalyst paired with 2.8x volume breakout above 20-day EMA.',
-      ),
-      SentinelOpportunityModel(
-        symbol: 'DIXON',
-        company: 'Dixon Technologies Ltd.',
-        sector: 'CONSUMER',
-        priorityScore: 91.0,
-        signal: 'BUY',
-        entryPrice: 12450.0,
-        stopLoss: 12100.0,
-        target1: 12850.0,
-        target2: 13100.0,
-        target3: 13500.0,
-        expectedReturnPct: 5.2,
-        recommendedQty: 10,
-        capitalRequired: 124500.0,
-        confidencePct: '89.5%',
-        holdingPeriod: '3 - 5 Days',
-        aiRationale:
-            'Electronics PLI manufacturing expansion & strong quarterly margin guidance.',
-      ),
-    ];
-  }
-
-  List<String> getDailyMission() {
-    return const [
-      'MORNING BRIEF: Gap-up open confirmed (+80 pts on GIFT NIFTY). Look for long swing setups in Pharma & IT.',
-      'MID-DAY REVIEW: NIFTY consolidating near 24,650 resistance. All open positions trailing SL active.',
-      'CLOSING SUMMARY: Portfolio equity gained +0.85% today. Zero risk breaches logged.',
-      'TOMORROW WATCHLIST: Track RELIANCE near ₹3,120 support and TCS ahead of US macro data.',
-    ];
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      throw Exception('Authentication required for AI Sentinel (HTTP ${response.statusCode}).');
+    }
+    throw Exception('Failed to load AI Sentinel (HTTP ${response.statusCode}).');
   }
 }

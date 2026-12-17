@@ -113,55 +113,58 @@ class QuantRepository {
   factory QuantRepository() => _instance;
   QuantRepository._internal();
 
-  Future<QuantResponseModel> getQuantBacktestData() async {
-    final url = '${ApiConfig.baseUrl}/quant/backtest';
+  Future<QuantResponseModel> getQuantBacktestData({
+    http.Client? client,
+    String? baseUrl,
+  }) async {
+    final url = '${baseUrl ?? ApiConfig.baseUrl}/quant/backtest';
     debugPrint('[RUN-AUDIT] [QuantRepository] Fetching live Quant Backtest from: $url');
 
-    try {
-      final response = await http
-          .get(Uri.parse(url), headers: ApiConfig.defaultHeaders())
-          .timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
+    final uri = Uri.parse(url);
+    final headers = ApiConfig.defaultHeaders();
+    final response = client != null
+        ? await client.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds))
+        : await http.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
 
-      debugPrint('[RUN-AUDIT] [QuantRepository] Response status: ${response.statusCode}');
+    debugPrint('[RUN-AUDIT] [QuantRepository] Response status: ${response.statusCode}');
 
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> data = json.decode(response.body);
+    if (response.statusCode == 200) {
+      final Map<String, dynamic> data = json.decode(response.body) as Map<String, dynamic>;
 
-        final metrics = QuantMetricsModel.fromJson(
-          data['metrics'] as Map<String, dynamic>? ?? {},
-        );
+      final metrics = QuantMetricsModel.fromJson(
+        data['metrics'] as Map<String, dynamic>? ?? {},
+      );
 
-        final rawBuckets = data['confidence_buckets'] as List<dynamic>? ?? [];
-        final buckets = rawBuckets
-            .map((item) => ConfidenceBucketModel.fromJson(item as Map<String, dynamic>))
-            .toList();
+      final rawBuckets = data['confidence_buckets'] as List<dynamic>? ?? [];
+      final buckets = rawBuckets
+          .map((item) => ConfidenceBucketModel.fromJson(item as Map<String, dynamic>))
+          .toList();
 
-        final rawRankings = data['scanner_rankings'] as List<dynamic>? ?? [];
-        final rankings = rawRankings
-            .map((item) => ScannerRankingModel.fromJson(item as Map<String, dynamic>))
-            .toList();
+      final rawRankings = data['scanner_rankings'] as List<dynamic>? ?? [];
+      final rankings = rawRankings
+          .map((item) => ScannerRankingModel.fromJson(item as Map<String, dynamic>))
+          .toList();
 
-        final rawRecs = data['ai_recommendations'] as List<dynamic>? ?? [];
-        final recs = rawRecs.map((e) => e.toString()).toList();
+      final rawRecs = data['ai_recommendations'] as List<dynamic>? ?? [];
+      final recs = rawRecs.map((e) => e.toString()).toList();
 
-        final rawReplays = data['replays'] as List<dynamic>? ?? [];
-        final replays = rawReplays
-            .map((item) => TradeReplayItemModel.fromJson(item as Map<String, dynamic>))
-            .toList();
+      final rawReplays = data['replays'] as List<dynamic>? ?? [];
+      final replays = rawReplays
+          .map((item) => TradeReplayItemModel.fromJson(item as Map<String, dynamic>))
+          .toList();
 
-        return QuantResponseModel(
-          metrics: metrics,
-          confidenceBuckets: buckets,
-          scannerRankings: rankings,
-          aiRecommendations: recs,
-          replays: replays,
-        );
-      }
-    } catch (e, st) {
-      debugPrint('[RUN-AUDIT] [QuantRepository] EXCEPTION: $e\n$st');
+      return QuantResponseModel(
+        metrics: metrics,
+        confidenceBuckets: buckets,
+        scannerRankings: rankings,
+        aiRecommendations: recs,
+        replays: replays,
+      );
     }
-
-    return getFallbackData();
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      throw Exception('Authentication required for Quant Lab (HTTP ${response.statusCode}).');
+    }
+    throw Exception('Failed to load Quant Lab (HTTP ${response.statusCode}).');
   }
 
   QuantResponseModel getFallbackData() {

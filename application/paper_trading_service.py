@@ -20,6 +20,11 @@ from core.models.paper_portfolio_models import PaperPosition
 
 logger = logging.getLogger("PaperTradingEngine")
 
+
+class DuplicatePaperOrderError(Exception):
+    """Raised when a client_order_id has already been recorded."""
+
+
 class OrderType:
     MARKET = "Market"
     LIMIT = "Limit"
@@ -142,6 +147,15 @@ class PaperTradingEngine:
             id INTEGER PRIMARY KEY,
             capital REAL,
             date TEXT
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS paper_order_idempotency (
+            client_order_id TEXT PRIMARY KEY,
+            position_id TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            qty INTEGER NOT NULL,
+            price REAL NOT NULL,
+            created_at TEXT NOT NULL
         )''')
         conn.commit()
         conn.close()
@@ -274,31 +288,117 @@ class PaperTradingEngine:
         }
         self.signals.portfolio_updated.emit(summary)
 
-    def execute_trade(self, symbol, direction, price, sl, target, order_type=OrderType.MARKET, sizing=PositionSizing.AUTO_RISK):
-        success, pos_id, msg = self.engine.execute_trade(symbol, direction, price, sl, target)
-        
-        if not success:
-            self.signals.notification.emit("Risk Rejected", msg)
-            return None
-            
-        self.signals.notification.emit("Order Executed", msg)
-        pos = self.engine.open_positions[pos_id]
-        
-        # DB Persistence
-        self._save_position(pos)
-        self._save_portfolio()
-        
-        # Map for UI
-        pos_dict = {
-            'id': pos.position_id,
-            'symbol': pos.symbol,
-            'direction': pos.direction,
-            'qty': pos.qty,
-            'cmp': pos.current_price,
-            'pnl': pos.unrealized_pnl,
-            'net_pnl': pos.unrealized_pnl - pos.charges
-        }
-        
+    def execute_trade(self, symbol, direction, price, sl, target, order_type=OrderType.MARKET, sizing=PositionSizing.AUTO_RISK, qty: Optional[int] = None, client_order_id: Optional[str] = None):
+        clean_cid = client_order_id.strip() if isinstance(client_order_id, str) and client_order_id.strip() else None
+        with self._lock:
+            if clean_cid is not None:
+                check_conn = sqlite3.connect(self.db_path, timeout=5.0)
+                try:
+                    existing = check_conn.execute(
+                        "SELECT 1 FROM paper_order_idempotency WHERE client_order_id = ?",
+                        (clean_cid,),
+                    ).fetchone()
+                    if existing is not None:
+                        raise DuplicatePaperOrderError("Duplicate paper order submission rejected.")
+                finally:
+                    check_conn.close()
+
+            prev_cash = self.engine.available_cash
+            prev_margin = self.engine.used_margin
+            prev_capital = self.engine.virtual_capital
+            prev_realized = self.engine.realized_pnl
+
+            success, pos_id, msg = self.engine.execute_trade(symbol, direction, price, sl, target, qty=qty)
+
+            if not success:
+                self.signals.notification.emit("Risk Rejected", msg)
+                return None
+
+            pos = self.engine.open_positions[pos_id]
+            conn = sqlite3.connect(self.db_path, timeout=5.0)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if clean_cid is not None:
+                    conn.execute(
+                        """INSERT INTO paper_order_idempotency
+                           (client_order_id, position_id, symbol, direction, qty, price, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            clean_cid,
+                            pos.position_id,
+                            pos.symbol,
+                            pos.direction,
+                            pos.qty,
+                            pos.entry_price,
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        ),
+                    )
+                conn.execute(
+                    '''INSERT OR REPLACE INTO positions
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    (
+                        pos.position_id,
+                        pos.symbol,
+                        OrderType.MARKET,
+                        pos.direction,
+                        pos.qty,
+                        pos.entry_price,
+                        pos.current_price,
+                        pos.target,
+                        pos.target_1,
+                        pos.target_2,
+                        pos.target_3,
+                        pos.sl,
+                        pos.trailing_stop,
+                        pos.time_exit_dt,
+                        pos.status,
+                        pos.entry_time,
+                        pos.exit_price,
+                        pos.exit_time,
+                        pos.unrealized_pnl + pos.realized_pnl,
+                        pos.charges,
+                        pos.unrealized_pnl - pos.charges,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO portfolio (capital, date) VALUES (?, ?)",
+                    (self.engine.virtual_capital, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                )
+                conn.commit()
+            except sqlite3.IntegrityError as exc:
+                conn.rollback()
+                self.engine.open_positions.pop(pos_id, None)
+                self.engine.available_cash = prev_cash
+                self.engine.used_margin = prev_margin
+                self.engine.virtual_capital = prev_capital
+                self.engine.realized_pnl = prev_realized
+                if "paper_order_idempotency" in str(exc) or "UNIQUE constraint failed" in str(exc):
+                    raise DuplicatePaperOrderError("Duplicate paper order submission rejected.") from exc
+                raise
+            except Exception:
+                conn.rollback()
+                self.engine.open_positions.pop(pos_id, None)
+                self.engine.available_cash = prev_cash
+                self.engine.used_margin = prev_margin
+                self.engine.virtual_capital = prev_capital
+                self.engine.realized_pnl = prev_realized
+                raise
+            finally:
+                conn.close()
+
+            self.signals.notification.emit("Order Executed", msg)
+
+            # Map for UI
+            pos_dict = {
+                'id': pos.position_id,
+                'symbol': pos.symbol,
+                'direction': pos.direction,
+                'qty': pos.qty,
+                'cmp': pos.current_price,
+                'pnl': pos.unrealized_pnl,
+                'net_pnl': pos.unrealized_pnl - pos.charges
+            }
+
         self.signals.order_executed.emit(pos_dict)
         self._emit_portfolio_update()
         return pos_id

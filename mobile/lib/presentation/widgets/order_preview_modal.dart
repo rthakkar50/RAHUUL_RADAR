@@ -1,15 +1,28 @@
 import 'package:flutter/material.dart';
 import '../../core/execution/execution_validator.dart';
 import '../../core/execution/execution_audit_engine.dart';
-import '../../core/paper_trading/paper_trading_engine.dart';
 import '../../data/models/scan_result_model.dart';
+import '../../data/repositories/paper_trading_repository.dart';
+import '../screens/paper_trading/paper_trading_screen.dart';
 
 class OrderPreviewModal extends StatefulWidget {
   final ScanResultModel item;
+  final PaperTradingRepository? paperRepository;
+  final VoidCallback? onOrderExecuted;
 
-  const OrderPreviewModal({super.key, required this.item});
+  const OrderPreviewModal({
+    super.key,
+    required this.item,
+    this.paperRepository,
+    this.onOrderExecuted,
+  });
 
-  static Future<void> show(BuildContext context, ScanResultModel item) {
+  static Future<void> show(
+    BuildContext context,
+    ScanResultModel item, {
+    PaperTradingRepository? paperRepository,
+    VoidCallback? onOrderExecuted,
+  }) {
     return showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -17,7 +30,11 @@ class OrderPreviewModal extends StatefulWidget {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      builder: (ctx) => OrderPreviewModal(item: item),
+      builder: (ctx) => OrderPreviewModal(
+        item: item,
+        paperRepository: paperRepository,
+        onOrderExecuted: onOrderExecuted,
+      ),
     );
   }
 
@@ -28,10 +45,17 @@ class OrderPreviewModal extends StatefulWidget {
 class _OrderPreviewModalState extends State<OrderPreviewModal> {
   late int _quantity;
   late ValidationResult _validation;
+  late final PaperTradingRepository _paperRepo;
+  late final String _clientOrderId;
+  bool _isSubmitting = false;
+  String? _submitError;
 
   @override
   void initState() {
     super.initState();
+    _paperRepo = widget.paperRepository ?? PaperTradingRepository();
+    _clientOrderId =
+        'scan-${widget.item.symbol}-${DateTime.now().microsecondsSinceEpoch}';
     final entry = widget.item.entry;
     final int recommended = (entry != null && entry.isFinite && entry > 0)
         ? (10000.0 / entry).floor()
@@ -117,6 +141,45 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
             ],
           ),
           const Divider(color: Colors.white10),
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: Colors.amberAccent.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(
+                color: Colors.amberAccent.withValues(alpha: 0.35),
+              ),
+            ),
+            child: const Text(
+              'PAPER TRADE — NOT A LIVE BROKER ORDER',
+              style: TextStyle(
+                color: Colors.amberAccent,
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.4,
+              ),
+            ),
+          ),
+          if (_submitError != null) ...[
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: Colors.redAccent.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(
+                  color: Colors.redAccent.withValues(alpha: 0.5),
+                ),
+              ),
+              child: Text(
+                _submitError!,
+                style: const TextStyle(color: Colors.redAccent, fontSize: 11),
+              ),
+            ),
+          ],
 
           // Safety Validation Badge
           Container(
@@ -338,43 +401,107 @@ class _OrderPreviewModalState extends State<OrderPreviewModal> {
               Expanded(
                 flex: 2,
                 child: ElevatedButton.icon(
-                  onPressed: _validation.isValid
+                  onPressed: (_validation.isValid && !_isSubmitting)
                       ? () async {
-                          await ExecutionAuditEngine.instance.recordAudit(
-                            symbol: item.symbol,
-                            signal: sig.isNotEmpty ? sig : 'UNKNOWN',
-                            entry: entry ?? 0.0,
-                            quantity: _quantity,
-                            validationPassed: true,
-                            validationMessage: _validation.message,
-                            userAction: 'CONFIRMED',
-                          );
+                          final direction = sigUpper.contains('SELL') ? 'SELL' : 'BUY';
+                          if (entry == null || !entry.isFinite || entry <= 0) {
+                            setState(() {
+                              _submitError = 'Valid entry price is required.';
+                            });
+                            return;
+                          }
+                          final resolvedSl = (stopLoss != null &&
+                                  stopLoss.isFinite &&
+                                  stopLoss > 0)
+                              ? stopLoss
+                              : (direction == 'BUY'
+                                  ? entry * 0.97
+                                  : entry * 1.03);
+                          final resolvedTarget = (target1 != null &&
+                                  target1.isFinite &&
+                                  target1 > 0)
+                              ? target1
+                              : (direction == 'BUY'
+                                  ? entry * 1.05
+                                  : entry * 0.95);
 
-                          final success = await PaperTradingEngine.instance
-                              .executePaperTradeFromScanner(
-                                item,
-                                requestedQty: _quantity,
-                              );
+                          setState(() {
+                            _isSubmitting = true;
+                            _submitError = null;
+                          });
 
-                          if (context.mounted) {
-                            Navigator.pop(context);
-                            ScaffoldMessenger.of(context).showSnackBar(
+                          try {
+                            await ExecutionAuditEngine.instance.recordAudit(
+                              symbol: item.symbol,
+                              signal: sig.isNotEmpty ? sig : 'UNKNOWN',
+                              entry: entry,
+                              quantity: _quantity,
+                              validationPassed: true,
+                              validationMessage: _validation.message,
+                              userAction: 'CONFIRMED',
+                            );
+
+                            final result = await _paperRepo.executePaperOrder(
+                              symbol: item.symbol,
+                              direction: direction,
+                              quantity: _quantity,
+                              price: entry,
+                              sl: resolvedSl,
+                              target: resolvedTarget,
+                              clientOrderId: _clientOrderId,
+                            );
+
+                            widget.onOrderExecuted?.call();
+                            try {
+                              await _paperRepo.getPositions();
+                            } catch (_) {}
+                            if (!context.mounted) return;
+                            final navigator = Navigator.of(context);
+                            final messenger = ScaffoldMessenger.of(context);
+                            final posId = result['position_id']?.toString() ?? '';
+                            navigator.pop();
+                            messenger.showSnackBar(
                               SnackBar(
                                 content: Text(
-                                  success
-                                      ? 'Safety Verified! Paper Order Executed (${item.symbol})'
-                                      : 'Execution Failed: Insufficient Capital',
+                                  'Paper Order Executed (${item.symbol}${posId.isNotEmpty ? ' • ID: $posId' : ''})',
                                 ),
-                                backgroundColor: success
-                                    ? Colors.green
-                                    : Colors.red,
+                                backgroundColor: Colors.green,
+                                action: SnackBarAction(
+                                  label: 'View Portfolio',
+                                  textColor: Colors.white,
+                                  onPressed: () {
+                                    navigator.push(
+                                      MaterialPageRoute(
+                                        builder: (_) => const PaperTradingScreen(),
+                                      ),
+                                    );
+                                  },
+                                ),
                               ),
                             );
+                          } catch (e) {
+                            if (mounted) {
+                              setState(() {
+                                _isSubmitting = false;
+                                _submitError = e.toString().replaceFirst('Exception: ', '');
+                              });
+                            }
                           }
                         }
                       : null,
-                  icon: const Icon(Icons.check, size: 18),
-                  label: const Text('Confirm Virtual Order'),
+                  icon: _isSubmitting
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.check, size: 18),
+                  label: Text(
+                    _isSubmitting ? 'Submitting...' : 'Confirm Virtual Order',
+                  ),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: Colors.green,
                     disabledBackgroundColor: Colors.grey.withValues(alpha: 0.3),

@@ -4,7 +4,9 @@ import '../../../data/repositories/scanner_repository.dart';
 import '../../../data/repositories/ai_master_decision_engine.dart';
 
 class AiCopilotScreen extends StatefulWidget {
-  const AiCopilotScreen({super.key});
+  const AiCopilotScreen({super.key, this.scannerRepository});
+
+  final ScannerRepository? scannerRepository;
 
   @override
   State<AiCopilotScreen> createState() => _AiCopilotScreenState();
@@ -16,7 +18,7 @@ class _AiCopilotScreenState extends State<AiCopilotScreen> {
   ScanResultModel? _selectedScan;
   MasterDecisionModel? _masterDecision;
   bool _isLoading = false;
-  String _selectedReportTab = 'Midday Report';
+  String? _error;
 
   @override
   void initState() {
@@ -25,11 +27,15 @@ class _AiCopilotScreenState extends State<AiCopilotScreen> {
   }
 
   Future<void> _fetchData() async {
-    setState(() => _isLoading = true);
+    setState(() {
+      _isLoading = true;
+      _error = null;
+    });
     try {
-      final repo = ScannerRepository();
+      final repo = widget.scannerRepository ?? ScannerRepository();
       final res = await repo.getSwingScans();
       final scans = res.qualifiedResults;
+      if (!mounted) return;
       setState(() {
         _scans = scans;
         if (scans.isNotEmpty) {
@@ -38,8 +44,12 @@ class _AiCopilotScreenState extends State<AiCopilotScreen> {
         }
         _isLoading = false;
       });
-    } catch (_) {
-      setState(() => _isLoading = false);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.toString();
+        _isLoading = false;
+      });
     }
   }
 
@@ -62,225 +72,79 @@ class _AiCopilotScreenState extends State<AiCopilotScreen> {
               child: const Icon(Icons.psychology, color: Colors.black, size: 18),
             ),
             const SizedBox(width: 8),
-            const Text('AI Market Copilot & Portfolio Intelligence', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            const Expanded(
+              child: Text(
+                'AI Market Copilot',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+              ),
+            ),
           ],
         ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh, color: Colors.cyanAccent),
+            onPressed: _isLoading ? null : _fetchData,
+          ),
+        ],
       ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator(color: Colors.cyanAccent))
-          : SingleChildScrollView(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // ── PART-1: AI Market Copilot Dashboard Header ────
-                  _buildMarketCopilotDashboard(),
-                  const SizedBox(height: 16),
-
-                  // ── PART-5 & PART-6: Sector Rotation & Market Breadth ────
-                  _buildSectorAndBreadthCard(),
-                  const SizedBox(height: 16),
-
-                  // ── PART-2 & PART-7: Portfolio Intelligence & Risk Score ──
-                  _buildPortfolioIntelligenceCard(),
-                  const SizedBox(height: 16),
-
-                  // ── PART-3 & PART-4: AI Suggestions & Scanner Intelligence ─
-                  _buildAiSuggestionsAndIntelligenceCard(),
-                  const SizedBox(height: 16),
-
-                  // ── PART-8: Daily AI Report ────────────────────────
-                  _buildDailyAiReportCard(),
-                  const SizedBox(height: 16),
-
-                  // Stock Selection & Deep AI Analysis
-                  if (_selectedScan != null) ...[
-                    _buildStockSelector(),
-                    const SizedBox(height: 16),
-                    _buildCopilotDecisionCard(_selectedScan!),
-                  ],
-                ],
-              ),
-            ),
-    );
-  }
-
-  Widget _buildMarketCopilotDashboard() {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFF141A28),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.cyanAccent.withValues(alpha: 0.3)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Row(
-                children: [
-                  Icon(Icons.public, color: Colors.cyanAccent, size: 18),
-                  SizedBox(width: 6),
-                  Text('OVERALL MARKET COPILOT SUMMARY', style: TextStyle(color: Colors.cyanAccent, fontWeight: FontWeight.bold, fontSize: 12)),
-                ],
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(color: Colors.greenAccent.withValues(alpha: 0.15), borderRadius: BorderRadius.circular(6), border: Border.all(color: Colors.greenAccent)),
-                child: const Text('REGIME: BULL MARKET', style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.w800, fontSize: 10)),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              _metricBox('Health Score', '84/100', Colors.cyanAccent),
-              _metricBox('Bullish', '68.5%', Colors.greenAccent),
-              _metricBox('Bearish', '18.2%', Colors.redAccent),
-              _metricBox('Neutral', '13.3%', Colors.amberAccent),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSectorAndBreadthCard() {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('SECTOR ROTATION & MARKET BREADTH', style: TextStyle(color: Colors.purpleAccent, fontWeight: FontWeight.bold, fontSize: 12)),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('• Strongest: NIFTY BANK / IT', style: TextStyle(color: Colors.greenAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                    Text('• Weakest: NIFTY FMCG', style: TextStyle(color: Colors.redAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                    Text('• Flow: Institutional Inflow (+₹1,420 Cr)', style: TextStyle(color: Colors.white70, fontSize: 10)),
-                  ],
+          : _error != null
+              ? Center(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(Icons.error_outline, color: Colors.redAccent, size: 48),
+                      const SizedBox(height: 12),
+                      Text(
+                        'Error loading Copilot data: $_error',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.white70),
+                      ),
+                      const SizedBox(height: 16),
+                      ElevatedButton(
+                        onPressed: _fetchData,
+                        child: const Text('Retry'),
+                      ),
+                    ],
+                  ),
+                )
+              : SingleChildScrollView(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF141A28),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: Colors.cyanAccent.withValues(alpha: 0.3),
+                          ),
+                        ),
+                        child: const Text(
+                          'Conversational Copilot chat & static macro cards are disabled. Showing live scanner evaluation only.',
+                          style: TextStyle(color: Colors.white70, fontSize: 12),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      if (_selectedScan != null) ...[
+                        _buildStockSelector(),
+                        const SizedBox(height: 16),
+                        _buildCopilotDecisionCard(_selectedScan!),
+                      ] else
+                        const Center(
+                          child: Text(
+                            'No qualified scanner setups available for AI evaluation.',
+                            style: TextStyle(color: Colors.white54),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
-              ),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('• Advances / Declines: 142 / 38', style: TextStyle(color: Colors.cyanAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                    Text('• A/D Ratio: 3.76 (Strong)', style: TextStyle(color: Colors.lightGreenAccent, fontSize: 11, fontWeight: FontWeight.bold)),
-                    Text('• 52W Highs / Lows: 24 / 3', style: TextStyle(color: Colors.white70, fontSize: 10)),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildPortfolioIntelligenceCard() {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text('PORTFOLIO INTELLIGENCE & RISK SCORE', style: TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 12)),
-              Text('RISK SCORE: 18/100 (LOW)', style: TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold, fontSize: 11)),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              _metricBox('Open Positions', '4 Trades', Colors.white),
-              _metricBox('Diversification', '88/100', Colors.cyanAccent),
-              _metricBox('Equity / Cash', '65% / 35%', Colors.purpleAccent),
-              _metricBox('Risk Per Trade', '1.8%', Colors.lightGreenAccent),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildAiSuggestionsAndIntelligenceCard() {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFF131A2A),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.blueAccent.withValues(alpha: 0.3)),
-      ),
-      child: const Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('AI COPILOT SMART SUGGESTIONS', style: TextStyle(color: Colors.blueAccent, fontWeight: FontWeight.bold, fontSize: 12)),
-          SizedBox(height: 6),
-          Text('• Capital Underutilized: 35% Cash remaining. Consider deploying into high-confidence Swing candidates.', style: TextStyle(color: Colors.white70, fontSize: 11)),
-          Text('• Scanner Observation: WATCH signals dominate as NIFTY consolidates near 24,500 resistance.', style: TextStyle(color: Colors.white70, fontSize: 11)),
-          Text('• Sector Allocation: Sector risk balanced (< 35% per sector). No over-concentration detected.', style: TextStyle(color: Colors.white70, fontSize: 11)),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDailyAiReportCard() {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFF161B22),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text('DAILY AI MARKET REPORT', style: TextStyle(color: Colors.purpleAccent, fontWeight: FontWeight.bold, fontSize: 12)),
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(value: 'Morning Report', label: Text('Morning', style: TextStyle(fontSize: 10))),
-                  ButtonSegment(value: 'Midday Report', label: Text('Midday', style: TextStyle(fontSize: 10))),
-                  ButtonSegment(value: 'Closing Report', label: Text('Closing', style: TextStyle(fontSize: 10))),
-                ],
-                selected: {_selectedReportTab},
-                onSelectionChanged: (s) => setState(() => _selectedReportTab = s.first),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(color: const Color(0xFF0D121F), borderRadius: BorderRadius.circular(8)),
-            child: Text(
-              '[$_selectedReportTab]: NIFTY opened with a gap-up (+0.4%) driven by Banking & Tech strength. Advance/Decline ratio stands strong at 3.76. Total 21 qualified swing signals generated.',
-              style: const TextStyle(color: Colors.white70, fontSize: 11, fontStyle: FontStyle.italic),
-            ),
-          ),
-        ],
-      ),
     );
   }
 
@@ -357,15 +221,6 @@ class _AiCopilotScreenState extends State<AiCopilotScreen> {
           ),
         ],
       ),
-    );
-  }
-
-  Widget _metricBox(String label, String val, Color col) {
-    return Column(
-      children: [
-        Text(val, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: col)),
-        Text(label, style: const TextStyle(fontSize: 9, color: Colors.grey)),
-      ],
     );
   }
 }

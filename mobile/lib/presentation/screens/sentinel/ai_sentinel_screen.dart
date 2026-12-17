@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import '../../../data/repositories/ai_sentinel_repository.dart';
 
 class AiSentinelScreen extends StatefulWidget {
-  const AiSentinelScreen({super.key});
+  const AiSentinelScreen({super.key, this.httpClient});
+
+  final http.Client? httpClient;
 
   @override
   State<AiSentinelScreen> createState() => _AiSentinelScreenState();
@@ -31,7 +34,7 @@ class _AiSentinelScreenState extends State<AiSentinelScreen>
     });
 
     try {
-      final res = await _repo.getSentinelData();
+      final res = await _repo.getSentinelData(client: widget.httpClient);
       if (mounted) {
         setState(() {
           _data = res;
@@ -56,10 +59,10 @@ class _AiSentinelScreenState extends State<AiSentinelScreen>
 
   @override
   Widget build(BuildContext context) {
-    final mood = _data?.mood ?? _repo.getMarketMood();
-    final opps = _data?.opportunities ?? _repo.getRankedOpportunities();
-    final mission = _data?.dailyMission ?? _repo.getDailyMission();
-    final topOpp = opps.isNotEmpty ? opps.first : _repo.getRankedOpportunities().first;
+    final mood = _data?.mood;
+    final opps = _data?.opportunities ?? const <SentinelOpportunityModel>[];
+    final mission = _data?.dailyMission ?? const <String>[];
+    final topOpp = opps.isNotEmpty ? opps.first : null;
 
     return Scaffold(
       backgroundColor: const Color(0xFF0B0E14),
@@ -136,7 +139,13 @@ class _AiSentinelScreenState extends State<AiSentinelScreen>
     );
   }
 
-  Widget _buildSentinelTab(MarketSentinelMoodModel mood) {
+  Widget _buildSentinelTab(MarketSentinelMoodModel? mood) {
+    if (mood == null) {
+      return _buildSentinelEmptyState(
+        'Market Mood Unavailable',
+        'No market mood telemetry was returned by the server.',
+      );
+    }
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -245,10 +254,8 @@ class _AiSentinelScreenState extends State<AiSentinelScreen>
           ),
           SizedBox(height: 10),
           Text(
-            '• Auto Execute: DISABLED (Manual User Approval Mandatory).\n'
-            '• Execution Policy: Sentinel prepares trade details; human places order.\n'
-            '• Kill Switch Status: ARMED & READY (0 ms latency emergency halt).\n'
-            '• Risk Budget Engine: ENFORCED (Max 0.25% capital risk per trade).',
+            '• Auto Execute: DISABLED (Read-Only Sentinel View).\n'
+            '• Execution Policy: Review trade details only; broker execution is not wired in this screen.',
             style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
           ),
         ],
@@ -256,7 +263,48 @@ class _AiSentinelScreenState extends State<AiSentinelScreen>
     );
   }
 
+  Widget _buildSentinelEmptyState(String title, String subtitle) {
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.all(24),
+      children: [
+        const SizedBox(height: 48),
+        const Icon(Icons.info_outline, color: Colors.cyanAccent, size: 44),
+        const SizedBox(height: 12),
+        Text(
+          title,
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 15,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          subtitle,
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: Colors.white70, fontSize: 12),
+        ),
+        const SizedBox(height: 16),
+        Center(
+          child: ElevatedButton(
+            onPressed: _fetchData,
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.cyanAccent),
+            child: const Text('Retry', style: TextStyle(color: Colors.black)),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildOpportunitiesTab(List<SentinelOpportunityModel> opps) {
+    if (opps.isEmpty) {
+      return _buildSentinelEmptyState(
+        'No Qualified Opportunities Right Now.',
+        'No swing candidates met qualification criteria in the latest scan.',
+      );
+    }
     return ListView.builder(
       padding: const EdgeInsets.all(16),
       itemCount: opps.length,
@@ -326,7 +374,13 @@ class _AiSentinelScreenState extends State<AiSentinelScreen>
     );
   }
 
-  Widget _buildTradePlanTab(SentinelOpportunityModel opp) {
+  Widget _buildTradePlanTab(SentinelOpportunityModel? opp) {
+    if (opp == null) {
+      return _buildSentinelEmptyState(
+        'No Prepared Trade Plan Available.',
+        'Select or wait for a qualified opportunity to view a read-only trade plan.',
+      );
+    }
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -388,12 +442,12 @@ class _AiSentinelScreenState extends State<AiSentinelScreen>
                 '₹${opp.capitalRequired.toStringAsFixed(2)}',
                 Colors.amberAccent,
               ),
-              _planRow('Est. Brokerage & Taxes', '~₹42.50', Colors.grey),
+              _planRow('Est. Brokerage & Taxes', 'Unavailable (preview required)', Colors.grey),
               const SizedBox(height: 12),
               ElevatedButton.icon(
-                onPressed: () {},
-                icon: const Icon(Icons.touch_app, size: 16),
-                label: const Text('Review Order & Confirm Execution (Manual)'),
+                onPressed: null,
+                icon: const Icon(Icons.lock_outline, size: 16),
+                label: const Text('Manual Execution Unavailable (Read-Only)'),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.purpleAccent,
                   foregroundColor: Colors.black,
@@ -428,6 +482,12 @@ class _AiSentinelScreenState extends State<AiSentinelScreen>
   }
 
   Widget _buildMissionTab(List<String> mission) {
+    if (mission.isEmpty) {
+      return _buildSentinelEmptyState(
+        'No Daily Mission Briefing Available.',
+        'No sentinel mission summary was returned by the server.',
+      );
+    }
     return ListView.builder(
       padding: const EdgeInsets.all(16),
       itemCount: mission.length,

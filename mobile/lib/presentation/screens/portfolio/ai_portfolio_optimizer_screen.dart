@@ -1,8 +1,16 @@
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import '../../../data/repositories/portfolio_optimizer_repository.dart';
 
 class AiPortfolioOptimizerScreen extends StatefulWidget {
-  const AiPortfolioOptimizerScreen({super.key});
+  const AiPortfolioOptimizerScreen({
+    super.key,
+    this.repository,
+    this.httpClient,
+  });
+
+  final PortfolioOptimizerRepository? repository;
+  final http.Client? httpClient;
 
   @override
   State<AiPortfolioOptimizerScreen> createState() =>
@@ -11,7 +19,7 @@ class AiPortfolioOptimizerScreen extends StatefulWidget {
 
 class _AiPortfolioOptimizerScreenState extends State<AiPortfolioOptimizerScreen>
     with SingleTickerProviderStateMixin {
-  final PortfolioOptimizerRepository _repo = PortfolioOptimizerRepository();
+  late final PortfolioOptimizerRepository _repo;
   late TabController _tabController;
 
   bool _isLoading = true;
@@ -21,6 +29,7 @@ class _AiPortfolioOptimizerScreenState extends State<AiPortfolioOptimizerScreen>
   @override
   void initState() {
     super.initState();
+    _repo = widget.repository ?? PortfolioOptimizerRepository();
     _tabController = TabController(length: 4, vsync: this);
     _fetchData();
   }
@@ -32,7 +41,7 @@ class _AiPortfolioOptimizerScreenState extends State<AiPortfolioOptimizerScreen>
     });
 
     try {
-      final res = await _repo.getOptimizerData();
+      final res = await _repo.getOptimizerData(client: widget.httpClient);
       if (mounted) {
         setState(() {
           _data = res;
@@ -83,9 +92,12 @@ class _AiPortfolioOptimizerScreenState extends State<AiPortfolioOptimizerScreen>
               ),
             ),
             const SizedBox(width: 8),
-            const Text(
-              'AI Portfolio Optimizer & Allocator',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+            const Expanded(
+              child: Text(
+                'AI Portfolio Optimizer & Allocator',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+              ),
             ),
           ],
         ),
@@ -237,6 +249,14 @@ class _AiPortfolioOptimizerScreenState extends State<AiPortfolioOptimizerScreen>
   }
 
   Widget _buildAdvisorCard() {
+    final msg = _data?.statusMessage.isNotEmpty == true
+        ? _data!.statusMessage
+        : 'No active holdings available for portfolio optimization.';
+    final tips = _data?.suggestions ?? const [];
+    final summaryText = tips.isEmpty
+        ? msg
+        : '$msg\n${tips.map((t) => '• $t').join('\n')}';
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -244,10 +264,10 @@ class _AiPortfolioOptimizerScreenState extends State<AiPortfolioOptimizerScreen>
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: Colors.white10),
       ),
-      child: const Column(
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          const Row(
             children: [
               Icon(
                 Icons.lightbulb_outline,
@@ -265,13 +285,10 @@ class _AiPortfolioOptimizerScreenState extends State<AiPortfolioOptimizerScreen>
               ),
             ],
           ),
-          SizedBox(height: 10),
+          const SizedBox(height: 10),
           Text(
-            '• Overall portfolio risk is LOW (0.69% of capital exposed).\n'
-            '• Cash buffer of 27.6% (₹2.76L) is optimal for high volatility protection.\n'
-            '• Pharma sector concentration (35%) requires minor rebalancing.\n'
-            '• Expected Annualized Return (CAGR): 34.2% with 2.45 Profit Factor.',
-            style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
+            summaryText,
+            style: const TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
           ),
         ],
       ),
@@ -375,7 +392,7 @@ class _AiPortfolioOptimizerScreenState extends State<AiPortfolioOptimizerScreen>
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Text(
-                      'Simulated ${st.crashPct}% Market Crash',
+                      st.scenario,
                       style: const TextStyle(
                         color: Colors.redAccent,
                         fontWeight: FontWeight.bold,

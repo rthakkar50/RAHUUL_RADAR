@@ -110,54 +110,52 @@ class RiskCommandCenterRepository {
   factory RiskCommandCenterRepository() => _instance;
   RiskCommandCenterRepository._internal();
 
-  Future<RiskCommandCenterResponseModel> getRiskCommandData() async {
-    final url = '${ApiConfig.baseUrl}/risk-command';
+  Future<RiskCommandCenterResponseModel> getRiskCommandData({
+    http.Client? client,
+    String? baseUrl,
+  }) async {
+    final url = '${baseUrl ?? ApiConfig.baseUrl}/risk-command';
     debugPrint('[RUN-AUDIT] [RiskCommandCenterRepository] Fetching live Risk Command Center from: $url');
 
-    try {
-      final response = await http
-          .get(Uri.parse(url), headers: ApiConfig.defaultHeaders())
-          .timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
+    final uri = Uri.parse(url);
+    final headers = ApiConfig.defaultHeaders();
+    final response = client != null
+        ? await client.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds))
+        : await http.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
 
-      debugPrint('[RUN-AUDIT] [RiskCommandCenterRepository] Response status: ${response.statusCode}');
+    debugPrint('[RUN-AUDIT] [RiskCommandCenterRepository] Response status: ${response.statusCode}');
 
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> data = json.decode(response.body);
+    if (response.statusCode == 200) {
+      final Map<String, dynamic> data = json.decode(response.body) as Map<String, dynamic>;
 
-        final overview = RiskOverviewModel.fromJson(
-          data['risk_overview'] as Map<String, dynamic>? ?? {},
-        );
+      final overview = RiskOverviewModel.fromJson(
+        data['risk_overview'] as Map<String, dynamic>? ?? {},
+      );
 
-        final rawHeatmap = data['position_heatmap'] as List<dynamic>? ?? [];
-        final heatmapList = rawHeatmap
-            .map((item) => PositionRiskHeatmapModel.fromJson(item as Map<String, dynamic>))
-            .toList();
+      final rawHeatmap = data['position_heatmap'] as List<dynamic>? ?? [];
+      final heatmapList = rawHeatmap
+          .map((item) => PositionRiskHeatmapModel.fromJson(item as Map<String, dynamic>))
+          .toList();
 
-        final rawStress = data['stress_matrix'] as List<dynamic>? ?? [];
-        final stressList = rawStress
-            .map((item) => StressTestScenarioModel.fromJson(item as Map<String, dynamic>))
-            .toList();
+      final rawStress = data['stress_matrix'] as List<dynamic>? ?? [];
+      final stressList = rawStress
+          .map((item) => StressTestScenarioModel.fromJson(item as Map<String, dynamic>))
+          .toList();
 
-        final rawHedge = data['hedge_suggestions'] as List<dynamic>? ?? [];
-        final hedgeList = rawHedge.map((e) => e.toString()).toList();
+      final rawHedge = data['hedge_suggestions'] as List<dynamic>? ?? [];
+      final hedgeList = rawHedge.map((e) => e.toString()).toList();
 
-        return RiskCommandCenterResponseModel(
-          overview: overview,
-          heatmap: heatmapList,
-          stressScenarios: stressList,
-          hedgingSuggestions: hedgeList,
-        );
-      }
-    } catch (e, st) {
-      debugPrint('[RUN-AUDIT] [RiskCommandCenterRepository] EXCEPTION: $e\n$st');
+      return RiskCommandCenterResponseModel(
+        overview: overview,
+        heatmap: heatmapList,
+        stressScenarios: stressList,
+        hedgingSuggestions: hedgeList,
+      );
     }
-
-    return RiskCommandCenterResponseModel(
-      overview: getRiskOverview(),
-      heatmap: [],
-      stressScenarios: getStressScenarios(),
-      hedgingSuggestions: getHedgingSuggestions(),
-    );
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      throw Exception('Authentication required for Risk Command Center (HTTP ${response.statusCode}).');
+    }
+    throw Exception('Failed to load Risk Command Center (HTTP ${response.statusCode}).');
   }
 
   RiskOverviewModel getRiskOverview() {

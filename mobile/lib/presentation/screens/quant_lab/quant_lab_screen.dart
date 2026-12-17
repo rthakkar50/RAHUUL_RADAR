@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import '../../../data/repositories/quant_repository.dart';
 
 class QuantLabScreen extends StatefulWidget {
-  const QuantLabScreen({super.key});
+  const QuantLabScreen({super.key, this.httpClient});
+
+  final http.Client? httpClient;
 
   @override
   State<QuantLabScreen> createState() => _QuantLabScreenState();
@@ -27,7 +30,7 @@ class _QuantLabScreenState extends State<QuantLabScreen> {
     });
 
     try {
-      final data = await _repository.getQuantBacktestData();
+      final data = await _repository.getQuantBacktestData(client: widget.httpClient);
       if (mounted) {
         setState(() {
           _data = data;

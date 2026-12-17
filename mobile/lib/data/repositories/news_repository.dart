@@ -38,20 +38,26 @@ class NewsItemModel {
     final rawKeyPoints = json['keyPoints'] as List<dynamic>? ?? [];
     final keyPointsList = rawKeyPoints.map((e) => e.toString()).toList();
 
+    final rawCategory = (json['category'] ?? 'RADAR COMMENTARY').toString().trim();
+    final normalizedCategory =
+        rawCategory.isEmpty || rawCategory.toUpperCase() == 'BREAKING'
+            ? 'RADAR COMMENTARY'
+            : rawCategory;
+
     return NewsItemModel(
-      id: json['id'] ?? 'NEWS-101',
-      title: json['title'] ?? 'Market Event Signal',
-      source: json['source'] ?? 'RAHUUL_RADAR Intelligence',
-      timeAgo: json['timeAgo'] ?? 'Just now',
-      category: json['category'] ?? 'BREAKING',
-      sentiment: json['sentiment'] ?? 'BULLISH',
-      confidencePct: (json['confidencePct'] as num?)?.toDouble() ?? 88.0,
-      affectedSymbol: json['affectedSymbol'] ?? 'NIFTY50',
-      sector: json['sector'] ?? 'EQUITY',
-      summary: json['summary'] ?? 'Market analysis event update.',
-      keyPoints: keyPointsList.isNotEmpty ? keyPointsList : ['Live risk boundary monitoring active.'],
-      tradingImpact: json['tradingImpact'] ?? 'POSITIVE',
-      suggestedAction: json['suggestedAction'] ?? 'MAINTAIN LONG BIAS',
+      id: (json['id'] ?? 'COMMENTARY-1').toString(),
+      title: (json['title'] ?? 'Market Commentary Update').toString(),
+      source: (json['source'] ?? 'RAHUUL_RADAR Market Engine').toString(),
+      timeAgo: (json['timeAgo'] ?? 'Just now').toString(),
+      category: normalizedCategory,
+      sentiment: (json['sentiment'] ?? 'NEUTRAL').toString(),
+      confidencePct: (json['confidencePct'] as num?)?.toDouble() ?? 0.0,
+      affectedSymbol: (json['affectedSymbol'] ?? 'NIFTY50').toString(),
+      sector: (json['sector'] ?? 'EQUITY').toString(),
+      summary: (json['summary'] ?? 'No additional commentary details provided.').toString(),
+      keyPoints: keyPointsList,
+      tradingImpact: (json['tradingImpact'] ?? 'UNAVAILABLE').toString(),
+      suggestedAction: (json['suggestedAction'] ?? 'MONITOR').toString(),
     );
   }
 }
@@ -61,75 +67,32 @@ class NewsRepository {
   factory NewsRepository() => _instance;
   NewsRepository._internal();
 
-  Future<List<NewsItemModel>> getLatestNews() async {
-    final url = '${ApiConfig.baseUrl}/news';
+  Future<List<NewsItemModel>> getLatestNews({
+    http.Client? client,
+    String? baseUrl,
+  }) async {
+    final url = '${baseUrl ?? ApiConfig.baseUrl}/news';
     debugPrint('[RUN-AUDIT] [NewsRepository] Fetching live AI News from: $url');
 
-    try {
-      final response = await http
-          .get(Uri.parse(url), headers: ApiConfig.defaultHeaders())
-          .timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
+    final uri = Uri.parse(url);
+    final headers = ApiConfig.defaultHeaders();
+    final response = client != null
+        ? await client.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds))
+        : await http.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
 
-      debugPrint('[RUN-AUDIT] [NewsRepository] Response status: ${response.statusCode}');
+    debugPrint('[RUN-AUDIT] [NewsRepository] Response status: ${response.statusCode}');
 
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> data = json.decode(response.body);
-        final rawNews = data['news'] as List<dynamic>? ?? [];
+    if (response.statusCode == 200) {
+      final Map<String, dynamic> data = json.decode(response.body) as Map<String, dynamic>;
+      final rawNews = data['news'] as List<dynamic>? ?? [];
 
-        return rawNews
-            .map((item) => NewsItemModel.fromJson(item as Map<String, dynamic>))
-            .toList();
-      }
-    } catch (e, st) {
-      debugPrint('[RUN-AUDIT] [NewsRepository] EXCEPTION: $e\n$st');
+      return rawNews
+          .map((item) => NewsItemModel.fromJson(item as Map<String, dynamic>))
+          .toList();
     }
-
-    // Fallback seed data if offline or socket timeout
-    return getFallbackNews();
-  }
-
-  List<NewsItemModel> getFallbackNews() {
-    return const [
-      NewsItemModel(
-        id: 'NEWS-101',
-        title:
-            'Divi\'s Laboratories Receives US FDA Approval for Generic Active Ingredient',
-        source: 'CNBC-TV18 / Exchange Filing',
-        timeAgo: '12 mins ago',
-        category: 'BREAKING',
-        sentiment: 'VERY BULLISH',
-        confidencePct: 96.5,
-        affectedSymbol: 'DIVISLAB',
-        sector: 'PHARMA',
-        summary:
-            'FDA approves key oncology drug master file without any inspection observations.',
-        keyPoints: [
-          'Unconditional approval received for Vizag manufacturing unit 2.',
-          'Expected revenue accretion of \$45M annually from Q3.',
-        ],
-        tradingImpact: 'POSITIVE (Target +4.5% intraday surge expected)',
-        suggestedAction: 'HOLD LONG / ADD ON DIP (Portfolio Holding Match)',
-      ),
-      NewsItemModel(
-        id: 'NEWS-102',
-        title:
-            'Reliance Industries Partners with Global Tech Giant for AI Data Center Expansion',
-        source: 'Economic Times',
-        timeAgo: '45 mins ago',
-        category: 'HIGH IMPACT',
-        sentiment: 'BULLISH',
-        confidencePct: 91.0,
-        affectedSymbol: 'RELIANCE',
-        sector: 'ENERGY',
-        summary:
-            'Strategic 50:50 joint venture announced for 1GW green data center infrastructure.',
-        keyPoints: [
-          'Investment commitment of ₹25,000 Cr over 3 years.',
-          'Zero net debt expansion due to partner equity contribution.',
-        ],
-        tradingImpact: 'POSITIVE (Long-term valuation rerating)',
-        suggestedAction: 'ACCUMULATE SWING',
-      ),
-    ];
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      throw Exception('Authentication required for AI News (HTTP ${response.statusCode}).');
+    }
+    throw Exception('Failed to load AI News (HTTP ${response.statusCode}).');
   }
 }

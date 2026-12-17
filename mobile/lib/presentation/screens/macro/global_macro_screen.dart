@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import '../../../data/repositories/global_macro_repository.dart';
 
 class GlobalMacroScreen extends StatefulWidget {
-  const GlobalMacroScreen({super.key});
+  const GlobalMacroScreen({super.key, this.httpClient});
+
+  final http.Client? httpClient;
 
   @override
   State<GlobalMacroScreen> createState() => _GlobalMacroScreenState();
@@ -31,7 +34,7 @@ class _GlobalMacroScreenState extends State<GlobalMacroScreen>
     });
 
     try {
-      final res = await _repo.getMacroData();
+      final res = await _repo.getMacroData(client: widget.httpClient);
       if (mounted) {
         setState(() {
           _data = res;

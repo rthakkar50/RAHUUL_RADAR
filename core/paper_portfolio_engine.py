@@ -31,37 +31,50 @@ class PaperPortfolioEngine:
         from core.paper_position_manager import PaperPositionManager
         self.position_manager = PaperPositionManager(self)
         
-    def execute_trade(self, symbol: str, direction: str, price: float, sl: float, target: float) -> Tuple[bool, Optional[str], str]:
+    def execute_trade(self, symbol: str, direction: str, price: float, sl: float, target: float, qty: Optional[int] = None) -> Tuple[bool, Optional[str], str]:
         """
         Executes a paper trade if risk and exposure limits allow.
         Returns: (success, position_id, message)
         """
         if len(self.open_positions) >= self.max_open_positions:
             return False, None, "Risk Rejected: Max open positions reached."
-            
-        # Position Sizing
-        risk_amount = self.virtual_capital * (self.max_risk_per_trade_pct / 100.0)
-        price_risk = abs(price - sl)
-        if price_risk <= 0:
-            price_risk = price * 0.01  # Fallback 1% risk
-            
-        qty = int(risk_amount / price_risk)
-        if qty <= 0:
-            qty = 1
-            
+
+        if not isinstance(price, (int, float)) or isinstance(price, bool) or price <= 0:
+            return False, None, "Risk Rejected: Invalid entry price."
+
+        norm_dir = str(direction).strip().upper()
+        if norm_dir not in ("BUY", "SELL"):
+            return False, None, "Risk Rejected: Direction must be BUY or SELL."
+
+        if qty is not None:
+            if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
+                return False, None, "Risk Rejected: Quantity must be a positive integer."
+        else:
+            # Position Sizing
+            risk_amount = self.virtual_capital * (self.max_risk_per_trade_pct / 100.0)
+            price_risk = abs(price - sl)
+            if price_risk <= 0:
+                price_risk = price * 0.01  # Fallback 1% risk
+
+            qty = int(risk_amount / price_risk)
+            if qty <= 0:
+                qty = 1
+
         trade_val = qty * price
-        
-        # Exposure Check
+        charges = self.calculate_charges(qty, price)
+
+        # Exposure & Available Cash Check
         if (self.used_margin + trade_val) > (self.virtual_capital * (self.max_exposure_pct / 100.0)):
             return False, None, "Risk Rejected: Max exposure limit exceeded."
-            
+        if (trade_val + charges) > self.available_cash:
+            return False, None, "Risk Rejected: Insufficient available cash."
+
         pos_id = str(uuid.uuid4())[:8]
-        charges = self.calculate_charges(qty, price)
-        
+
         position = PaperPosition(
             position_id=pos_id,
             symbol=symbol,
-            direction=direction,
+            direction=norm_dir,
             qty=qty,
             entry_price=price,
             current_price=price,

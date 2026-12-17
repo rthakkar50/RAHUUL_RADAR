@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
 import '../network/api_config.dart';
 
 class AppVersionModel {
@@ -76,7 +77,39 @@ class AppVersionManager {
     return null;
   }
 
-  void promptUpdateIfAvailable(BuildContext context, AppVersionModel versionModel) {
+  static Uri? parseValidReleaseUri(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme) return null;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') return null;
+    if (uri.host.trim().isEmpty) return null;
+    return uri;
+  }
+
+  Future<bool> launchReleaseUrl(
+    String rawUrl, {
+    Future<bool> Function(Uri uri)? urlLauncher,
+  }) async {
+    final uri = parseValidReleaseUri(rawUrl);
+    if (uri == null) return false;
+    final launcher =
+        urlLauncher ??
+        ((Uri target) => launchUrl(target, mode: LaunchMode.externalApplication));
+    try {
+      return await launcher(uri);
+    } catch (e) {
+      debugPrint('[RUN-AUDIT] [AppVersionManager] Failed to launch release URL: $e');
+      return false;
+    }
+  }
+
+  void promptUpdateIfAvailable(
+    BuildContext context,
+    AppVersionModel versionModel, {
+    Future<bool> Function(Uri uri)? urlLauncher,
+  }) {
     if (!versionModel.updateAvailable && !versionModel.forceUpdate) return;
 
     showDialog(
@@ -139,15 +172,40 @@ class AppVersionManager {
               style: ElevatedButton.styleFrom(
                 backgroundColor: versionModel.forceUpdate ? Colors.redAccent : Colors.cyanAccent,
               ),
-              onPressed: () {
-                Navigator.pop(ctx);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      'Redirecting to download package: ${Theme.of(context).platform == TargetPlatform.iOS ? versionModel.downloadUrlIos : versionModel.downloadUrlAndroid}',
-                    ),
-                  ),
+              onPressed: () async {
+                final targetUrl = Theme.of(context).platform == TargetPlatform.iOS
+                    ? versionModel.downloadUrlIos
+                    : versionModel.downloadUrlAndroid;
+                final parsedUri = parseValidReleaseUri(targetUrl);
+                if (parsedUri == null) {
+                  if (ctx.mounted && !versionModel.forceUpdate) {
+                    Navigator.pop(ctx);
+                  }
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Release download URL is unavailable or invalid.'),
+                        backgroundColor: Colors.redAccent,
+                      ),
+                    );
+                  }
+                  return;
+                }
+                final launched = await launchReleaseUrl(
+                  targetUrl,
+                  urlLauncher: urlLauncher,
                 );
+                if (ctx.mounted && !versionModel.forceUpdate) {
+                  Navigator.pop(ctx);
+                }
+                if (!launched && context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Unable to open release URL on this device.'),
+                      backgroundColor: Colors.redAccent,
+                    ),
+                  );
+                }
               },
               child: Text(
                 'Update Now',

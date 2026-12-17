@@ -116,51 +116,47 @@ class TradeForensicsRepository {
   factory TradeForensicsRepository() => _instance;
   TradeForensicsRepository._internal();
 
-  Future<TradeForensicsResponseModel> getForensicsData() async {
-    final url = '${ApiConfig.baseUrl}/forensics';
+  Future<TradeForensicsResponseModel> getForensicsData({
+    http.Client? client,
+    String? baseUrl,
+  }) async {
+    final url = '${baseUrl ?? ApiConfig.baseUrl}/forensics';
     debugPrint('[RUN-AUDIT] [TradeForensicsRepository] Fetching live Forensics from: $url');
 
-    try {
-      final response = await http
-          .get(Uri.parse(url), headers: ApiConfig.defaultHeaders())
-          .timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
+    final uri = Uri.parse(url);
+    final headers = ApiConfig.defaultHeaders();
+    final response = client != null
+        ? await client.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds))
+        : await http.get(uri, headers: headers).timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
 
-      debugPrint('[RUN-AUDIT] [TradeForensicsRepository] Response status: ${response.statusCode}');
+    debugPrint('[RUN-AUDIT] [TradeForensicsRepository] Response status: ${response.statusCode}');
 
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> data = json.decode(response.body);
+    if (response.statusCode == 200) {
+      final Map<String, dynamic> data = json.decode(response.body) as Map<String, dynamic>;
 
-        final rawTrades = data['trades'] as List<dynamic>? ?? [];
-        final tradesList = rawTrades
-            .map((item) => TradeForensicRecordModel.fromJson(item as Map<String, dynamic>))
-            .toList();
+      final rawTrades = data['trades'] as List<dynamic>? ?? [];
+      final tradesList = rawTrades
+          .map((item) => TradeForensicRecordModel.fromJson(item as Map<String, dynamic>))
+          .toList();
 
-        final rawEvolution = data['engine_evolution'] as List<dynamic>? ?? [];
-        final evolutionList = rawEvolution
-            .map((item) => AiEvolutionMetricsModel.fromJson(item as Map<String, dynamic>))
-            .toList();
+      final rawEvolution = data['engine_evolution'] as List<dynamic>? ?? [];
+      final evolutionList = rawEvolution
+          .map((item) => AiEvolutionMetricsModel.fromJson(item as Map<String, dynamic>))
+          .toList();
 
-        final rawSummary = data['ai_learning_summary'] as List<dynamic>? ?? [];
-        final summaryList = rawSummary.map((e) => e.toString()).toList();
+      final rawSummary = data['ai_learning_summary'] as List<dynamic>? ?? [];
+      final summaryList = rawSummary.map((e) => e.toString()).toList();
 
-        return TradeForensicsResponseModel(
-          trades: tradesList,
-          evolutionTimeline: evolutionList,
-          aiLearningSummary: summaryList,
-        );
-      }
-    } catch (e, st) {
-      debugPrint('[RUN-AUDIT] [TradeForensicsRepository] EXCEPTION: $e\n$st');
+      return TradeForensicsResponseModel(
+        trades: tradesList,
+        evolutionTimeline: evolutionList,
+        aiLearningSummary: summaryList,
+      );
     }
-
-    return TradeForensicsResponseModel(
-      trades: [],
-      evolutionTimeline: getEvolutionTimeline(),
-      aiLearningSummary: const [
-        'Zero completed trades recorded in live journal.',
-        'Execute trades via paper trading or live broker to generate forensics analytics.'
-      ],
-    );
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      throw Exception('Authentication required for Trade Forensics (HTTP ${response.statusCode}).');
+    }
+    throw Exception('Failed to load Trade Forensics (HTTP ${response.statusCode}).');
   }
 
   List<TradeForensicRecordModel> getForensicHistory() {

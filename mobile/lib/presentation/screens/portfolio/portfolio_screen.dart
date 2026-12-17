@@ -5,6 +5,8 @@ import '../../../data/models/portfolio_model.dart';
 import '../../../data/repositories/live_holdings_repository.dart';
 import '../../../data/repositories/paper_trading_repository.dart';
 import '../../../data/repositories/portfolio_repository.dart';
+import '../paper_trading/paper_trading_screen.dart';
+import 'ai_portfolio_optimizer_screen.dart';
 import 'position_detail_screen.dart';
 
 class PortfolioScreen extends StatefulWidget {
@@ -170,13 +172,36 @@ class _PortfolioScreenState extends State<PortfolioScreen>
               child: const Icon(Icons.pie_chart, color: Colors.black, size: 18),
             ),
             const SizedBox(width: 8),
-            const Text(
-              'Portfolio',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+            const Expanded(
+              child: Text(
+                'Portfolio',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+              ),
             ),
           ],
         ),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.note_alt_outlined),
+            tooltip: 'Paper Trading Engine',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => const PaperTradingScreen(),
+              ),
+            ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.auto_graph),
+            tooltip: 'AI Portfolio Optimizer',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => const AiPortfolioOptimizerScreen(),
+              ),
+            ),
+          ),
           IconButton(
             icon: const Icon(Icons.refresh),
             onPressed: _refreshActiveTab,

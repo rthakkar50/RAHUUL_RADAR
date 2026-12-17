@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../../core/config/qa_config.dart';
 import '../../../data/models/scan_result_model.dart';
 import '../../../data/repositories/order_repository.dart';
 
@@ -28,10 +29,16 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
   final TextEditingController _targetController = TextEditingController(
     text: '0.00',
   );
+  final TextEditingController _triggerController = TextEditingController(
+    text: '0.00',
+  );
 
   String _side = 'BUY'; // BUY / SELL
-  String _orderType = 'LIMIT'; // MARKET, LIMIT, STOP, STOP_LIMIT
+  String _orderType = 'LIMIT'; // MARKET, LIMIT, SL, SL-M
   bool _isExecuting = false;
+
+  bool get _isLiveExecutionBlocked =>
+      widget.orderRepository == null && !QaConfig.isQaMode;
 
   @override
   void initState() {
@@ -69,7 +76,119 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
     _priceController.dispose();
     _slController.dispose();
     _targetController.dispose();
+    _triggerController.dispose();
     super.dispose();
+  }
+
+  ({
+    bool valid,
+    String? symbol,
+    int? quantity,
+    double price,
+    double triggerPrice,
+    double? stopLoss,
+    String? error,
+  }) _validateOrderInputs() {
+    final sym = _symbolController.text.trim().toUpperCase();
+    if (sym.isEmpty) {
+      return (
+        valid: false,
+        symbol: null,
+        quantity: null,
+        price: 0.0,
+        triggerPrice: 0.0,
+        stopLoss: null,
+        error: 'Symbol is required.',
+      );
+    }
+
+    final qty = int.tryParse(_qtyController.text.trim());
+    if (qty == null || qty <= 0) {
+      return (
+        valid: false,
+        symbol: sym,
+        quantity: null,
+        price: 0.0,
+        triggerPrice: 0.0,
+        stopLoss: null,
+        error: 'Quantity must be a positive whole number.',
+      );
+    }
+
+    final priceText = _priceController.text.trim();
+    final price = priceText.isEmpty ? 0.0 : (double.tryParse(priceText) ?? -1.0);
+    if (!price.isFinite || price < 0) {
+      return (
+        valid: false,
+        symbol: sym,
+        quantity: qty,
+        price: 0.0,
+        triggerPrice: 0.0,
+        stopLoss: null,
+        error: 'Entry Price must be a valid non-negative number.',
+      );
+    }
+    if ((_orderType == 'LIMIT' || _orderType == 'SL') && price <= 0) {
+      return (
+        valid: false,
+        symbol: sym,
+        quantity: qty,
+        price: price,
+        triggerPrice: 0.0,
+        stopLoss: null,
+        error: '$_orderType orders require a positive Limit/Entry Price.',
+      );
+    }
+
+    final trigText = _triggerController.text.trim();
+    final triggerPrice =
+        trigText.isEmpty ? 0.0 : (double.tryParse(trigText) ?? -1.0);
+    if (!triggerPrice.isFinite || triggerPrice < 0) {
+      return (
+        valid: false,
+        symbol: sym,
+        quantity: qty,
+        price: price,
+        triggerPrice: 0.0,
+        stopLoss: null,
+        error: 'Trigger Price must be a valid non-negative number.',
+      );
+    }
+    if ((_orderType == 'SL' || _orderType == 'SL-M') && triggerPrice <= 0) {
+      return (
+        valid: false,
+        symbol: sym,
+        quantity: qty,
+        price: price,
+        triggerPrice: triggerPrice,
+        stopLoss: null,
+        error: '$_orderType orders require a positive Trigger Price.',
+      );
+    }
+
+    final slCheck = _validateStopLoss();
+    if (!slCheck.valid) {
+      return (
+        valid: false,
+        symbol: sym,
+        quantity: qty,
+        price: price,
+        triggerPrice: triggerPrice,
+        stopLoss: null,
+        error: slCheck.error,
+      );
+    }
+
+    return (
+      valid: true,
+      symbol: sym,
+      quantity: qty,
+      price: _orderType == 'MARKET' || _orderType == 'SL-M' ? 0.0 : price,
+      triggerPrice:
+          _orderType == 'SL' || _orderType == 'SL-M' ? triggerPrice : 0.0,
+      stopLoss: slCheck.stopLoss,
+      error: null,
+    );
   }
 
   ({bool valid, double? stopLoss, String? error}) _validateStopLoss() {
@@ -111,17 +230,15 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
   }
 
   void _showOrderConfirmation() {
-    final slCheck = _validateStopLoss();
-    if (!slCheck.valid) {
-      _showValidationError(slCheck.error!);
+    final check = _validateOrderInputs();
+    if (!check.valid) {
+      _showValidationError(check.error!);
       return;
     }
 
-    final qty = int.tryParse(_qtyController.text) ?? 1;
+    final qty = check.quantity!;
     final price = double.tryParse(_priceController.text) ?? 0.0;
-    final sl = slCheck.stopLoss ?? 0.0;
-    final target = double.tryParse(_targetController.text) ?? 0.0;
-    final margin = price * qty * 0.20; // 20% Margin
+    final sl = check.stopLoss ?? 0.0;
     final risk = (price - sl).abs() * qty;
 
     showDialog(
@@ -161,26 +278,22 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
               '₹${sl.toStringAsFixed(2)}',
               Colors.redAccent,
             ),
+            if (_orderType == 'SL' || _orderType == 'SL-M')
+              _confRow(
+                'Trigger Price',
+                '₹${check.triggerPrice.toStringAsFixed(2)}',
+                Colors.amberAccent,
+              ),
             _confRow(
               'Target',
-              '₹${target.toStringAsFixed(2)}',
-              Colors.greenAccent,
+              'Not sent (unsupported by API)',
+              Colors.grey,
             ),
             const Divider(color: Colors.white10),
-            _confRow(
-              'Margin Required',
-              '₹${margin.toStringAsFixed(2)}',
-              Colors.amberAccent,
-            ),
             _confRow(
               'Total Max Risk',
               '₹${risk.toStringAsFixed(2)}',
               Colors.redAccent,
-            ),
-            _confRow(
-              'Estimated Charges',
-              '₹20.00 (Flat Brokerage)',
-              Colors.grey,
             ),
           ],
         ),
@@ -213,24 +326,22 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
   }
 
   Future<void> _executeOrder() async {
-    final slCheck = _validateStopLoss();
-    if (!slCheck.valid) {
-      _showValidationError(slCheck.error!);
+    final check = _validateOrderInputs();
+    if (!check.valid) {
+      _showValidationError(check.error!);
       return;
     }
 
     setState(() => _isExecuting = true);
     try {
-      final qty = int.tryParse(_qtyController.text) ?? 1;
-      final price = double.tryParse(_priceController.text) ?? 0.0;
-
       final res = await _orderRepo.executeOrder(
-        symbol: _symbolController.text,
+        symbol: check.symbol!,
         action: _side,
-        quantity: qty,
+        quantity: check.quantity!,
         orderType: _orderType,
-        price: price,
-        stopLoss: slCheck.stopLoss,
+        price: check.price,
+        triggerPrice: check.triggerPrice,
+        stopLoss: check.stopLoss,
       );
 
       if (mounted) {
@@ -301,12 +412,32 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
             _buildInputFields(),
             const SizedBox(height: 16),
             _buildRiskMarginSummary(),
+            if (_isLiveExecutionBlocked) ...[
+              const SizedBox(height: 12),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.amberAccent.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: Colors.amberAccent.withValues(alpha: 0.4),
+                  ),
+                ),
+                child: const Text(
+                  'Live broker order execution is disabled in this view. Use Paper Trade or QA mode with a mock/test repository.',
+                  style: TextStyle(color: Colors.amberAccent, fontSize: 12),
+                ),
+              ),
+            ],
             const SizedBox(height: 24),
             SizedBox(
               width: double.infinity,
               height: 50,
               child: ElevatedButton(
-                onPressed: _isExecuting ? null : _showOrderConfirmation,
+                onPressed: (_isExecuting || _isLiveExecutionBlocked)
+                    ? null
+                    : _showOrderConfirmation,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: _side == 'BUY'
                       ? Colors.greenAccent
@@ -318,7 +449,9 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
                 child: _isExecuting
                     ? const CircularProgressIndicator(color: Colors.black)
                     : Text(
-                        'SUBMIT $_side ORDER',
+                        _isLiveExecutionBlocked
+                            ? 'LIVE EXECUTION DISABLED'
+                            : 'SUBMIT $_side ORDER',
                         style: const TextStyle(
                           color: Colors.black,
                           fontWeight: FontWeight.bold,
@@ -390,7 +523,7 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
   }
 
   Widget _buildOrderTypeSelector() {
-    final types = ['MARKET', 'LIMIT', 'STOP', 'STOP_LIMIT'];
+    final types = ['MARKET', 'LIMIT', 'SL', 'SL-M'];
     return Row(
       children: types.map((t) {
         final isSel = _orderType == t;
@@ -433,10 +566,19 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
           _field('Quantity', _qtyController, isNum: true),
           const SizedBox(height: 10),
           _field('Entry Price (₹)', _priceController, isNum: true),
+          if (_orderType == 'SL' || _orderType == 'SL-M') ...[
+            const SizedBox(height: 10),
+            _field('Trigger Price (₹)', _triggerController, isNum: true),
+          ],
           const SizedBox(height: 10),
           _field('Stop Loss (₹)', _slController, isNum: true),
           const SizedBox(height: 10),
-          _field('Target (₹)', _targetController, isNum: true),
+          _field(
+            'Target (₹) — Unsupported by broker order API',
+            _targetController,
+            isNum: true,
+            enabled: false,
+          ),
         ],
       ),
     );
@@ -446,9 +588,12 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
     String label,
     TextEditingController ctrl, {
     bool isNum = false,
+    bool enabled = true,
   }) {
     return TextField(
       controller: ctrl,
+      enabled: enabled,
+      onChanged: (_) => setState(() {}),
       keyboardType: isNum ? TextInputType.number : TextInputType.text,
       style: const TextStyle(
         color: Colors.white,
@@ -468,10 +613,10 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
   }
 
   Widget _buildRiskMarginSummary() {
-    final qty = int.tryParse(_qtyController.text) ?? 1;
+    final qty = int.tryParse(_qtyController.text) ?? 0;
     final price = double.tryParse(_priceController.text) ?? 0.0;
     final sl = double.tryParse(_slController.text) ?? 0.0;
-    final margin = price * qty * 0.20;
+    final notional = price * qty;
     final risk = (price - sl).abs() * qty;
 
     return Container(
@@ -487,11 +632,11 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               const Text(
-                'Margin Required:',
+                'Order Value (Est.):',
                 style: TextStyle(color: Colors.grey, fontSize: 11),
               ),
               Text(
-                '₹${margin.toStringAsFixed(2)}',
+                '₹${notional.toStringAsFixed(2)}',
                 style: const TextStyle(
                   color: Colors.amberAccent,
                   fontWeight: FontWeight.bold,
@@ -523,13 +668,13 @@ class _OrderEntryScreenState extends State<OrderEntryScreen> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                'AI Recommendation:',
+                'Broker Margin:',
                 style: TextStyle(color: Colors.grey, fontSize: 11),
               ),
               Text(
-                'Optimal Size • R:R 1:2.5',
+                'Requires /orders/preview',
                 style: TextStyle(
-                  color: Colors.greenAccent,
+                  color: Colors.white54,
                   fontWeight: FontWeight.bold,
                   fontSize: 11,
                 ),

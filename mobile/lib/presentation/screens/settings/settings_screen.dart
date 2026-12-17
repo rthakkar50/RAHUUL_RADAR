@@ -3,6 +3,8 @@ import '../../../core/network/api_config.dart';
 import '../../../core/network/network_manager.dart';
 import '../../../core/theme/theme_controller.dart';
 import '../profile/user_profile_screen.dart';
+import '../risk/ai_risk_command_center_screen.dart';
+import '../risk/risk_screen.dart';
 import 'broker_settings_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -284,6 +286,59 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                 ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: Icon(
+                    Icons.shield_outlined,
+                    color: colors.primary,
+                  ),
+                  title: const Text(
+                    'Risk Management',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                  ),
+                  subtitle: Text(
+                    'Kill switch, auto-trading & exposure',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.onSurface.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: colors.onSurface.withValues(alpha: 0.5),
+                  ),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => const RiskScreen(),
+                    ),
+                  ),
+                ),
+                Divider(height: 1, color: colors.outline.withValues(alpha: 0.25)),
+                ListTile(
+                  leading: Icon(Icons.security_outlined, color: colors.primary),
+                  title: const Text(
+                    'AI Risk Command Center',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                  ),
+                  subtitle: Text(
+                    'Portfolio heatmap, sector exposure & stress matrix',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.onSurface.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    color: colors.onSurface.withValues(alpha: 0.5),
+                  ),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => const AiRiskCommandCenterScreen(),
+                    ),
+                  ),
+                ),
               ]),
               const SizedBox(height: 16),
 
@@ -406,12 +461,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildCard(BuildContext context, List<Widget> children) {
     final theme = Theme.of(context);
-    return Container(
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surface,
+    return Material(
+      color: theme.colorScheme.surface,
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: theme.dividerColor),
+        side: BorderSide(color: theme.dividerColor),
       ),
+      clipBehavior: Clip.antiAlias,
       child: Column(children: children),
     );
   }

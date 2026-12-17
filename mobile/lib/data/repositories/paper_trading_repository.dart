@@ -239,6 +239,84 @@ class PaperTradingRepository {
     );
   }
 
+  Future<Map<String, dynamic>> executePaperOrder({
+    required String symbol,
+    required String direction,
+    required int quantity,
+    required double price,
+    required double sl,
+    required double target,
+    String product = 'CNC',
+    String orderType = 'MARKET',
+    String? clientOrderId,
+  }) async {
+    final cleanSymbol = symbol.trim();
+    final cleanDir = direction.trim().toUpperCase();
+    if (cleanSymbol.isEmpty) {
+      throw ArgumentError('Symbol is required for a paper trade.');
+    }
+    if (cleanDir != 'BUY' && cleanDir != 'SELL') {
+      throw ArgumentError('Direction must be BUY or SELL.');
+    }
+    if (quantity <= 0) {
+      throw ArgumentError('Quantity must be a positive integer.');
+    }
+    if (!price.isFinite || price <= 0) {
+      throw ArgumentError('A valid positive entry price is required.');
+    }
+    if (!sl.isFinite || sl <= 0 || !target.isFinite || target <= 0) {
+      throw ArgumentError('Valid positive Stop Loss and Target are required.');
+    }
+    if (cleanDir == 'BUY' && (sl >= price || target <= price)) {
+      throw ArgumentError('For BUY paper orders, SL must be below entry and Target above entry.');
+    }
+    if (cleanDir == 'SELL' && (sl <= price || target >= price)) {
+      throw ArgumentError('For SELL paper orders, SL must be above entry and Target below entry.');
+    }
+
+    final uri = Uri.parse('${ApiConfig.baseUrl}/paper-trading/orders/execute');
+    final payload = <String, dynamic>{
+      'symbol': cleanSymbol,
+      'direction': cleanDir,
+      'quantity': quantity,
+      'product': product,
+      'order_type': orderType,
+      'price': price,
+      'sl': sl,
+      'target': target,
+      if (clientOrderId != null && clientOrderId.trim().isNotEmpty)
+        'client_order_id': clientOrderId.trim(),
+    };
+    final response = await _post(
+      uri,
+      headers: {
+        ...ApiConfig.defaultHeaders(),
+        'Content-Type': 'application/json',
+      },
+      body: json.encode(payload),
+    ).timeout(const Duration(seconds: ApiConfig.timeoutSeconds));
+
+    if (response.statusCode == 200) {
+      final decoded = json.decode(response.body);
+      if (decoded is Map<String, dynamic> &&
+          decoded['success'] == true &&
+          decoded['is_paper_trading'] == true &&
+          decoded['broker_order_placed'] == false) {
+        return decoded;
+      }
+      throw Exception('Paper trade execution was not confirmed by server.');
+    }
+    if (response.statusCode == 400 || response.statusCode == 409) {
+      throw Exception(_extractErrorDetail(response.body, 'Paper trade rejected.'));
+    }
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      throw Exception('Authentication required for Paper Trading (HTTP ${response.statusCode}).');
+    }
+    throw Exception(
+      'Failed to execute paper trade. Status: ${response.statusCode}',
+    );
+  }
+
   Future<PaperPerformanceModel> getPerformance() {
     return _fetchResource(
       '/paper-trading/performance',

@@ -3,6 +3,7 @@ import 'package:http/http.dart' as http;
 import 'dart:convert';
 import 'dart:async';
 import '../../../core/network/api_config.dart';
+import '../../../core/network/network_manager.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Model
@@ -121,57 +122,76 @@ class RiskReport {
 // ─────────────────────────────────────────────────────────────────────────────
 
 class RiskRepository {
-  String get _base => ApiConfig.baseUrl;
+  RiskRepository({
+    http.Client? client,
+    String? baseUrl,
+    NetworkManager? networkManager,
+  })  : _client = client,
+        _baseOverride = baseUrl,
+        _net = networkManager ?? NetworkManager.instance;
+
+  final http.Client? _client;
+  final String? _baseOverride;
+  final NetworkManager _net;
+
+  String get _base => _baseOverride ?? ApiConfig.baseUrl;
+
+  Future<http.Response> _get(Uri uri, Map<String, String> headers) async {
+    if (_client != null) {
+      return _client.get(uri, headers: headers).timeout(const Duration(seconds: 12));
+    }
+    return http.get(uri, headers: headers).timeout(const Duration(seconds: 12));
+  }
+
+  Future<http.Response> _post(Uri uri, Map<String, String> headers) async {
+    if (_client != null) {
+      return _client.post(uri, headers: headers).timeout(const Duration(seconds: 12));
+    }
+    return http.post(uri, headers: headers).timeout(const Duration(seconds: 12));
+  }
 
   Future<RiskReport> fetchReport() async {
     final uri = Uri.parse('$_base/risk/report');
-    try {
-      final res = await http
-          .get(
-            uri,
-            headers: {
-              'Bypass-Tunnel-Remainder': 'true',
-              'User-Agent': 'FlutterApp',
-              'Accept': 'application/json',
-            },
-          )
-          .timeout(const Duration(seconds: 12));
-      if (res.statusCode == 200) {
-        return RiskReport.fromJson(
-          json.decode(res.body) as Map<String, dynamic>,
-        );
-      }
-    } catch (_) {}
-    return RiskReport.empty;
+    final res = await _get(uri, _net.defaultHeaders());
+    if (res.statusCode == 200) {
+      return RiskReport.fromJson(
+        json.decode(res.body) as Map<String, dynamic>,
+      );
+    }
+    if (res.statusCode == 401 || res.statusCode == 403) {
+      throw Exception('Authentication required to load risk report (HTTP ${res.statusCode}).');
+    }
+    throw Exception('Failed to load risk report (HTTP ${res.statusCode}).');
   }
 
-  Future<bool> activateKillSwitch() async {
-    final res = await http
-        .post(Uri.parse('$_base/risk/kill-switch/activate'))
-        .timeout(const Duration(seconds: 12));
-    return res.statusCode == 200;
+  Future<bool> _postControl(String path, {required bool requireAdmin}) async {
+    final url = '$_base$path';
+    final uri = Uri.parse(url);
+    final headers = requireAdmin
+        ? _net.adminHeaders(targetUrl: url)
+        : _net.defaultHeaders();
+    final res = await _post(uri, headers);
+    if (res.statusCode == 200) {
+      return true;
+    }
+    if (res.statusCode == 401 || res.statusCode == 403) {
+      final scope = requireAdmin ? 'Admin authorization' : 'Trading or Admin authorization';
+      throw Exception('$scope required (HTTP ${res.statusCode}).');
+    }
+    throw Exception('Risk control request failed (HTTP ${res.statusCode}).');
   }
 
-  Future<bool> deactivateKillSwitch() async {
-    final res = await http
-        .post(Uri.parse('$_base/risk/kill-switch/deactivate'))
-        .timeout(const Duration(seconds: 12));
-    return res.statusCode == 200;
-  }
+  Future<bool> activateKillSwitch() =>
+      _postControl('/risk/kill-switch/activate', requireAdmin: false);
 
-  Future<bool> disableAutoTrading() async {
-    final res = await http
-        .post(Uri.parse('$_base/risk/auto-trading/disable'))
-        .timeout(const Duration(seconds: 12));
-    return res.statusCode == 200;
-  }
+  Future<bool> deactivateKillSwitch() =>
+      _postControl('/risk/kill-switch/deactivate', requireAdmin: true);
 
-  Future<bool> enableAutoTrading() async {
-    final res = await http
-        .post(Uri.parse('$_base/risk/auto-trading/enable'))
-        .timeout(const Duration(seconds: 12));
-    return res.statusCode == 200;
-  }
+  Future<bool> disableAutoTrading() =>
+      _postControl('/risk/auto-trading/disable', requireAdmin: false);
+
+  Future<bool> enableAutoTrading() =>
+      _postControl('/risk/auto-trading/enable', requireAdmin: true);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -179,14 +199,16 @@ class RiskRepository {
 // ─────────────────────────────────────────────────────────────────────────────
 
 class RiskScreen extends StatefulWidget {
-  const RiskScreen({super.key});
+  const RiskScreen({super.key, this.repository});
+
+  final RiskRepository? repository;
 
   @override
   State<RiskScreen> createState() => _RiskScreenState();
 }
 
 class _RiskScreenState extends State<RiskScreen> with TickerProviderStateMixin {
-  final _repo = RiskRepository();
+  late final RiskRepository _repo;
   RiskReport _report = RiskReport.empty;
   bool _loading = true;
   String? _error;
@@ -197,6 +219,7 @@ class _RiskScreenState extends State<RiskScreen> with TickerProviderStateMixin {
   @override
   void initState() {
     super.initState();
+    _repo = widget.repository ?? RiskRepository();
     _pulseCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1200),
@@ -221,6 +244,12 @@ class _RiskScreenState extends State<RiskScreen> with TickerProviderStateMixin {
   Future<void> _load() async {
     if (_isFetching) return;
     _isFetching = true;
+    if (mounted && _error != null) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
 
     try {
       final r = await _repo.fetchReport();
@@ -293,15 +322,26 @@ class _RiskScreenState extends State<RiskScreen> with TickerProviderStateMixin {
       ),
     );
     if (confirmed == true) {
-      final ok = await _repo.activateKillSwitch();
-      if (ok) {
-        await _load();
+      try {
+        final ok = await _repo.activateKillSwitch();
+        if (ok) {
+          await _load();
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('🔴 Kill Switch Activated — Trading Halted'),
+                backgroundColor: Colors.red,
+                duration: Duration(seconds: 5),
+              ),
+            );
+          }
+        }
+      } catch (e) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('🔴 Kill Switch Activated — Trading Halted'),
-              backgroundColor: Colors.red,
-              duration: Duration(seconds: 5),
+            SnackBar(
+              content: Text('Kill Switch failed: $e'),
+              backgroundColor: Colors.redAccent,
             ),
           );
         }
@@ -310,19 +350,41 @@ class _RiskScreenState extends State<RiskScreen> with TickerProviderStateMixin {
   }
 
   Future<void> _deactivateKillSwitch() async {
-    final ok = await _repo.deactivateKillSwitch();
-    if (ok) {
-      await _load();
+    try {
+      final ok = await _repo.deactivateKillSwitch();
+      if (ok) {
+        await _load();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Reset Kill Switch failed: $e'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
     }
   }
 
   Future<void> _toggleAutoTrading() async {
-    if (_report.autoTrading) {
-      await _repo.disableAutoTrading();
-    } else {
-      await _repo.enableAutoTrading();
+    try {
+      if (_report.autoTrading) {
+        await _repo.disableAutoTrading();
+      } else {
+        await _repo.enableAutoTrading();
+      }
+      await _load();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Auto-trading update failed: $e'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
     }
-    await _load();
   }
 
   // ── Build ─────────────────────────────────────────────────────────────────
@@ -358,8 +420,9 @@ class _RiskScreenState extends State<RiskScreen> with TickerProviderStateMixin {
                       ),
                       const SizedBox(height: 16),
                       Text(
-                        'Failed to load risk data',
-                        style: TextStyle(color: Colors.white54, fontSize: 15),
+                        _error ?? 'Failed to load risk data',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.white54, fontSize: 15),
                       ),
                       const SizedBox(height: 8),
                       ElevatedButton.icon(

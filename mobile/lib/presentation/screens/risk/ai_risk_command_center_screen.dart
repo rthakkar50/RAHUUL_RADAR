@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import '../../../data/repositories/risk_command_center_repository.dart';
 
 class AiRiskCommandCenterScreen extends StatefulWidget {
-  const AiRiskCommandCenterScreen({super.key});
+  const AiRiskCommandCenterScreen({super.key, this.httpClient});
+
+  final http.Client? httpClient;
 
   @override
   State<AiRiskCommandCenterScreen> createState() =>
@@ -32,7 +35,7 @@ class _AiRiskCommandCenterScreenState extends State<AiRiskCommandCenterScreen>
     });
 
     try {
-      final res = await _repo.getRiskCommandData();
+      final res = await _repo.getRiskCommandData(client: widget.httpClient);
       if (mounted) {
         setState(() {
           _data = res;
@@ -253,6 +256,12 @@ class _AiRiskCommandCenterScreenState extends State<AiRiskCommandCenterScreen>
   }
 
   Widget _buildAlertsCard() {
+    final suggestions = _data?.hedgingSuggestions ?? const [];
+    final grade = _data?.overview.riskGrade ?? 'UNKNOWN';
+    final bodyText = suggestions.isEmpty
+        ? 'Risk Grade: $grade\nNo active risk alerts or hedging suggestions returned.'
+        : 'Risk Grade: $grade\n${suggestions.map((s) => '• $s').join('\n')}';
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -260,10 +269,10 @@ class _AiRiskCommandCenterScreenState extends State<AiRiskCommandCenterScreen>
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: Colors.white10),
       ),
-      child: const Column(
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          const Row(
             children: [
               Icon(
                 Icons.warning_amber_rounded,
@@ -281,13 +290,10 @@ class _AiRiskCommandCenterScreenState extends State<AiRiskCommandCenterScreen>
               ),
             ],
           ),
-          SizedBox(height: 10),
+          const SizedBox(height: 10),
           Text(
-            '• ALL CLEAR: Zero circuit breaker or drawdown violations detected.\n'
-            '• Sector Concentration: Pharma exposure at 35% (Monitor rebalancing recommendation).\n'
-            '• Emergency Kill Switch: Standing ready. 0 ms execution threshold.\n'
-            '• Cash Reserve: ₹2,76,405 available cash buffer active.',
-            style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
+            bodyText,
+            style: const TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
           ),
         ],
       ),
