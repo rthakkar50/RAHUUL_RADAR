@@ -4,6 +4,8 @@ import '../../../core/theme/app_design_system.dart';
 import '../../../data/models/dashboard_data_model.dart';
 import '../../../data/models/scan_result_model.dart';
 import '../../../data/repositories/dashboard_repository.dart';
+import '../../../data/repositories/price_alert_repository.dart';
+import '../../../data/repositories/stock_news_repository.dart';
 import '../../../data/repositories/stock_ohlcv_repository.dart';
 import '../../../data/repositories/watchlist_repository.dart';
 import '../news/ai_news_screen.dart';
@@ -627,6 +629,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ohlcvLoader: StockOhlcvRepository().fetchOhlcv,
             watchlistStatusLoader: WatchlistRepository().isWatchlisted,
             watchlistToggleHandler: WatchlistRepository().toggleSymbol,
+            priceAlertRepo: PriceAlertRepository(),
+            stockNewsLoader: StockNewsRepository().fetchStockNews,
+            enableShare: true,
           ),
         ),
       ),

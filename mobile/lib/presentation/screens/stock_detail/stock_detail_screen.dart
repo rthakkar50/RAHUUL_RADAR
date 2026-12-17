@@ -1,6 +1,9 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../../../data/models/scan_result_model.dart';
+import '../../../data/repositories/price_alert_repository.dart';
+import '../../../data/repositories/stock_news_repository.dart';
 import '../fno/fno_screen.dart';
 
 class StockOhlcvCandle {
@@ -43,6 +46,7 @@ typedef StockOhlcvLoader = Future<List<StockOhlcvCandle>> Function(
 
 typedef WatchlistStatusLoader = Future<bool> Function(String symbol);
 typedef WatchlistToggleHandler = Future<bool> Function(String symbol);
+typedef StockNewsLoader = Future<List<StockNewsArticle>> Function(String symbol);
 
 class StockDetailScreen extends StatefulWidget {
   final ScanResultModel result;
@@ -50,6 +54,9 @@ class StockDetailScreen extends StatefulWidget {
   final List<StockOhlcvCandle>? initialCandles;
   final WatchlistStatusLoader? watchlistStatusLoader;
   final WatchlistToggleHandler? watchlistToggleHandler;
+  final PriceAlertRepository? priceAlertRepo;
+  final StockNewsLoader? stockNewsLoader;
+  final bool enableShare;
 
   const StockDetailScreen({
     super.key,
@@ -58,6 +65,9 @@ class StockDetailScreen extends StatefulWidget {
     this.initialCandles,
     this.watchlistStatusLoader,
     this.watchlistToggleHandler,
+    this.priceAlertRepo,
+    this.stockNewsLoader,
+    this.enableShare = false,
   });
 
   @override
@@ -82,6 +92,10 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
   bool _hasInvalidCandles = false;
   bool _isWatchlisted = false;
   bool _isUpdatingWatchlist = false;
+  List<StockNewsArticle> _stockNews = const [];
+  bool _isLoadingNews = false;
+  String? _newsError;
+  List<PriceAlertItem> _symbolAlerts = const [];
 
   @override
   void initState() {
@@ -94,6 +108,189 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
     if (widget.watchlistStatusLoader != null) {
       _loadWatchlistStatus();
     }
+    if (widget.stockNewsLoader != null) {
+      _loadStockNews();
+    }
+    if (widget.priceAlertRepo != null) {
+      _loadPriceAlerts();
+    }
+  }
+
+  Future<void> _loadStockNews() async {
+    final loader = widget.stockNewsLoader;
+    if (loader == null) return;
+    setState(() {
+      _isLoadingNews = true;
+      _newsError = null;
+    });
+    try {
+      final items = await loader(widget.result.symbol);
+      if (!mounted) return;
+      setState(() {
+        _stockNews = items;
+        _isLoadingNews = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _newsError = e.toString();
+        _isLoadingNews = false;
+      });
+    }
+  }
+
+  Future<void> _loadPriceAlerts() async {
+    final repo = widget.priceAlertRepo;
+    if (repo == null) return;
+    try {
+      final items = await repo.fetchAlerts(symbol: widget.result.symbol);
+      if (!mounted) return;
+      setState(() {
+        _symbolAlerts = items;
+      });
+    } catch (_) {
+      // Non-blocking initial load
+    }
+  }
+
+  Future<void> _openPriceAlertDialog() async {
+    final repo = widget.priceAlertRepo;
+    if (repo == null) return;
+    final ltp = widget.result.price ?? widget.result.entry ?? 0.0;
+    final priceCtrl = TextEditingController(
+      text: ltp > 0 ? ltp.toStringAsFixed(2) : '',
+    );
+    var condition = 'ABOVE';
+    var notifyTelegram = true;
+    var isSaving = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text('Price Alert — ${widget.result.symbol}'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                DropdownButtonFormField<String>(
+                  initialValue: condition,
+                  decoration: const InputDecoration(labelText: 'Trigger Condition'),
+                  items: const [
+                    DropdownMenuItem(value: 'ABOVE', child: Text('Price Above (>=)')),
+                    DropdownMenuItem(value: 'BELOW', child: Text('Price Below (<=)')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setDialogState(() => condition = v);
+                  },
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: priceCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(
+                    labelText: 'Target Price (₹)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Send Telegram Alert', style: TextStyle(fontSize: 13)),
+                  value: notifyTelegram,
+                  onChanged: (v) => setDialogState(() => notifyTelegram = v),
+                ),
+                if (_symbolAlerts.isNotEmpty) ...[
+                  const Divider(),
+                  const Text(
+                    'Existing Alerts',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 4),
+                  ..._symbolAlerts.map(
+                    (a) => ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text('${a.condition} ₹${a.targetPrice.toStringAsFixed(2)} (${a.status})'),
+                      trailing: IconButton(
+                        icon: const Icon(Icons.delete_outline, size: 18),
+                        onPressed: () async {
+                          await repo.deleteAlert(a.id);
+                          await _loadPriceAlerts();
+                          setDialogState(() {});
+                        },
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: isSaving
+                  ? null
+                  : () async {
+                      final parsed = double.tryParse(priceCtrl.text.trim());
+                      if (parsed == null || parsed <= 0) return;
+                      setDialogState(() => isSaving = true);
+                      try {
+                        await repo.createAlert(
+                          symbol: widget.result.symbol,
+                          condition: condition,
+                          targetPrice: parsed,
+                          notifyTelegram: notifyTelegram,
+                        );
+                        await _loadPriceAlerts();
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'Alert set for ${widget.result.symbol} ($condition ₹${parsed.toStringAsFixed(2)})',
+                              ),
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        setDialogState(() => isSaving = false);
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Alert failed: $e')),
+                          );
+                        }
+                      }
+                    },
+              child: const Text('Set Alert'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _shareTradeSetup() async {
+    final r = widget.result;
+    final lines = <String>[
+      'RAHUUL RADAR — ${r.symbol}',
+      'Signal: ${r.signal ?? "N/A"} | AI Score: ${r.score?.toStringAsFixed(1) ?? "N/A"}/100',
+      'LTP: ₹${r.price?.toStringAsFixed(2) ?? "N/A"}',
+      'Entry: ₹${r.entry?.toStringAsFixed(2) ?? "N/A"} | SL: ₹${r.stopLoss?.toStringAsFixed(2) ?? "N/A"}',
+      'Target: ₹${r.target1?.toStringAsFixed(2) ?? "N/A"}',
+    ];
+    await Clipboard.setData(ClipboardData(text: lines.join('\n')));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Trade setup copied to clipboard for sharing!'),
+        duration: Duration(seconds: 2),
+      ),
+    );
   }
 
   Future<void> _loadWatchlistStatus() async {
@@ -312,11 +509,21 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
           ),
           IconButton(
             icon: Icon(
-              Icons.notifications_none,
-              color: colors.onSurface.withValues(alpha: 0.35),
+              _symbolAlerts.any((a) => a.status == 'ACTIVE')
+                  ? Icons.notifications_active
+                  : Icons.notifications_none,
+              color: widget.priceAlertRepo == null
+                  ? colors.onSurface.withValues(alpha: 0.35)
+                  : (_symbolAlerts.any((a) => a.status == 'ACTIVE')
+                      ? Colors.amber
+                      : colors.onSurface),
             ),
-            tooltip: 'Price alerts unavailable (read-only)',
-            onPressed: null,
+            tooltip: widget.priceAlertRepo == null
+                ? 'Price alerts unavailable (read-only)'
+                : 'Set Price & Telegram Alert',
+            onPressed: widget.priceAlertRepo == null
+                ? null
+                : _openPriceAlertDialog,
           ),
         ],
       ),
@@ -1210,14 +1417,60 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
               fontSize: 14,
             ),
           ),
-          const SizedBox(height: 8),
-          Text(
-            'Corporate news feed unavailable for ${result.symbol}.',
-            style: TextStyle(
-              color: colors.onSurface.withValues(alpha: 0.65),
-              fontSize: 11,
+          const SizedBox(width: 8),
+          if (widget.stockNewsLoader == null)
+            Text(
+              'Corporate news feed unavailable for ${result.symbol}.',
+              style: TextStyle(
+                color: colors.onSurface.withValues(alpha: 0.65),
+                fontSize: 11,
+              ),
+            )
+          else if (_isLoadingNews)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 8),
+              child: LinearProgressIndicator(minHeight: 3),
+            )
+          else if (_newsError != null)
+            Text(
+              'News unavailable: $_newsError',
+              style: TextStyle(color: colors.error, fontSize: 11),
+            )
+          else if (_stockNews.isEmpty)
+            Text(
+              'No recent corporate news found for ${result.symbol}.',
+              style: TextStyle(
+                color: colors.onSurface.withValues(alpha: 0.65),
+                fontSize: 11,
+              ),
+            )
+          else
+            ..._stockNews.take(5).map(
+              (n) => Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      n.title,
+                      style: TextStyle(
+                        color: colors.onSurface,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      n.publisher,
+                      style: TextStyle(
+                        color: colors.onSurface.withValues(alpha: 0.6),
+                        fontSize: 10,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
-          ),
         ],
       ),
     );
@@ -1299,10 +1552,14 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
           IconButton(
             icon: Icon(
               Icons.share,
-              color: colors.onSurface.withValues(alpha: 0.35),
+              color: widget.enableShare
+                  ? colors.onSurface
+                  : colors.onSurface.withValues(alpha: 0.35),
             ),
-            tooltip: 'Share unavailable',
-            onPressed: null,
+            tooltip: widget.enableShare
+                ? 'Share Trade Setup'
+                : 'Share unavailable',
+            onPressed: widget.enableShare ? _shareTradeSetup : null,
           ),
         ],
       ),

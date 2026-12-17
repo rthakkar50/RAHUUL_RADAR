@@ -8,6 +8,8 @@ import '../../../data/models/scan_result_model.dart';
 import '../../../data/repositories/live_holdings_repository.dart';
 import '../../../data/repositories/order_repository.dart';
 import '../../../data/repositories/scanner_repository.dart';
+import '../../../data/repositories/price_alert_repository.dart';
+import '../../../data/repositories/stock_news_repository.dart';
 import '../../../data/repositories/stock_ohlcv_repository.dart';
 import '../../../data/repositories/watchlist_repository.dart';
 import '../../widgets/scanner_loading_shimmer.dart';
@@ -1106,6 +1108,9 @@ class _ScannerScreenState extends State<ScannerScreen>
           ohlcvLoader: StockOhlcvRepository().fetchOhlcv,
           watchlistStatusLoader: WatchlistRepository().isWatchlisted,
           watchlistToggleHandler: WatchlistRepository().toggleSymbol,
+          priceAlertRepo: PriceAlertRepository(),
+          stockNewsLoader: StockNewsRepository().fetchStockNews,
+          enableShare: true,
         ),
       ),
     ).then((_) => _fetchSavedWatchlist());

@@ -1788,6 +1788,79 @@ def _run_enterprise_orchestration():
         except Exception:
             pass
 
+def _notify_radar_events_and_price_alerts(lock_events: List[Dict[str, Any]], triggered_alerts: List[Dict[str, Any]]) -> None:
+    """Create app + Telegram alerts for newly locked/hit radar signals and triggered price alerts."""
+    if not lock_events and not triggered_alerts:
+        return
+    try:
+        from alerts.alert_manager import AlertManager
+        am = AlertManager()
+        for ev in lock_events:
+            ev_type = ev.get("event_type", "LOCKED")
+            sym = ev.get("symbol", "")
+            mode = ev.get("mode", "SWING")
+            sig = ev.get("signal", "BUY")
+            entry = ev.get("entry_price", 0.0)
+            sl = ev.get("stop_loss", 0.0)
+            t1 = ev.get("target_1", 0.0)
+            if ev_type == "LOCKED":
+                msg = (
+                    f"[RAHUUL RADAR LOCKED] {sym} ({mode})\n"
+                    f"Signal: {sig} | Entry: Rs.{entry:.2f} | SL: Rs.{sl:.2f} | Target: Rs.{t1:.2f}"
+                )
+            elif ev_type == "TARGET_HIT":
+                msg = (
+                    f"[TARGET HIT] {sym} ({mode})\n"
+                    f"Locked {sig} @ Rs.{entry:.2f} reached Target Rs.{t1:.2f} (LTP: Rs.{ev.get('close_price', 0.0):.2f})"
+                )
+            else:
+                msg = (
+                    f"[STOP LOSS HIT] {sym} ({mode})\n"
+                    f"Locked {sig} @ Rs.{entry:.2f} hit SL Rs.{sl:.2f} (LTP: Rs.{ev.get('close_price', 0.0):.2f})"
+                )
+            am.create_alert(symbol=sym, alert_type=f"RADAR_{ev_type}", channel="TELEGRAM", message=msg)
+            am.create_alert(symbol=sym, alert_type=f"RADAR_{ev_type}", channel="APP", message=msg)
+
+        for pa in triggered_alerts:
+            sym = pa.get("symbol", "")
+            cond = pa.get("condition", "ABOVE")
+            tp = float(pa.get("target_price") or 0.0)
+            ltp = float(pa.get("triggered_price") or 0.0)
+            msg = f"[PRICE ALERT] {sym} crossed {cond} Rs.{tp:.2f} (LTP: Rs.{ltp:.2f})"
+            am.create_alert(symbol=sym, alert_type="PRICE_ALERT", channel="APP", message=msg)
+            if pa.get("notify_telegram"):
+                am.create_alert(symbol=sym, alert_type="PRICE_ALERT", channel="TELEGRAM", message=msg)
+
+        if am.has_telegram_configured() and am._is_telegram_outbound_enabled():
+            am.dispatch_queued_alerts(limit=10)
+    except Exception as alert_err:
+        logger.warning(f"Radar/Price alert notification failed gracefully: {alert_err}")
+
+
+def _apply_radar_locks_and_alerts(engine_name: str, signals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Persistently lock new BUY/SELL radar setups, preserve existing locks, and evaluate price alerts."""
+    if not signals:
+        return []
+    try:
+        from core.radar_lock_manager import RadarLockManager
+        mgr = RadarLockManager()
+        mode = (engine_name or "SWING").strip().upper()
+        updated, lock_events = mgr.process_scan_results(signals, mode=mode)
+        prices = {}
+        for item in updated:
+            sym = item.get("symbol")
+            ltp = item.get("ltp") or item.get("price") or item.get("cmp")
+            if sym and isinstance(ltp, (int, float)) and ltp > 0:
+                prices[str(sym)] = float(ltp)
+        extra_hits = mgr.check_active_locks_with_prices(prices)
+        triggered_alerts = mgr.evaluate_price_alerts(prices)
+        _notify_radar_events_and_price_alerts(lock_events + extra_hits, triggered_alerts)
+        return updated
+    except Exception as lock_err:
+        logger.warning(f"RadarLockManager failed for {engine_name}, returning unmutated signals: {lock_err}")
+        return list(signals)
+
+
 def _orchestrate_single_engine_signals(engine_name: str, signals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Run SignalOrchestrator single-engine enrichment without fabricating opposite-engine signals."""
     if not signals:
@@ -1796,10 +1869,11 @@ def _orchestrate_single_engine_signals(engine_name: str, signals: List[Dict[str,
         from core.signal_orchestrator import SignalOrchestrator
         orchestrator = SignalOrchestrator()
         merged = orchestrator.merge_and_resolve({engine_name: signals})
-        return [s for s in merged if s.get("source_engine") == engine_name]
+        resolved = [s for s in merged if s.get("source_engine") == engine_name]
+        return _apply_radar_locks_and_alerts(engine_name, resolved)
     except Exception as orch_err:
         logger.error(f"Single-engine orchestration failed for {engine_name}, preserving raw signals: {orch_err}", exc_info=True)
-        return list(signals)
+        return _apply_radar_locks_and_alerts(engine_name, list(signals))
 
 
 def _reconcile_orchestrated_payload(
@@ -2730,6 +2804,58 @@ _intraday_scheduler_thread: Optional[threading.Thread] = None
 _intraday_scheduler_stop_event: Optional[threading.Event] = None
 
 
+_radar_auto_thread: Optional[threading.Thread] = None
+_radar_auto_stop_event: Optional[threading.Event] = None
+
+
+def _is_radar_auto_scheduler_enabled() -> bool:
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return False
+    return os.getenv("RADAR_AUTO_SCAN_ENABLED", "true").strip().lower() == "true"
+
+
+def _radar_auto_scheduler_loop(stop_event: threading.Event, interval_seconds: float = float(CACHE_TTL_SECONDS)) -> None:
+    logger.info(f"24x7 Radar auto-scanner loop started (interval={interval_seconds:.0f}s).")
+    while not stop_event.wait(interval_seconds):
+        try:
+            if not _is_intraday_scheduler_market_open():
+                continue
+            if _ORCHESTRATION_IS_RUNNING:
+                continue
+            _run_enterprise_orchestration()
+        except Exception as exc:
+            logger.error(f"Unexpected error in 24x7 Radar auto-scanner loop: {exc}", exc_info=True)
+    logger.info("24x7 Radar auto-scanner loop stopped.")
+
+
+def _maybe_start_radar_auto_scheduler(interval_seconds: Optional[float] = None) -> bool:
+    global _radar_auto_thread, _radar_auto_stop_event
+    if not _is_radar_auto_scheduler_enabled():
+        return False
+    if _radar_auto_thread is not None and _radar_auto_thread.is_alive():
+        return False
+    _radar_auto_stop_event = threading.Event()
+    wait_sec = float(interval_seconds) if interval_seconds is not None else float(CACHE_TTL_SECONDS)
+    _radar_auto_thread = threading.Thread(
+        target=_radar_auto_scheduler_loop,
+        args=(_radar_auto_stop_event, wait_sec),
+        name="radar_auto_scheduler",
+        daemon=True,
+    )
+    _radar_auto_thread.start()
+    return True
+
+
+def _stop_radar_auto_scheduler(timeout: float = 5.0) -> None:
+    global _radar_auto_thread, _radar_auto_stop_event
+    if _radar_auto_stop_event is not None:
+        _radar_auto_stop_event.set()
+    if _radar_auto_thread is not None and _radar_auto_thread.is_alive():
+        _radar_auto_thread.join(timeout=timeout)
+    _radar_auto_thread = None
+    _radar_auto_stop_event = None
+
+
 def _is_intraday_scheduler_enabled() -> bool:
     """Checks whether the background Intraday scanner scheduler is enabled (disabled by default)."""
     return os.getenv("INTRADAY_SCHEDULER_ENABLED", "false").strip().lower() == "true"
@@ -2859,6 +2985,8 @@ async def startup_event():
     await _maybe_start_execution_reconciliation()
     # 5. Intraday Scanner Scheduler (Disabled by default via INTRADAY_SCHEDULER_ENABLED)
     _maybe_start_intraday_scheduler()
+    # 6. 24x7 Market-Hours Radar Auto-Scanner & Lock/Alert Loop
+    _maybe_start_radar_auto_scheduler()
 
 @app.on_event("shutdown")
 async def shutdown_event():
@@ -2873,6 +3001,8 @@ async def shutdown_event():
 
     # 0.1 Gracefully stop Intraday Scanner Scheduler if running
     _stop_intraday_scheduler()
+    # 0.2 Gracefully stop 24x7 Radar Auto-Scanner if running
+    _stop_radar_auto_scheduler()
 
     # 0A. Cleanly cancel and await late-attachment watcher task if running
     global _telemetry_watcher_task
@@ -8107,6 +8237,108 @@ async def clear_alert_history(request: Request):
     except Exception as e:
         logger.error(f"Error clearing alert history: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# -----------------------------------------------------------------------------
+# Stage-16: Price Alerts & Stock-Wise Corporate News Endpoints
+# -----------------------------------------------------------------------------
+@v1_router.get("/price-alerts", tags=["Alerts"])
+async def get_price_alerts(symbol: Optional[str] = None, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
+    from core.radar_lock_manager import RadarLockManager
+    mgr = RadarLockManager()
+    alerts = mgr.list_price_alerts(symbol=symbol)
+    meta = _get_provider_metadata()
+    return {"status": "ok", "count": len(alerts), "alerts": alerts, **meta}
+
+
+@v1_router.post("/price-alerts", tags=["Alerts"])
+async def create_price_alert(request: Request):
+    if request is not None:
+        _validate_trading_token(request)
+    try:
+        body = await request.json()
+        symbol = str(body.get("symbol") or "").strip()
+        condition = str(body.get("condition") or "ABOVE").strip().upper()
+        target_price = float(body.get("target_price"))
+        notify_telegram = bool(body.get("notify_telegram", True))
+        from core.radar_lock_manager import RadarLockManager
+        mgr = RadarLockManager()
+        created = mgr.create_price_alert(
+            symbol=symbol,
+            condition=condition,
+            target_price=target_price,
+            notify_telegram=notify_telegram,
+        )
+        meta = _get_provider_metadata()
+        return {"status": "ok", "alert": created, **meta}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error creating price alert: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@v1_router.delete("/price-alerts/{alert_id}", tags=["Alerts"])
+async def delete_price_alert(alert_id: str, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
+    from core.radar_lock_manager import RadarLockManager
+    mgr = RadarLockManager()
+    deleted = mgr.delete_price_alert(alert_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Price alert not found.")
+    meta = _get_provider_metadata()
+    return {"status": "ok", "deleted": True, "alert_id": alert_id, **meta}
+
+
+@v1_router.get("/stocks/{symbol}/news", tags=["Market Data"])
+async def get_stock_news(symbol: str, request: Request = None):
+    if request is not None:
+        _validate_trading_token(request)
+    clean_sym = (symbol or "").strip().upper()
+    if not clean_sym:
+        raise HTTPException(status_code=400, detail="Symbol is required.")
+
+    def _fetch_yf_news():
+        import yfinance as yf
+        ticker = yf.Ticker(clean_sym)
+        raw_news = getattr(ticker, "news", None) or []
+        items = []
+        for entry in raw_news[:10]:
+            if not isinstance(entry, dict):
+                continue
+            content = entry.get("content") if isinstance(entry.get("content"), dict) else entry
+            title = str(content.get("title") or entry.get("title") or "").strip()
+            if not title:
+                continue
+            provider_obj = content.get("provider") if isinstance(content.get("provider"), dict) else {}
+            publisher = str(
+                provider_obj.get("displayName")
+                or entry.get("publisher")
+                or "Market Feed"
+            ).strip()
+            canon = content.get("canonicalUrl") if isinstance(content.get("canonicalUrl"), dict) else {}
+            link = str(canon.get("url") or entry.get("link") or "").strip()
+            pub_date = str(content.get("pubDate") or entry.get("providerPublishTime") or "").strip()
+            items.append({
+                "title": title,
+                "publisher": publisher,
+                "link": link,
+                "published_at": pub_date,
+            })
+        return items
+
+    try:
+        items = await asyncio.to_thread(_fetch_yf_news)
+    except Exception as exc:
+        logger.warning(f"Stock news unavailable for {clean_sym}: {exc}")
+        items = []
+    meta = _get_provider_metadata()
+    return {"status": "ok", "symbol": clean_sym, "count": len(items), "news": items, **meta}
 
 
 @v1_router.post("/alerts/dispatch", tags=["Alerts"])
