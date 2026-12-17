@@ -61,6 +61,9 @@ class PaytmLiveBroadcast:
         self._connected: bool = False
         self._should_reconnect: bool = False
         self._is_connecting: bool = False
+        self._consecutive_auth_failures: int = 0
+        self._backoff_seconds: int = 1
+        self._reconnect_wakeup = threading.Event()
 
         self.tick_cache: Dict[str, float] = {}
         self.vol_cache: Dict[str, int] = {}
@@ -84,7 +87,53 @@ class PaytmLiveBroadcast:
 
     def set_token(self, public_access_token: str):
         with self._lock:
-            self.public_access_token = public_access_token
+            self.public_access_token = str(public_access_token or "").strip()
+
+    def update_token_and_resume(self, public_access_token: Optional[str]) -> bool:
+        """
+        Thread-safely installs a verified public_access_token, resets auth-failure
+        backoff state, and resumes or refreshes the WebSocket connection without
+        spawning duplicate threads or dropping existing subscriptions.
+        """
+        clean_token = str(public_access_token or "").strip()
+        if not clean_token:
+            logger.warning("PaytmLiveBroadcast: Missing public_access_token; skipping WebSocket resume.")
+            return False
+
+        socket_to_close = None
+        should_start = False
+
+        with self._connecting_lock:
+            with self._lock:
+                token_changed = clean_token != self.public_access_token
+                self.public_access_token = clean_token
+                self._consecutive_auth_failures = 0
+                self._backoff_seconds = 1
+                self._should_reconnect = True
+
+                thread_alive = bool(self.ws_thread and self.ws_thread.is_alive())
+                if self._connected:
+                    if not token_changed:
+                        logger.info("PaytmLiveBroadcast: Token unchanged on active session; keeping existing socket.")
+                        return True
+                    socket_to_close = self.ws
+                elif thread_alive:
+                    self._reconnect_wakeup.set()
+                else:
+                    self._is_connecting = False
+                    should_start = True
+
+            if should_start:
+                self._start_session_locked()
+
+        if socket_to_close is not None:
+            try:
+                socket_to_close.close()
+            except Exception as close_err:
+                logger.debug(f"PaytmLiveBroadcast close-for-reauth error: {close_err}")
+
+        logger.info("PaytmLiveBroadcast: Updated public_access_token and synchronized reconnect state.")
+        return True
 
     def add_callback(self, callback: Callable[[Dict[str, Any]], None]):
         with self._lock:
@@ -98,35 +147,42 @@ class PaytmLiveBroadcast:
 
     # ── Connection Management ────────────────────────────────────────────────
 
+    def _start_session_locked(self):
+        """Starts WebSocket and watchdog threads; caller must hold self._connecting_lock."""
+        with self._lock:
+            if not self.public_access_token:
+                logger.error("Cannot connect PaytmLiveBroadcast: No public_access_token provided.")
+                return
+            self._should_reconnect = True
+            self._is_connecting = True
+            self._reconnect_wakeup.clear()
+
+        # Task 7: Stop previous threads if running to prevent leaks
+        self._teardown_threads()
+
+        self.ws_thread = threading.Thread(
+            target=self._ws_run_loop,
+            name="PaytmWSLoop",
+            daemon=True,
+        )
+        self.ws_thread.start()
+
+        # Task 1 & 2: Start background heartbeat & stale connection watchdog
+        self._start_heartbeat_monitor()
+
     def connect(self):
         """
         Connect to Paytm Money WebSocket.
         Task 4: Prevents duplicate sessions using `_connecting_lock`.
         """
         with self._connecting_lock:
-            if self._connected or self._is_connecting:
-                logger.debug("WebSocket connect ignored: Session already active or connecting.")
-                return
+            with self._lock:
+                thread_alive = bool(self.ws_thread and self.ws_thread.is_alive())
+                if self._connected or (self._is_connecting and thread_alive):
+                    logger.debug("WebSocket connect ignored: Session already active or connecting.")
+                    return
 
-            if not self.public_access_token:
-                logger.error("Cannot connect PaytmLiveBroadcast: No public_access_token provided.")
-                return
-
-            self._should_reconnect = True
-            self._is_connecting = True
-
-            # Task 7: Stop previous threads if running to prevent leaks
-            self._teardown_threads()
-
-            self.ws_thread = threading.Thread(
-                target=self._ws_run_loop,
-                name="PaytmWSLoop",
-                daemon=True,
-            )
-            self.ws_thread.start()
-
-            # Task 1 & 2: Start background heartbeat & stale connection watchdog
-            self._start_heartbeat_monitor()
+            self._start_session_locked()
 
     def disconnect(self):
         """Clean shutdown of WebSocket session and monitoring threads."""
@@ -154,14 +210,21 @@ class PaytmLiveBroadcast:
     # ── Main Run Loop & Reconnect (Tasks 3, 6, 7) ────────────────────────────
 
     def _ws_run_loop(self):
-        backoff = 1
-        consecutive_auth_failures = 0
         MAX_AUTH_FAILURES = 5
 
-        while self._should_reconnect:
-            start_attempt_time = time.time()
+        while True:
+            with self._lock:
+                if not self._should_reconnect:
+                    break
+                token = str(self.public_access_token or "").strip()
+                if not token:
+                    logger.error("PaytmLiveBroadcast: Missing public_access_token; stopping reconnect loop.")
+                    self._should_reconnect = False
+                    self._is_connecting = False
+                    break
+
             try:
-                url = f"{self.WSS_URL}?x_jwt_token={self.public_access_token}"
+                url = f"{self.WSS_URL}?x_jwt_token={token}"
                 logger.info(f"Connecting to Paytm WebSocket (Attempt #{self.reconnect_count + 1})...")
 
                 self.ws = websocket.WebSocketApp(
@@ -188,31 +251,34 @@ class PaytmLiveBroadcast:
                 self.tick_cache.clear()
                 self.vol_cache.clear()
 
-            if not self._should_reconnect:
-                break
-
-            self.reconnect_count += 1
-            self.disconnect_timestamp = time.time()
-
-            # Check auth failure loop
-            if backoff >= 16 and not self._connected:
-                consecutive_auth_failures += 1
-                if consecutive_auth_failures >= MAX_AUTH_FAILURES:
-                    logger.critical(
-                        f"🔴 WebSocket: {MAX_AUTH_FAILURES} consecutive auth failures (401). "
-                        "Stopping reconnect loop. Please refresh Paytm token."
-                    )
-                    self._should_reconnect = False
+                if not self._should_reconnect:
                     break
+
+                self.reconnect_count += 1
+                self.disconnect_timestamp = time.time()
+
+                # Check auth failure loop
+                if self._backoff_seconds >= 16 and not self._connected:
+                    self._consecutive_auth_failures += 1
+                    if self._consecutive_auth_failures >= MAX_AUTH_FAILURES:
+                        logger.critical(
+                            f"🔴 WebSocket: {MAX_AUTH_FAILURES} consecutive auth failures (401). "
+                            "Stopping reconnect loop. Please refresh Paytm token."
+                        )
+                        self._should_reconnect = False
+                        break
+
+                wait_s = self._backoff_seconds
+                self._backoff_seconds = min(self._backoff_seconds * 2, 60)
 
             # Task 3: Exponential backoff (1s -> 2s -> 4s ... 60s cap)
             # Task 6: Log reconnect reason & backoff duration
             logger.warning(
                 f"⚠️ WebSocket disconnected (Reason: {self.last_disconnect_reason}). "
-                f"Reconnecting in {backoff}s (Attempt #{self.reconnect_count})..."
+                f"Reconnecting in {wait_s}s (Attempt #{self.reconnect_count})..."
             )
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 60)
+            self._reconnect_wakeup.wait(timeout=wait_s)
+            self._reconnect_wakeup.clear()
 
     # ── Task 1 & 2: Heartbeat & Stale Watchdog ────────────────────────────────
 
@@ -263,9 +329,12 @@ class PaytmLiveBroadcast:
 
     def _on_open(self, ws):
         now = time.time()
-        self._connected = True
-        self._is_connecting = False
-        self.last_msg_time = now
+        with self._lock:
+            self._connected = True
+            self._is_connecting = False
+            self._backoff_seconds = 1
+            self._consecutive_auth_failures = 0
+            self.last_msg_time = now
 
         # Task 6: Log reconnect latency
         if self.disconnect_timestamp > 0:

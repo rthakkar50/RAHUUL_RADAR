@@ -7145,6 +7145,17 @@ async def paytm_oauth_callback(
         auth_mgr.token_expiry = _paytm_oauth_time.time() + (24 * 3600)
         auth_mgr.save_tokens_to_config()
 
+        pub_token = str(getattr(auth_mgr, "public_access_token", None) or "").strip()
+        if pub_token:
+            try:
+                from market.paytm_websocket import PaytmLiveBroadcast
+                ws_resumed = PaytmLiveBroadcast.get_instance().update_token_and_resume(pub_token)
+                logger.info("Paytm OAuth -> WebSocket token sync completed | resumed=%s", bool(ws_resumed))
+            except Exception as ws_sync_err:
+                logger.warning("Paytm OAuth -> WebSocket token sync failed (%s)", type(ws_sync_err).__name__)
+        else:
+            logger.info("Paytm OAuth completed without public_access_token; WebSocket resume skipped.")
+
         if getattr(app.state, "broker", None) is None or isinstance(getattr(app.state, "broker", None), PaytmBroker):
             app.state.broker = broker
 
