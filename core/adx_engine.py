@@ -97,15 +97,15 @@ class AdxEngine:
             if adx < 20:
                 trend_strength = "Weak Trend"
                 score = int(adx * (35.0 / 20.0))  # Max 35
-                reasons.append(f"ADX < 20 ({adx}): Weak Trend. Low Conviction. Penalty applied.")
+                reasons.append(f"ADX < 20 ({adx:.2f}): Weak Trend. Low Conviction. Penalty applied.")
             elif adx < 25:
                 trend_strength = "Trend Starting"
                 score = 35 + int((adx - 20) * (20.0 / 5.0)) # 35 to 55
-                reasons.append(f"ADX 20-25 ({adx}): Trend Starting. Neutral.")
+                reasons.append(f"ADX 20-25 ({adx:.2f}): Trend Starting. Neutral.")
             elif adx < 35:
                 trend_strength = "Healthy Trend"
                 score = 55 + int((adx - 25) * (30.0 / 10.0)) # 55 to 85
-                reasons.append(f"ADX 25-35 ({adx}): Healthy Trend. Positive Score.")
+                reasons.append(f"ADX 25-35 ({adx:.2f}): Healthy Trend. Positive Score.")
             elif adx < 50:
                 trend_strength = "Strong Trend"
                 score = 85 + int((adx - 35) * (15.0 / 15.0)) # 85 to 100 (Wait, max is 95?)
@@ -113,11 +113,11 @@ class AdxEngine:
                 # Let's use a simpler mapping matching user example:
                 # ADX 35 = 85, ADX 45 = 95 -> Slope is 1
                 score = 85 + int((adx - 35) * 1.0)
-                reasons.append(f"ADX 35-50 ({adx}): Strong Trend. High Score.")
+                reasons.append(f"ADX 35-50 ({adx:.2f}): Strong Trend. High Score.")
             else:
                 trend_strength = "Very Strong Trend"
                 score = min(100, 100) # Max 100
-                reasons.append(f"ADX > 50 ({adx}): Very Strong Trend. Maximum Confirmation.")
+                reasons.append(f"ADX > 50 ({adx:.2f}): Very Strong Trend. Maximum Confirmation.")
                 
             # 2. Direction Analysis
             if p_di > m_di:

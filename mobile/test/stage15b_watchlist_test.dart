@@ -101,4 +101,30 @@ void main() {
     expect(find.byIcon(Icons.star), findsOneWidget);
     expect(find.text('RELIANCE.NS added to Watchlist'), findsOneWidget);
   });
+
+  testWidgets('StockDetailScreen parses Breakdown fallback and avoids double bullets', (
+    tester,
+  ) async {
+    final stock = ScanResultModel.fromJson({
+      'symbol': 'TATAPOWER.NS',
+      'company': 'TATAPOWER',
+      'sector': 'Energy',
+      'signal': 'EARLY SELL',
+      'confidence': 85.4,
+      'score': 69.0,
+      'ltp': 410.0,
+      'why_selected': [
+        '• Bearish Structure (LH + LL) detected.',
+        '📊 Breakdown\nTrend: 0.00\nMomentum: 6.25\nStructure: 12.50\nVolume: N/A',
+      ],
+    });
+    await tester.pumpWidget(MaterialApp(home: StockDetailScreen(result: stock)));
+    await tester.pumpAndSettle();
+
+    expect(find.text('• Bearish Structure (LH + LL) detected.'), findsOneWidget);
+    expect(find.textContaining('• •'), findsNothing);
+    expect(find.text('Trend Score'), findsOneWidget);
+    expect(find.text('Momentum Score'), findsOneWidget);
+    expect(find.text('Structure Score'), findsOneWidget);
+  });
 }

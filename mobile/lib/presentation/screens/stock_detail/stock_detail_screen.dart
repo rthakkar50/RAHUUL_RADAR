@@ -879,10 +879,13 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
         ? 'N/A'
         : (score >= 80 ? 'A+' : (score >= 70 ? 'A' : 'B+'));
 
+    final parsedBreakdown = _parseBreakdownFromReasons(result.whySelected);
+
     final breakdownItems = <({String label, double? value, Color color})>[
       (
         label: 'Trend Score',
-        value: _readFiniteNumber(result.scores, const ['trend', 'trend_score']),
+        value: _readFiniteNumber(result.scores, const ['trend', 'trend_score']) ??
+            parsedBreakdown['trend'],
         color: greenColor,
       ),
       (
@@ -890,7 +893,8 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
         value: _readFiniteNumber(
           result.scores,
           const ['momentum', 'momentum_score'],
-        ),
+        ) ??
+            parsedBreakdown['momentum'],
         color: cyanColor,
       ),
       (
@@ -898,7 +902,8 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
         value: _readFiniteNumber(
           result.scores,
           const ['volume', 'volume_score'],
-        ),
+        ) ??
+            parsedBreakdown['volume'],
         color: colors.primary,
       ),
       (
@@ -906,7 +911,8 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
         value: _readFiniteNumber(
           result.scores,
           const ['structure', 'structure_score'],
-        ),
+        ) ??
+            parsedBreakdown['structure'],
         color: purpleColor,
       ),
       (
@@ -1052,16 +1058,19 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
           const SizedBox(height: 4),
           if (reasons.isNotEmpty)
             ...reasons.map(
-              (r) => Padding(
-                padding: const EdgeInsets.only(bottom: 3),
-                child: Text(
-                  '• $r',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: colors.onSurface.withValues(alpha: 0.8),
+              (r) {
+                final clean = r.trimLeft().replaceFirst(RegExp(r'^[•\-\*]\s*'), '');
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 3),
+                  child: Text(
+                    '• $clean',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: colors.onSurface.withValues(alpha: 0.8),
+                    ),
                   ),
-                ),
-              ),
+                );
+              },
             )
           else
             Text(
@@ -1101,6 +1110,27 @@ class _StockDetailScreenState extends State<StockDetailScreen> {
         ),
       ],
     );
+  }
+
+  static Map<String, double> _parseBreakdownFromReasons(List<String> reasons) {
+    final out = <String, double>{};
+    final pattern = RegExp(
+      r'^(Trend|Momentum|Structure|Volume):\s*([-+]?\d+(?:\.\d+)?)$',
+      caseSensitive: false,
+    );
+    for (final entry in reasons) {
+      for (final rawLine in entry.split('\n')) {
+        final line = rawLine.trim();
+        final m = pattern.firstMatch(line);
+        if (m == null) continue;
+        final key = m.group(1)!.toLowerCase();
+        final val = double.tryParse(m.group(2)!);
+        if (val != null && val.isFinite) {
+          out[key] = val;
+        }
+      }
+    }
+    return out;
   }
 
   Widget _scoreBar(
