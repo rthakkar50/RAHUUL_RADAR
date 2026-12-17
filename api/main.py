@@ -488,9 +488,31 @@ _REQUEST_COUNTER = {"total": 0, "errors": 0, "success": 0}
 
 # Telemetry Endpoint (SPRINT-264)
 @v1_router.get("/telemetry", tags=["Observability"])
-async def get_telemetry():
+async def get_telemetry(request: Request):
+    _validate_trading_token(request)
     uptime = round(time.time() - _SERVER_START_TIME, 2)
     meta = _get_provider_metadata()
+    paytm_ws_diag = {
+        "websocket_connected": False,
+        "last_open_timestamp": None,
+        "active_subscription_count": 0,
+        "subscription_request_count": 0,
+        "last_subscription_timestamp": None,
+        "frames_received_total": 0,
+        "market_ticks_received_total": 0,
+        "last_market_tick_timestamp": None,
+        "last_market_tick_age_seconds": None,
+        "last_pong_timestamp": None,
+        "last_disconnect_reason": "Not Initialized",
+        "last_tick_source": None,
+    }
+    try:
+        from market.paytm_websocket import PaytmLiveBroadcast
+        pb_ws = getattr(PaytmLiveBroadcast, "_instance", None)
+        if pb_ws is not None and hasattr(pb_ws, "get_diagnostics"):
+            paytm_ws_diag = pb_ws.get_diagnostics()
+    except Exception:
+        pass
     return {
         "status": "ok",
         "app_name": "RAHUUL_RADAR",
@@ -501,6 +523,7 @@ async def get_telemetry():
             "pid": os.getpid(),
             "environment": os.getenv("APP_ENV", "production")
         },
+        "paytm_websocket": paytm_ws_diag,
         **meta
     }
 

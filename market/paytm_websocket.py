@@ -83,6 +83,17 @@ class PaytmLiveBroadcast:
         self.cache_hits: int = 0
         self.cache_misses: int = 0
 
+        # Stage-13L Sanitized In-Memory Observability Metrics
+        self.last_open_timestamp: Optional[str] = None
+        self.subscription_request_count: int = 0
+        self.last_subscription_timestamp: Optional[str] = None
+        self.frames_received_total: int = 0
+        self.market_ticks_received_total: int = 0
+        self.last_market_tick_timestamp: Optional[str] = None
+        self._last_market_tick_mono: Optional[float] = None
+        self.last_pong_timestamp: Optional[str] = None
+        self.last_tick_source: Optional[str] = None
+
     # ── Configuration ────────────────────────────────────────────────────────
 
     def set_token(self, public_access_token: str):
@@ -329,12 +340,14 @@ class PaytmLiveBroadcast:
 
     def _on_open(self, ws):
         now = time.time()
+        now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._connected = True
             self._is_connecting = False
             self._backoff_seconds = 1
             self._consecutive_auth_failures = 0
             self.last_msg_time = now
+            self.last_open_timestamp = now_iso
 
         # Task 6: Log reconnect latency
         if self.disconnect_timestamp > 0:
@@ -355,8 +368,11 @@ class PaytmLiveBroadcast:
 
     def _on_pong(self, ws, message):
         now = time.time()
-        self.last_pong_time = now
-        self.last_msg_time = now
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self.last_pong_time = now
+            self.last_msg_time = now
+            self.last_pong_timestamp = now_iso
         if self.last_ping_time > 0:
             self.last_ping_latency_ms = (now - self.last_ping_time) * 1000.0
             logger.debug(f"WebSocket Pong received. Latency: {self.last_ping_latency_ms:.1f}ms")
@@ -535,6 +551,8 @@ class PaytmLiveBroadcast:
 
     def _on_message(self, ws, message):
         self.last_msg_time = time.time()
+        with self._lock:
+            self.frames_received_total += 1
         try:
             data: Optional[Dict[str, Any]] = None
             items: List[Dict[str, Any]] = []
@@ -665,6 +683,10 @@ class PaytmLiveBroadcast:
                             meta_record["volume"] = self.vol_cache[sec_str]
 
                         self.tick_metadata_cache[sec_str] = meta_record
+                        self.market_ticks_received_total += 1
+                        self.last_market_tick_timestamp = recv_utc
+                        self._last_market_tick_mono = recv_mono
+                        self.last_tick_source = "PAYTM_WEBSOCKET"
 
                     callbacks_snapshot = list(self.callbacks)
 
@@ -677,6 +699,16 @@ class PaytmLiveBroadcast:
         except Exception as e:
             logger.error(f"Error processing WebSocket message: {e}")
 
+    @staticmethod
+    def _sanitize_reason(reason: Any) -> str:
+        text = str(reason or "").strip()
+        if not text:
+            return "Unknown"
+        import re
+        text = re.sub(r"x_jwt_token=[^&\s'\"]+", "x_jwt_token=<REDACTED>", text)
+        text = re.sub(r"Bearer\s+[A-Za-z0-9\-_\.]+", "Bearer <REDACTED>", text, flags=re.IGNORECASE)
+        return text[:240]
+
     def _on_error(self, ws, error):
         with self._lock:
             self._connected = False
@@ -684,8 +716,8 @@ class PaytmLiveBroadcast:
             self.tick_metadata_cache.clear()
             self.tick_cache.clear()
             self.vol_cache.clear()
-        self.last_disconnect_reason = f"Socket Error: {error}"
-        logger.error(f"WebSocket Error: {error}")
+            self.last_disconnect_reason = f"Socket Error: {self._sanitize_reason(error)}"
+        logger.error(f"WebSocket Error: {self.last_disconnect_reason}")
 
     def _on_close(self, ws, close_status_code, close_msg):
         with self._lock:
@@ -694,7 +726,9 @@ class PaytmLiveBroadcast:
             self.tick_metadata_cache.clear()
             self.tick_cache.clear()
             self.vol_cache.clear()
-        self.last_disconnect_reason = f"Socket Closed (code={close_status_code}, msg={close_msg})"
+            self.last_disconnect_reason = self._sanitize_reason(
+                f"Socket Closed (code={close_status_code}, msg={close_msg})"
+            )
         logger.warning(f"WebSocket Closed: code={close_status_code}, msg={close_msg}")
 
     # ── Task 5: Subscription Management ──────────────────────────────────────
@@ -794,9 +828,33 @@ class PaytmLiveBroadcast:
 
         try:
             self.ws.send(json.dumps(prefs))
+            with self._lock:
+                self.subscription_request_count += 1
+                self.last_subscription_timestamp = datetime.now(timezone.utc).isoformat()
             logger.debug(f"Sent {action_type} for {len(prefs)} instruments.")
         except Exception as e:
             logger.error(f"Failed to send {action_type} command: {e}")
+
+    def get_diagnostics(self) -> Dict[str, Any]:
+        """Returns sanitized in-memory WebSocket connection and tick observability metrics."""
+        with self._lock:
+            age_sec: Optional[float] = None
+            if self._last_market_tick_mono is not None:
+                age_sec = round(max(0.0, time.monotonic() - self._last_market_tick_mono), 2)
+            return {
+                "websocket_connected": bool(self._connected),
+                "last_open_timestamp": self.last_open_timestamp,
+                "active_subscription_count": len(self.subscribed_instruments),
+                "subscription_request_count": self.subscription_request_count,
+                "last_subscription_timestamp": self.last_subscription_timestamp,
+                "frames_received_total": self.frames_received_total,
+                "market_ticks_received_total": self.market_ticks_received_total,
+                "last_market_tick_timestamp": self.last_market_tick_timestamp,
+                "last_market_tick_age_seconds": age_sec,
+                "last_pong_timestamp": self.last_pong_timestamp,
+                "last_disconnect_reason": self._sanitize_reason(self.last_disconnect_reason),
+                "last_tick_source": self.last_tick_source,
+            }
 
     # ── Cache Accessors ──────────────────────────────────────────────────────
 

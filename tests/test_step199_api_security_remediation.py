@@ -288,8 +288,11 @@ class TestStep199SecurityRemediation(unittest.TestCase):
             ("PUT", "/api/v1/risk/drawdown/config"),
             ("GET", "/api/v1/risk/drawdown/state"),
             ("GET", "/api/v1/risk/drawdown/audit"),
+            # Stage-11B paper position SL/Target modification (_validate_trading_token)
+            ("POST", "/api/v1/paper-trading/positions/{pos_id}/modify-levels"),
         }
         self.assertEqual(extra, approved_extension_routes, f"Unexpected extra routes: {extra - approved_extension_routes}")
+        self.assertEqual(len(registered_set), len(approved_87_routes) + len(approved_extension_routes))
 
     # =========================================================================
     # Section 2: Server Secret 503 Semantics & Duplicate Header Defense
@@ -560,13 +563,47 @@ class TestStep199SecurityRemediation(unittest.TestCase):
     # Section 6: Public Endpoints Non-Assertive Access
     # =========================================================================
 
+    async def _call_asgi_get(self, path, headers=None):
+        hdrs = [(b"host", b"testserver")]
+        if headers:
+            for k, v in headers.items():
+                hdrs.append((k.lower().encode("ascii"), v.encode("ascii")))
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "headers": hdrs,
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        status_code = 500
+        body_chunks = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg):
+            nonlocal status_code
+            if msg["type"] == "http.response.start":
+                status_code = msg["status"]
+            elif msg["type"] == "http.response.body":
+                body_chunks.append(msg.get("body", b""))
+
+        await app(scope, receive, send)
+        return status_code, b"".join(body_chunks).decode("utf-8")
+
     def test_public_endpoints_accessible_without_auth(self):
         """Public Category 1 endpoints must never reject unauthenticated callers with 401 or 403."""
         os.environ["ENFORCE_API_AUTH"] = "true"
         os.environ["RADAR_API_KEY"] = "secret_trading"
 
         public_paths = [
-            "/api/v1", "/api/v1/version", "/api/v1/health", "/api/v1/telemetry",
+            "/api/v1", "/api/v1/version", "/api/v1/health",
             "/api/v1/metrics", "/api/v1/scanner/swing", "/api/v1/scanner/intraday",
             "/api/v1/scanner/audit", "/api/v1/scanner/audit/csv", "/api/v1/market",
             "/api/v1/dashboard", "/api/v1/sentinel", "/api/v1/news", "/api/v1/macro",
@@ -574,32 +611,28 @@ class TestStep199SecurityRemediation(unittest.TestCase):
             "/api/v1/replay/data", "/api/v1/replay/statistics"
         ]
 
-        async def call_asgi(path):
-            scope = {
-                "type": "http",
-                "asgi": {"version": "3.0"},
-                "http_version": "1.1",
-                "method": "GET",
-                "scheme": "http",
-                "path": path,
-                "raw_path": path.encode("ascii"),
-                "query_string": b"",
-                "headers": [(b"host", b"testserver")],
-                "client": ("127.0.0.1", 12345),
-                "server": ("testserver", 80),
-            }
-            messages = []
-            async def receive():
-                return {"type": "http.request", "body": b"", "more_body": False}
-            async def send(msg):
-                messages.append(msg)
-            await app(scope, receive, send)
-            start_msg = next((m for m in messages if m["type"] == "http.response.start"), None)
-            return start_msg["status"] if start_msg else 500
-
         for p in public_paths:
-            status = asyncio.run(call_asgi(p))
+            status, _ = asyncio.run(self._call_asgi_get(p))
             self.assertNotIn(status, (401, 403), f"Public endpoint {p} was unexpectedly rejected with HTTP {status}")
+
+    def test_telemetry_requires_trading_key_auth(self):
+        """Stage-13L: GET /api/v1/telemetry requires valid trading key auth."""
+        os.environ["ENFORCE_API_AUTH"] = "true"
+        os.environ["RADAR_API_KEY"] = "secret_trading"
+
+        # Missing API key -> HTTP 401
+        status_missing, _ = asyncio.run(self._call_asgi_get("/api/v1/telemetry"))
+        self.assertEqual(status_missing, 401)
+
+        # Invalid API key -> HTTP 401
+        status_invalid, _ = asyncio.run(self._call_asgi_get("/api/v1/telemetry", headers={"X-Api-Key": "wrong_key"}))
+        self.assertEqual(status_invalid, 401)
+
+        # Valid test API key -> HTTP 200 with telemetry payload
+        status_ok, body_ok = asyncio.run(self._call_asgi_get("/api/v1/telemetry", headers={"X-Api-Key": "secret_trading"}))
+        self.assertEqual(status_ok, 200)
+        payload = json.loads(body_ok)
+        self.assertIn("paytm_websocket", payload)
 
     # =========================================================================
     # Section 7: Portfolio Rebalance Advisory Safety & Direct Coroutine Calls
