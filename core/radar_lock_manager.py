@@ -132,7 +132,7 @@ class RadarLockManager:
                     if not isinstance(raw, dict):
                         continue
                     item = dict(raw)
-                    sym = _normalize_symbol(item.get("symbol", ""))
+                    sym = _normalize_symbol(item.get("symbol") or item.get("Symbol") or "")
                     if not sym:
                         updated_results.append(item)
                         continue

@@ -49,8 +49,10 @@ class EliteSelectionEngine:
             trade_grade = "★★★☆☆ WATCH"
         elif tqi >= 70:
             trade_grade = "★★☆☆☆ OPPORTUNITY"
+        elif tqi >= 58:
+            trade_grade = "★☆☆☆☆ MONITOR"
         else:
-            return None # Reject Below 70
+            return None # Reject Below 58
             
         # Risk Grade
         if rr_val >= 3.0:

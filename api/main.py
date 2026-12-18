@@ -1626,6 +1626,9 @@ def _run_enterprise_orchestration():
             logger.error(f"Signal orchestration failed, preserving raw scanner outputs: {orch_err}", exc_info=True)
             display_swing = swing_signals
             display_intra = intra_signals or []
+
+        display_swing = _apply_radar_locks_and_alerts("swing", display_swing)
+        display_intra = _apply_radar_locks_and_alerts("intraday", display_intra)
         
         # Final Swing Cache Update: Reconcile counts post-orchestration (STEP 70)
         json_swing["qualified_results"] = json.loads(json.dumps(display_swing, default=str))
@@ -2837,6 +2840,11 @@ def _radar_auto_scheduler_loop(stop_event: threading.Event, interval_seconds: fl
             if _ORCHESTRATION_IS_RUNNING:
                 continue
             _run_enterprise_orchestration()
+            fno_universe = _resolve_swing_api_universe("F&O Stocks")
+            fno_entry = _get_swing_cache_entry(("swing", fno_universe))
+            fno_age = time.time() - float(fno_entry.get("last_updated", 0.0) or 0.0)
+            if fno_entry.get("data") is None or fno_age > CACHE_TTL_SECONDS:
+                _run_background_scan(universe=fno_universe)
         except Exception as exc:
             logger.error(f"Unexpected error in 24x7 Radar auto-scanner loop: {exc}", exc_info=True)
     logger.info("24x7 Radar auto-scanner loop stopped.")
