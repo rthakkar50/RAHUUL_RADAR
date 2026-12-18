@@ -52,7 +52,7 @@ class PrecisionEntryEngine:
         elif entry_score >= 85 and rr_val >= 2.0:
             decision = "RETEST FIRST"
             expected_hold = "3-4 Hours"
-        elif entry_score >= 80:
+        elif entry_score >= 65:
             decision = "WAIT"
             expected_hold = "Hold till EOD"
         else:
