@@ -105,3 +105,35 @@ def test_stock_news_endpoint_returns_real_articles_or_empty():
     assert res["count"] == 1
     assert res["news"][0]["title"] == "Tata Power expands renewable capacity"
     assert res["news"][0]["publisher"] == "Reuters"
+
+
+def test_radar_lock_handles_title_case_swing_keys(tmp_path):
+    db_file = str(tmp_path / "radar_title_case.db")
+    mgr = RadarLockManager(db_path=db_file)
+    swing_item = {
+        "Symbol": "BIOCON.NS",
+        "Signal": "INSTITUTIONAL_BUY",
+        "Price": 350.0,
+        "Entry": 350.0,
+        "Stop Loss": 335.0,
+        "Target 1": 380.0,
+        "Target 2": 395.0,
+        "Confidence": 88.0,
+        "Score": 84.0,
+        "symbol": "BIOCON.NS",
+        "signal": "INSTITUTIONAL_BUY",
+    }
+    res, ev = mgr.process_scan_results([swing_item], mode="SWING")
+    assert len(ev) == 1
+    assert ev[0]["event_type"] == "LOCKED"
+    assert res[0]["lock_status"] == "LOCKED"
+
+    # Second run with changed Entry/SL/Target must preserve locked Title-Case keys too
+    res2, ev2 = mgr.process_scan_results(
+        [{**swing_item, "Price": 360.0, "Entry": 360.0, "Stop Loss": 345.0, "Target 1": 400.0}],
+        mode="SWING",
+    )
+    assert ev2 == []
+    assert res2[0]["Entry"] == 350.0
+    assert res2[0]["Stop Loss"] == 335.0
+    assert res2[0]["Target 1"] == 380.0

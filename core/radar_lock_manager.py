@@ -143,7 +143,12 @@ class RadarLockManager:
                         (lock_id,),
                     ).fetchone()
 
-                    ltp = _to_finite(item.get("ltp") or item.get("price") or item.get("cmp"))
+                    ltp = _to_finite(
+                        item.get("ltp")
+                        or item.get("price")
+                        or item.get("Price")
+                        or item.get("cmp")
+                    )
 
                     if row is not None:
                         hit_status = (
@@ -183,30 +188,49 @@ class RadarLockManager:
                                 }
                             )
                         else:
-                            # Preserve locked Entry, SL, Targets, and Signal
+                            # Preserve locked Entry, SL, Targets, and Signal (both snake_case & Title Case)
                             item["signal"] = row["signal"]
+                            item["Signal"] = row["signal"]
                             item["entry"] = float(row["entry_price"])
                             item["entry_price"] = float(row["entry_price"])
+                            item["Entry"] = float(row["entry_price"])
                             item["stop_loss"] = float(row["stop_loss"])
+                            item["Stop Loss"] = float(row["stop_loss"])
                             item["target"] = float(row["target_1"])
                             item["target_1"] = float(row["target_1"])
+                            item["Target 1"] = float(row["target_1"])
                             if row["target_2"] is not None:
                                 item["target_2"] = float(row["target_2"])
+                                item["Target 2"] = float(row["target_2"])
                             if row["target_3"] is not None:
                                 item["target_3"] = float(row["target_3"])
+                                item["Target 3"] = float(row["target_3"])
                             item["lock_status"] = "LOCKED"
                             item["locked_at"] = row["locked_at"]
                         updated_results.append(item)
                         continue
 
                     # No active lock: check if qualifying directional signal
-                    sig = str(item.get("signal") or "").strip().upper()
+                    sig = str(item.get("signal") or item.get("Signal") or "").strip().upper()
                     is_directional = ("BUY" in sig) or ("SELL" in sig)
-                    entry = _to_finite(item.get("entry") or item.get("entry_price") or ltp)
-                    sl = _to_finite(item.get("stop_loss") or item.get("sl"))
-                    t1 = _to_finite(item.get("target") or item.get("target_1"))
-                    t2 = _to_finite(item.get("target_2"))
-                    t3 = _to_finite(item.get("target_3"))
+                    entry = _to_finite(
+                        item.get("entry")
+                        or item.get("entry_price")
+                        or item.get("Entry")
+                        or ltp
+                    )
+                    sl = _to_finite(
+                        item.get("stop_loss")
+                        or item.get("sl")
+                        or item.get("Stop Loss")
+                    )
+                    t1 = _to_finite(
+                        item.get("target")
+                        or item.get("target_1")
+                        or item.get("Target 1")
+                    )
+                    t2 = _to_finite(item.get("target_2") or item.get("Target 2"))
+                    t3 = _to_finite(item.get("target_3") or item.get("Target 3"))
 
                     if (
                         is_directional
@@ -215,8 +239,12 @@ class RadarLockManager:
                         and t1 is not None and t1 > 0
                     ):
                         locked_at = _utc_now_iso()
-                        conf = _to_finite(item.get("confidence"))
-                        score = _to_finite(item.get("score") or item.get("elite_score"))
+                        conf = _to_finite(item.get("confidence") or item.get("Confidence"))
+                        score = _to_finite(
+                            item.get("score")
+                            or item.get("Score")
+                            or item.get("elite_score")
+                        )
                         conn.execute(
                             """
                             INSERT OR REPLACE INTO radar_locked_signals (

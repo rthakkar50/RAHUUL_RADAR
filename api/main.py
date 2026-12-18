@@ -1848,8 +1848,13 @@ def _apply_radar_locks_and_alerts(engine_name: str, signals: List[Dict[str, Any]
         updated, lock_events = mgr.process_scan_results(signals, mode=mode)
         prices = {}
         for item in updated:
-            sym = item.get("symbol")
-            ltp = item.get("ltp") or item.get("price") or item.get("cmp")
+            sym = item.get("symbol") or item.get("Symbol")
+            ltp = (
+                item.get("ltp")
+                or item.get("price")
+                or item.get("Price")
+                or item.get("cmp")
+            )
             if sym and isinstance(ltp, (int, float)) and ltp > 0:
                 prices[str(sym)] = float(ltp)
         extra_hits = mgr.check_active_locks_with_prices(prices)
@@ -2814,11 +2819,20 @@ def _is_radar_auto_scheduler_enabled() -> bool:
     return os.getenv("RADAR_AUTO_SCAN_ENABLED", "true").strip().lower() == "true"
 
 
+def _is_radar_market_open() -> bool:
+    if _is_intraday_scheduler_market_open():
+        return True
+    try:
+        return str(_get_provider_metadata().get("market_status", "")).strip().upper() == "OPEN"
+    except Exception:
+        return False
+
+
 def _radar_auto_scheduler_loop(stop_event: threading.Event, interval_seconds: float = float(CACHE_TTL_SECONDS)) -> None:
     logger.info(f"24x7 Radar auto-scanner loop started (interval={interval_seconds:.0f}s).")
     while not stop_event.wait(interval_seconds):
         try:
-            if not _is_intraday_scheduler_market_open():
+            if not _is_radar_market_open():
                 continue
             if _ORCHESTRATION_IS_RUNNING:
                 continue
