@@ -955,16 +955,23 @@ class IntradayScannerService:
                             if ie_res.get("status") == "WAIT" or ie_res.get("signal") == "WAIT":
                                 decision_str = "WAIT"
                                 ie_reason = str(ie_res.get("reason") or "")
-                                if ie_reason == "Weak Trend (Mixed HTF)" and orig_sig_upper in (
-                                    "BUY", "STRONG_BUY", "INSTITUTIONAL_BUY",
-                                    "SELL", "STRONG_SELL", "INSTITUTIONAL_SELL",
-                                ):
+                                watch_eligible_reasons = {
+                                    "Weak Trend (Mixed HTF)": "Mixed HTF (15m/1h)",
+                                    "No Valid Breakout (PDH/Donchian)": "Awaiting Breakout",
+                                    "No Valid Breakdown (PDL/Donchian)": "Awaiting Breakdown",
+                                }
+                                if ie_reason in watch_eligible_reasons and orig_sig_upper not in ("WAIT", "NO_DATA", "EXCLUDED"):
                                     raw_score = safe_int(getattr(r, "adjusted_score", getattr(r, "total_score", 50)), 50)
-                                    dir_score = (100 - raw_score) if "SELL" in orig_sig_upper else raw_score
+                                    if "SELL" in orig_sig_upper:
+                                        dir_score = 100 - raw_score
+                                    elif orig_sig_upper == "WATCH":
+                                        dir_score = max(raw_score, 100 - raw_score)
+                                    else:
+                                        dir_score = raw_score
                                     raw_conf = safe_float(getattr(r, "confidence", 0.0), 0.0)
-                                    if dir_score >= 70 and raw_conf >= 65:
+                                    if dir_score >= 60 and raw_conf >= 55:
                                         decision_str = "WATCH"
-                                        watch_reason = "Mixed HTF (15m/1h)"
+                                        watch_reason = watch_eligible_reasons[ie_reason]
                             elif "signal" in ie_res and ie_res["signal"] not in ["WAIT", "NO_DATA"]:
                                 decision_str = ie_res["signal"]
                             else:
@@ -1036,7 +1043,10 @@ class IntradayScannerService:
                     bullish_score = score
                     
                     # Normalization Layer before Elite Selection
-                    if decision_str in ["SELL", "STRONG_SELL"] or (decision_str == "WATCH" and "SELL" in orig_sig_upper):
+                    if (
+                        decision_str in ["SELL", "STRONG_SELL"]
+                        or (decision_str == "WATCH" and ("SELL" in orig_sig_upper or (orig_sig_upper == "WATCH" and bullish_score < 50)))
+                    ):
                         score = 100 - bullish_score
                         
                     confidence = safe_float(pipeline_res.get("calibrated_confidence", getattr(r, "confidence", 80.0)), 80.0)
