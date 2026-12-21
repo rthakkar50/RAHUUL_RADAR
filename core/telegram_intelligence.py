@@ -750,7 +750,7 @@ class TelegramIntelligence:
         return self.get_portfolio_risk_report()
 
     # PART 4: SCANNER CONTROL
-    def get_scanner_summary(self, mode: str, min_score: Optional[float] = None) -> str:
+    def get_scanner_summary(self, mode: str, min_score: Optional[float] = None, signal_filter: Optional[str] = None) -> str:
         endpoint = "swing" if mode == "swing" else "intraday"
         data = self._fetch_api(f"/api/v1/scanner/{endpoint}")
         if not isinstance(data, dict) or not data:
@@ -760,12 +760,19 @@ class TelegramIntelligence:
         if not isinstance(qual, list):
             qual = []
 
+        def _get_field(item: dict, *keys, default=None):
+            for k in keys:
+                val = item.get(k)
+                if val is not None and val != "":
+                    return val
+            return default
+
         if min_score is not None:
             filtered = []
             for q in qual:
                 if not isinstance(q, dict):
                     continue
-                raw_s = q.get("score", q.get("ai_score"))
+                raw_s = _get_field(q, "score", "Score", "Composite Score", "ai_score")
                 try:
                     if raw_s is not None and float(raw_s) >= min_score:
                         filtered.append(q)
@@ -773,24 +780,73 @@ class TelegramIntelligence:
                     continue
             qual = filtered
 
-        buy_c = sum(1 for q in qual if "BUY" in str(q.get("signal", "")).upper())
-        sell_c = sum(1 for q in qual if "SELL" in str(q.get("signal", "")).upper())
-        watch_c = sum(1 for q in qual if "WATCH" in str(q.get("signal", "")).upper())
+        if signal_filter:
+            sig_f = signal_filter.upper()
+            qual = [q for q in qual if isinstance(q, dict) and sig_f in str(_get_field(q, "signal", "Signal", default="")).upper()]
 
-        filter_label = f" (min_score >= {min_score:g})" if min_score is not None else ""
+        buy_c = sum(1 for q in qual if isinstance(q, dict) and "BUY" in str(_get_field(q, "signal", "Signal", default="")).upper())
+        sell_c = sum(1 for q in qual if isinstance(q, dict) and "SELL" in str(_get_field(q, "signal", "Signal", default="")).upper())
+        watch_c = sum(1 for q in qual if isinstance(q, dict) and "WATCH" in str(_get_field(q, "signal", "Signal", default="")).upper())
+
+        filter_parts = []
+        if signal_filter:
+            filter_parts.append(signal_filter.upper())
+        if min_score is not None:
+            filter_parts.append(f"min_score >= {min_score:g}")
+        filter_label = f" ({', '.join(filter_parts)})" if filter_parts else ""
+
         lines = [
             f"📡 *{mode.upper()} SCANNER{filter_label}*",
             "-------------------------------------",
-            f"*Universe*: `{data.get('universe_size', 'N/A')}` | *Scanned*: `{data.get('total_scanned', 'N/A')}`",
+            f"*Universe*: `{data.get('universe_size', data.get('total_universe', 'N/A'))}` | *Scanned*: `{data.get('total_scanned', 'N/A')}`",
             f"*Qualified*: `{len(qual)}` | *BUY*: `{buy_c}` | *SELL*: `{sell_c}` | *WATCH*: `{watch_c}`",
         ]
         for i, q in enumerate(qual[:5], 1):
-            sym = q.get("symbol", "N/A")
-            sig = q.get("signal", "N/A")
-            sc = q.get("score", q.get("ai_score", "N/A"))
-            lines.append(f"{i}. *{sym}* | `{sig}` | Score: `{sc}`")
+            if not isinstance(q, dict):
+                continue
+            sym = _get_field(q, "symbol", "Symbol", default="N/A")
+            sig = _get_field(q, "signal", "Signal", default="N/A")
+            sc = _get_field(q, "score", "Score", "Composite Score", "ai_score", default="N/A")
+            conf = _get_field(q, "Confidence", "confidence")
+            ltp = _get_field(q, "Price", "price")
+            entry = _get_field(q, "entry", "Entry", "entry_price")
+            sl = _get_field(q, "stop_loss", "Stop Loss")
+            t1 = _get_field(q, "target_1", "Target 1", "target")
+            t2 = _get_field(q, "target_2", "Target 2")
+            rr = _get_field(q, "Risk Reward", "risk_reward", "RR")
+            dec = _get_field(q, "Entry Decision", "entry_decision")
+            trend = _get_field(q, "Trend", "trend")
+
+            conf_str = f" | Conf: `{conf}%`" if conf is not None else ""
+            dec_str = f" | `{dec}`" if dec else ""
+            lines.append(f"\n{i}. *{sym}* | `{sig}` | Score: `{sc}`{conf_str}{dec_str}")
+
+            price_bits = []
+            if ltp is not None:
+                price_bits.append(f"LTP: `₹{ltp}`")
+            if entry is not None:
+                price_bits.append(f"Entry: `₹{entry}`")
+            if sl is not None:
+                price_bits.append(f"SL: `₹{sl}`")
+            if price_bits:
+                lines.append("   " + " | ".join(price_bits))
+
+            tgt_bits = []
+            if t1 is not None:
+                tgt_bits.append(f"T1: `₹{t1}`")
+            if t2 is not None:
+                tgt_bits.append(f"T2: `₹{t2}`")
+            if rr is not None:
+                tgt_bits.append(f"R:R `{rr}`")
+            if trend:
+                tgt_bits.append(f"Trend: `{trend}`")
+            if tgt_bits:
+                lines.append("   " + " | ".join(tgt_bits))
+
         if not qual:
             lines.append("• No matching setups.")
+        else:
+            lines.append("\n💡 Full details: `/explain SYMBOL` or `/copilot SYMBOL`")
         return self.sanitize_text("\n".join(lines))
 
     def get_sentinel_report(self) -> str:

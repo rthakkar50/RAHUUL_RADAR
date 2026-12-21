@@ -311,7 +311,7 @@ def handle_callback(data: str, callback_id: str, chat_id: int, message_id: int, 
             text = intel.get_optimizer_report()
             edit_message(token, chat_id, message_id, add_timestamp(text), get_back_menu("action_optimizer"))
         elif data == "action_news":
-            text = intel.get_news_report() if hasattr(intel, "get_news_report") else intel.get_market_intelligence_report()
+            text = intel.get_market_news() if hasattr(intel, "get_market_news") else intel.get_market_intelligence_report()
             edit_message(token, chat_id, message_id, add_timestamp(text), get_back_menu("action_news"))
         else:
             text, kb = get_home_menu()
@@ -412,7 +412,8 @@ def handle_text_command(text, token, chat_id):
             if arg and min_score is None:
                 reply = "❌ Invalid scanner filter. Usage: `/swing min_score=80` (0-100)."
             else:
-                reply = intel.get_scanner_summary("swing", min_score=min_score)
+                sig_filter = "BUY" if cmd == "/topbuy" else ("SELL" if cmd == "/topsell" else None)
+                reply = intel.get_scanner_summary("swing", min_score=min_score, signal_filter=sig_filter)
         elif cmd == "/intraday":
             min_score = _parse_min_score_arg(arg)
             if arg and min_score is None:
