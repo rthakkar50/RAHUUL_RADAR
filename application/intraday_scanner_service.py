@@ -877,7 +877,9 @@ class IntradayScannerService:
             
             for r in raw_results:
                 symbol = r.symbol
+                orig_sig_upper = getattr(r.signal, 'value', str(r.signal)).upper()
                 decision_str = getattr(r.signal, 'value', str(r.signal))
+                watch_reason = None
                 
                 try:
                     # 3.5. Evaluate with IntradayEngine (Sprint 81A Integration)
@@ -952,6 +954,17 @@ class IntradayScannerService:
                             
                             if ie_res.get("status") == "WAIT" or ie_res.get("signal") == "WAIT":
                                 decision_str = "WAIT"
+                                ie_reason = str(ie_res.get("reason") or "")
+                                if ie_reason == "Weak Trend (Mixed HTF)" and orig_sig_upper in (
+                                    "BUY", "STRONG_BUY", "INSTITUTIONAL_BUY",
+                                    "SELL", "STRONG_SELL", "INSTITUTIONAL_SELL",
+                                ):
+                                    raw_score = safe_int(getattr(r, "adjusted_score", getattr(r, "total_score", 50)), 50)
+                                    dir_score = (100 - raw_score) if "SELL" in orig_sig_upper else raw_score
+                                    raw_conf = safe_float(getattr(r, "confidence", 0.0), 0.0)
+                                    if dir_score >= 70 and raw_conf >= 65:
+                                        decision_str = "WATCH"
+                                        watch_reason = "Mixed HTF (15m/1h)"
                             elif "signal" in ie_res and ie_res["signal"] not in ["WAIT", "NO_DATA"]:
                                 decision_str = ie_res["signal"]
                             else:
@@ -1023,7 +1036,7 @@ class IntradayScannerService:
                     bullish_score = score
                     
                     # Normalization Layer before Elite Selection
-                    if decision_str in ["SELL", "STRONG_SELL"]:
+                    if decision_str in ["SELL", "STRONG_SELL"] or (decision_str == "WATCH" and "SELL" in orig_sig_upper):
                         score = 100 - bullish_score
                         
                     confidence = safe_float(pipeline_res.get("calibrated_confidence", getattr(r, "confidence", 80.0)), 80.0)
@@ -1149,6 +1162,7 @@ class IntradayScannerService:
                         "PCR": fno_metrics.get("pcr", 1.0),
                         "Max Pain": fno_metrics.get("max_pain", 0),
                         "F&O Bias": fno_metrics.get("fno_bias", "NEUTRAL"),
+                        "Watch Reason": watch_reason or "",
                         "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     })
 
@@ -1197,7 +1211,11 @@ class IntradayScannerService:
                         pee_res["signal"] = canonical_sig
                         pee_res["Confidence"] = pee_res.get("Entry Score", 0)
                         pee_res["Timestamp"] = f"{res.get('Timestamp', '')} | Hold: {pee_res.get('Expected Holding Time', '')}"
-                        pee_res["Company"] = f"{res.get('Company', '')} - {pee_res.get('Reason Selected', '')}"
+                        reason_txt = pee_res.get("Reason Selected", "")
+                        if res.get("Watch Reason"):
+                            reason_txt = f"[{res['Watch Reason']}] {reason_txt}"
+                            pee_res["Reason Selected"] = reason_txt
+                        pee_res["Company"] = f"{res.get('Company', '')} - {reason_txt}"
                         elite_candidates.append(pee_res)
                     else:
                         pipeline_rejected_records.append({
