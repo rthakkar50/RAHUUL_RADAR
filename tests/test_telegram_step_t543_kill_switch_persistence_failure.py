@@ -44,6 +44,7 @@ def _make_engine(tmp_path, db_name="risk_state.db"):
         )
     db_path = str(tmp_path / db_name)
     tracker = DailyRiskTracker(db_path=db_path)
+    tracker.configure_account_drawdown("ACC_TEST_1", enabled=False, updated_by="test", reason="test fixture")
     engine = LiveRiskEngine(config_path=str(cfg_path))
     engine.tracker = tracker
     return engine, tracker
@@ -57,6 +58,7 @@ def _make_order(symbol="RELIANCE.NS"):
         price=1000.0,
         stop_loss=950.0,
         sector="ENERGY",
+        account_id="ACC_TEST_1",
     )
 
 

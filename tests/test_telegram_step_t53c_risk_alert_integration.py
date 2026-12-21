@@ -45,9 +45,19 @@ def _make_engine(tmp_path, daily_loss_limit=5000.0, max_consecutive_losses=3):
     )
     db_path = str(tmp_path / "risk_state.db")
     tracker = DailyRiskTracker(db_path=db_path)
+    tracker.configure_account_drawdown("ACC_TEST_1", enabled=False, updated_by="test", reason="test fixture")
     engine = LiveRiskEngine(config_path=str(cfg_path))
     engine.tracker = tracker
     return engine, tracker
+
+
+def _set_acc_state(tracker, *, pnl=None, consec=None):
+    st = tracker._get_or_init_account_daily_locked("ACC_TEST_1")
+    if pnl is not None:
+        st["daily_realized_pnl"] = pnl
+    if consec is not None:
+        st["consecutive_losses"] = consec
+    tracker._persist_account_daily_state("ACC_TEST_1")
 
 
 def _make_order(symbol="RELIANCE.NS", action="BUY", qty=5, price=1000.0, sl=950.0):
@@ -58,6 +68,7 @@ def _make_order(symbol="RELIANCE.NS", action="BUY", qty=5, price=1000.0, sl=950.
         price=price,
         stop_loss=sl,
         sector="ENERGY",
+        account_id="ACC_TEST_1",
     )
 
 
@@ -133,7 +144,7 @@ def test_6_kill_switch_remains_active_if_publication_fails(tmp_path):
 
 def test_7_daily_loss_limit_breach_publishes_daily_loss_limit(tmp_path):
     engine, tracker = _make_engine(tmp_path, daily_loss_limit=5000.0)
-    tracker.daily_realized_pnl = -5000.0
+    _set_acc_state(tracker, pnl=-5000.0)
     published = []
 
     with patch.object(MarketBroadcaster, "publish_alert_event", side_effect=lambda **kw: published.append(kw) or 1):
@@ -160,7 +171,7 @@ def test_8_ordinary_order_rejection_unrelated_to_critical_limits_does_not_publis
 
 def test_9_and_10_repeated_daily_loss_checks_do_not_republish_and_decision_unchanged(tmp_path):
     engine, tracker = _make_engine(tmp_path, daily_loss_limit=5000.0)
-    tracker.daily_realized_pnl = -6200.0
+    _set_acc_state(tracker, pnl=-6200.0)
     published = []
 
     with patch.object(MarketBroadcaster, "publish_alert_event", side_effect=lambda **kw: published.append(kw) or 1):
@@ -176,7 +187,7 @@ def test_9_and_10_repeated_daily_loss_checks_do_not_republish_and_decision_uncha
 
 def test_11_max_consecutive_losses_publishes_max_consecutive_losses(tmp_path):
     engine, tracker = _make_engine(tmp_path, max_consecutive_losses=3)
-    tracker.consecutive_losses = 3
+    _set_acc_state(tracker, consec=3)
     published = []
 
     with patch.object(MarketBroadcaster, "publish_alert_event", side_effect=lambda **kw: published.append(kw) or 1):
@@ -190,7 +201,7 @@ def test_11_max_consecutive_losses_publishes_max_consecutive_losses(tmp_path):
 
 def test_12_consecutive_losses_below_threshold_does_not_publish(tmp_path):
     engine, tracker = _make_engine(tmp_path, max_consecutive_losses=3)
-    tracker.consecutive_losses = 2
+    _set_acc_state(tracker, consec=2)
     published = []
 
     with (
@@ -205,7 +216,7 @@ def test_12_consecutive_losses_below_threshold_does_not_publish(tmp_path):
 
 def test_13_and_14_repeated_consecutive_loss_checks_do_not_republish(tmp_path):
     engine, tracker = _make_engine(tmp_path, max_consecutive_losses=3)
-    tracker.consecutive_losses = 4
+    _set_acc_state(tracker, consec=4)
     published = []
 
     with patch.object(MarketBroadcaster, "publish_alert_event", side_effect=lambda **kw: published.append(kw) or 1):
@@ -268,7 +279,7 @@ def test_21_payload_compatible_with_telegram_format_ws_alert(tmp_path):
 
 def test_22_23_24_25_26_failure_safety_and_zero_http_calls(tmp_path):
     engine, tracker = _make_engine(tmp_path, daily_loss_limit=5000.0)
-    tracker.daily_realized_pnl = -5500.0
+    _set_acc_state(tracker, pnl=-5500.0)
 
     # 1. Publisher exception
     with (

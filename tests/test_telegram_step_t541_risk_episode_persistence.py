@@ -46,9 +46,19 @@ def _make_engine(tmp_path, db_name="risk_state.db", daily_loss_limit=5000.0, max
         )
     db_path = str(tmp_path / db_name)
     tracker = DailyRiskTracker(db_path=db_path)
+    tracker.configure_account_drawdown("ACC_TEST_1", enabled=False, updated_by="test", reason="test fixture")
     engine = LiveRiskEngine(config_path=str(cfg_path))
     engine.tracker = tracker
     return engine, tracker
+
+
+def _set_acc_state(tracker, *, pnl=None, consec=None):
+    st = tracker._get_or_init_account_daily_locked("ACC_TEST_1")
+    if pnl is not None:
+        st["daily_realized_pnl"] = pnl
+    if consec is not None:
+        st["consecutive_losses"] = consec
+    tracker._persist_account_daily_state("ACC_TEST_1")
 
 
 def _make_order(symbol="RELIANCE.NS"):
@@ -59,6 +69,7 @@ def _make_order(symbol="RELIANCE.NS"):
         price=1000.0,
         stop_loss=950.0,
         sector="ENERGY",
+        account_id="ACC_TEST_1",
     )
 
 
@@ -108,8 +119,7 @@ def test_b_daily_loss_limit_same_day_restart_suppresses_ongoing_and_distinguishe
     published = []
 
     engine1, tracker1 = _make_engine(tmp_path, db_name=db_file, daily_loss_limit=5000.0)
-    tracker1.daily_realized_pnl = -6000.0
-    tracker1._persist_daily_state()
+    _set_acc_state(tracker1, pnl=-6000.0)
     with patch.object(MarketBroadcaster, "publish_alert_event", side_effect=lambda **kw: published.append(kw) or 1):
         res1 = engine1.validate_order(_make_order())
     assert res1.decision == RiskDecision.REJECTED
@@ -124,14 +134,14 @@ def test_b_daily_loss_limit_same_day_restart_suppresses_ongoing_and_distinguishe
     assert len(published) == 1
 
     # Simulate recovery above limit then a genuinely new breach -> ep2
-    tracker2.daily_realized_pnl = -1000.0
+    _set_acc_state(tracker2, pnl=-1000.0)
     with (
         patch.object(engine2, "_get_available_margin_checked", return_value=(100000.0, None)),
         patch.object(MarketBroadcaster, "publish_alert_event", side_effect=lambda **kw: published.append(kw) or 1),
     ):
         assert engine2.validate_order(_make_order()).decision == RiskDecision.APPROVED
 
-    tracker2.daily_realized_pnl = -5500.0
+    _set_acc_state(tracker2, pnl=-5500.0)
     with patch.object(MarketBroadcaster, "publish_alert_event", side_effect=lambda **kw: published.append(kw) or 1):
         res3 = engine2.validate_order(_make_order())
     assert res3.decision == RiskDecision.REJECTED
@@ -144,8 +154,7 @@ def test_c_consecutive_losses_same_day_restart_suppresses_ongoing_and_distinguis
     published = []
 
     engine1, tracker1 = _make_engine(tmp_path, db_name=db_file, max_consecutive_losses=3)
-    tracker1.consecutive_losses = 3
-    tracker1._persist_daily_state()
+    _set_acc_state(tracker1, consec=3)
     with patch.object(MarketBroadcaster, "publish_alert_event", side_effect=lambda **kw: published.append(kw) or 1):
         assert engine1.validate_order(_make_order()).decision == RiskDecision.REJECTED
     assert len(published) == 1
@@ -158,14 +167,14 @@ def test_c_consecutive_losses_same_day_restart_suppresses_ongoing_and_distinguis
     assert len(published) == 1
 
     # Reset consecutive losses (e.g., winning trade), validate OK, then hit 3 losses again -> ep2
-    tracker2.consecutive_losses = 0
+    _set_acc_state(tracker2, consec=0)
     with (
         patch.object(engine2, "_get_available_margin_checked", return_value=(100000.0, None)),
         patch.object(MarketBroadcaster, "publish_alert_event", side_effect=lambda **kw: published.append(kw) or 1),
     ):
         assert engine2.validate_order(_make_order()).decision == RiskDecision.APPROVED
 
-    tracker2.consecutive_losses = 3
+    _set_acc_state(tracker2, consec=3)
     with patch.object(MarketBroadcaster, "publish_alert_event", side_effect=lambda **kw: published.append(kw) or 1):
         assert engine2.validate_order(_make_order()).decision == RiskDecision.REJECTED
     assert len(published) == 2
