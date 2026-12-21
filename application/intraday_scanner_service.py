@@ -1021,11 +1021,23 @@ class IntradayScannerService:
                     if volume <= 0:
                         volume = getattr(r, 'volume', 0.0)
 
+                    engine_score = getattr(r, "adjusted_score", getattr(r, "total_score", 50))
+                    score = safe_int(engine_score, 50)
+                    bullish_score = score
+
+                    pipeline_decision = decision_str
+                    if decision_str == "WATCH":
+                        pipeline_decision = (
+                            "SELL"
+                            if ("SELL" in orig_sig_upper or (orig_sig_upper == "WATCH" and bullish_score < 50))
+                            else "BUY"
+                        )
+
                     # 4. Refine with Master Signal Pipeline
                     pipeline_res = self.pipeline.run(
                         symbol=symbol,
                         price=price,
-                        decision=decision_str,
+                        decision=pipeline_decision,
                         confidence=safe_float(getattr(r, 'confidence', 80.0), 80.0),
                         trend={"score": getattr(r, 'trend_score', 50.0)},
                         momentum={"score": getattr(r, 'momentum_score', 50.0)},
@@ -1037,10 +1049,6 @@ class IntradayScannerService:
                         avwap={"position": getattr(r, 'avwap_status', "Neutral")},
                         mtf_data=getattr(r, 'mtf_data', None)
                     )
-                    
-                    engine_score = getattr(r, "adjusted_score", getattr(r, "total_score", 50))
-                    score = safe_int(engine_score, 50)
-                    bullish_score = score
                     
                     # Normalization Layer before Elite Selection
                     if (
