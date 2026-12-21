@@ -137,3 +137,39 @@ def test_radar_lock_handles_title_case_swing_keys(tmp_path):
     assert res2[0]["Entry"] == 350.0
     assert res2[0]["Stop Loss"] == 335.0
     assert res2[0]["Target 1"] == 380.0
+
+
+def test_notify_radar_events_creates_telegram_and_in_app_alerts(tmp_path):
+    from alerts.alert_manager import AlertManager
+    from api.main import _notify_radar_events_and_price_alerts
+
+    db_file = str(tmp_path / "alerts_test.db")
+    am = AlertManager(db_path=db_file)
+    with patch("alerts.alert_manager.AlertManager", return_value=am):
+        _notify_radar_events_and_price_alerts(
+            [
+                {
+                    "event_type": "LOCKED",
+                    "symbol": "BIOCON.NS",
+                    "mode": "SWING",
+                    "signal": "INSTITUTIONAL_BUY",
+                    "entry_price": 430.0,
+                    "stop_loss": 358.4,
+                    "target_1": 573.2,
+                }
+            ],
+            [
+                {
+                    "symbol": "TATAPOWER.NS",
+                    "condition": "ABOVE",
+                    "target_price": 420.0,
+                    "triggered_price": 422.5,
+                    "notify_telegram": True,
+                }
+            ],
+        )
+
+    created = [a for a in am.get_alerts() if a["symbol"] in ("BIOCON.NS", "TATAPOWER.NS")]
+    assert len(created) == 4
+    channels = {a["channel"] for a in created}
+    assert channels == {"TELEGRAM", "IN_APP"}

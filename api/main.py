@@ -1821,8 +1821,9 @@ def _notify_radar_events_and_price_alerts(lock_events: List[Dict[str, Any]], tri
                     f"[STOP LOSS HIT] {sym} ({mode})\n"
                     f"Locked {sig} @ Rs.{entry:.2f} hit SL Rs.{sl:.2f} (LTP: Rs.{ev.get('close_price', 0.0):.2f})"
                 )
-            am.create_alert(symbol=sym, alert_type=f"RADAR_{ev_type}", channel="TELEGRAM", message=msg)
-            am.create_alert(symbol=sym, alert_type=f"RADAR_{ev_type}", channel="APP", message=msg)
+            am.create_alert(symbol=sym, category=f"RADAR_{ev_type}", channel="TELEGRAM", message=msg)
+            time.sleep(0.002)
+            am.create_alert(symbol=sym, category=f"RADAR_{ev_type}", channel="IN_APP", message=msg)
 
         for pa in triggered_alerts:
             sym = pa.get("symbol", "")
@@ -1830,9 +1831,10 @@ def _notify_radar_events_and_price_alerts(lock_events: List[Dict[str, Any]], tri
             tp = float(pa.get("target_price") or 0.0)
             ltp = float(pa.get("triggered_price") or 0.0)
             msg = f"[PRICE ALERT] {sym} crossed {cond} Rs.{tp:.2f} (LTP: Rs.{ltp:.2f})"
-            am.create_alert(symbol=sym, alert_type="PRICE_ALERT", channel="APP", message=msg)
+            am.create_alert(symbol=sym, category="PRICE_ALERT", channel="IN_APP", message=msg)
             if pa.get("notify_telegram"):
-                am.create_alert(symbol=sym, alert_type="PRICE_ALERT", channel="TELEGRAM", message=msg)
+                time.sleep(0.002)
+                am.create_alert(symbol=sym, category="PRICE_ALERT", channel="TELEGRAM", message=msg)
 
         if am.has_telegram_configured() and am._is_telegram_outbound_enabled():
             am.dispatch_queued_alerts(limit=10)
