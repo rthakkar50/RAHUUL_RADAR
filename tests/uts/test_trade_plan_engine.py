@@ -191,7 +191,10 @@ class TestUTSTradePlanEngine(unittest.TestCase):
         result = self.engine.evaluate(
             signal=signal(),
             timeframe_alignment=SimpleNamespace(
-                status="READY", evaluations=(),
+                status="READY",
+                alignment="BULLISH",
+                required_timeframes=("1h", "15m", "5m"),
+                evaluations=(),
             ),
             structure=structure(),
         )
