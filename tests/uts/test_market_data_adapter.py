@@ -108,7 +108,7 @@ class TestUTSMarketDataAdapter(unittest.TestCase):
         self.assertEqual(manager.calls, [("get_intraday", "TEST", "5m", "5d")])
 
     def test_close_timestamp_keeps_only_timestamps_at_or_before_now(self):
-        rows = make_candles(start=NOW - timedelta(minutes=15), count=4)
+        rows = make_candles(start=NOW - timedelta(minutes=10), count=4)
         adapter, _ = self.adapter_with(rows, provenance(timestamp_type="close"))
         result = adapter.fetch(
             symbol="TEST",
