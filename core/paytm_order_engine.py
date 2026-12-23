@@ -1100,6 +1100,7 @@ class PaytmOrderEngine:
             if risk_engine is None or not hasattr(risk_engine, "authorize_protective_exit"):
                 raise RuntimeError("LiveRiskEngine instance is invalid or lacks authorize_protective_exit().")
             risk_engine_ref = risk_engine
+            resolved_account_id = self._resolve_authenticated_account_id()
             risk_result = risk_engine.authorize_protective_exit(
                 OrderRiskRequest(
                     symbol=symbol_clean,
@@ -1109,6 +1110,7 @@ class PaytmOrderEngine:
                     sector=sector,
                     product=norm_product,
                     order_type=order_type_clean,
+                    account_id=resolved_account_id,
                 )
             )
         except Exception as auth_err:
@@ -1144,8 +1146,6 @@ class PaytmOrderEngine:
         target_tracker = getattr(risk_engine_ref, "tracker", None) or DailyRiskTracker.get_instance()
         if target_tracker is None:
             raise RuntimeError("Risk Engine tracker is missing or None.")
-
-        resolved_account_id = self._resolve_authenticated_account_id()
 
         req_payload = {
             "symbol": symbol_clean,
@@ -1222,7 +1222,9 @@ class PaytmOrderEngine:
             if not callable(getattr(risk_engine_ref, "protective_exit_dispatch_guard", None)):
                 raise OrderDispatchBlockedError("Protective exit dispatch guard is unavailable on Risk Engine.")
 
-            with risk_engine_ref.protective_exit_dispatch_guard(dedup_lock, symbol_clean, approved_qty):
+            with risk_engine_ref.protective_exit_dispatch_guard(
+                dedup_lock, symbol_clean, approved_qty, account_id=resolved_account_id
+            ):
                 order_no = self.broker.place_order(
                     symbol=symbol_clean,
                     qty=approved_qty,

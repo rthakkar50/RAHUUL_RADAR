@@ -1,0 +1,87 @@
+name: Enterprise CI Build & Test Validation
+
+on:
+  push:
+    branches: [ main, dev, release/* ]
+  pull_request:
+    branches: [ main, dev ]
+
+jobs:
+  python-backend-validation:
+    name: Validate Python Backend & REST APIs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Backend and Test Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Verify Python Syntax & Import Integrity
+        run: |
+          python -m compileall api/ core/ market/ application/ utils/
+          python -c "import api.main; print('FastAPI module import verified successfully.')"
+
+      - name: Execute Backend Endpoint Verification
+        run: |
+          python -c "
+          import asyncio
+          from api.main import health_check, get_app_version
+          
+          async def verify():
+              h = await health_check()
+              assert h['status'] == 'online', 'Health check failed'
+              v = await get_app_version()
+              assert v['status'] == 'ok', 'Version endpoint failed'
+              print('Backend API verification passed.')
+          
+          asyncio.run(verify())
+          "
+
+      - name: Run Python Test Suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q
+
+  flutter-client-validation:
+    name: Validate Flutter Client & Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Java Development Kit
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.22.x'
+          channel: 'stable'
+          cache: true
+
+      - name: Install Flutter Dependencies
+        run: |
+          cd mobile
+          flutter pub get
+
+      - name: Run Flutter Static Analysis
+        run: |
+          cd mobile
+          flutter analyze lib/
+
+      - name: Run Flutter Tests
+        run: |
+          cd mobile
+          flutter test

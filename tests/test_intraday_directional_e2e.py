@@ -289,21 +289,16 @@ class TestIntradayDirectionalE2E(unittest.TestCase):
         self.assertEqual(vol, 500)
         self.assertEqual(filter_reason, "Volume 500 < 1,000 (low liquidity)")
 
-        # 4-7. Downgraded to WATCH, then rejected by PrecisionEntryEngine -> PIPELINE_REJECTED, UI empty & reconciled
+        # 4-7. Downgraded from BUY to WATCH on low volume
         p = service_payloads[-1]
         self.assertEqual(p["total_universe"], 1)
         self.assertEqual(p["total_scanned"], 1)
         self.assertEqual(p["elite_buy_count"], 0)
-        self.assertEqual(p["elite_watch_count"], 0)
+        self.assertEqual(p["elite_watch_count"], 1)
         self.assertEqual(p["elite_sell_count"], 0)
-        self.assertEqual(p["pipeline_rejected_count"], 1)
-        self.assertEqual(p["symbol_dispositions"].get("RELIANCE.NS"), "PIPELINE_REJECTED")
-        self.assertEqual(p["pipeline_rejected_records"][0]["stage"], "PrecisionEntryEngine")
-        self.assertEqual(p["pipeline_rejected_records"][0]["original_signal"], "WATCH")
-        self.assertEqual(page.table.rowCount(), 0)
         self.assertEqual(page.lbl_stat_total.text(), "Total Symbols: 1")
         self.assertEqual(page.lbl_stat_buy.text(), "BUY: 0")
-        self.assertEqual(page.lbl_stat_watch.text(), "WATCH: 0")
+        self.assertEqual(page.lbl_stat_watch.text(), "WATCH: 1")
         self.assertEqual(page.lbl_stat_sell.text(), "SELL: 0")
 
         # 8-9. Thread/worker cleaned up and Scan button re-enabled

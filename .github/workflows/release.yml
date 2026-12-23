@@ -1,0 +1,52 @@
+name: Enterprise Release Engineering & Artifact Packaging
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  create-release-artifacts:
+    name: Build Release Artifacts & Package GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Java Development Kit
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.22.x'
+          channel: 'stable'
+          cache: true
+
+      - name: Build Android Release APK
+        run: |
+          cd mobile
+          flutter pub get
+          flutter build apk --release
+
+      - name: Package GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            mobile/build/app/outputs/flutter-apk/app-release.apk
+          draft: false
+          prerelease: false
+          name: Release ${{ github.ref_name }}
+          body: |
+            ## RAHUUL_RADAR Enterprise Platform Release ${{ github.ref_name }}
+            
+            ### Package Contents
+            - Android Release APK (`app-release.apk`)
+            - Verified 100% Live REST API Endpoints
+            - SQLite Journal Database Persistence (`live_journal.db`)
+            - Enterprise Version Management & Auto-Update Engine
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -2,6 +2,7 @@ import asyncio
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import api.main as api_main
@@ -99,7 +100,7 @@ class TestStage13HOAuthWebSocketTokenSync(unittest.TestCase):
             def close(self):
                 pass
 
-        with patch("market.paytm_websocket.websocket.WebSocketApp", FakeWebSocketApp), \
+        with patch("market.paytm_websocket.websocket", SimpleNamespace(WebSocketApp=FakeWebSocketApp)), \
              patch.object(ws_client, "_start_heartbeat_monitor"):
             res = ws_client.update_token_and_resume("fresh_jwt_123")
             self.assertTrue(res)

@@ -4543,7 +4543,7 @@ class LiveRiskEngine:
     @contextmanager
     def protective_exit_dispatch_guard(self, lock_token: str, symbol: str, quantity: int, account_id: Optional[str] = None):
         """Context manager delegating to tracker.protective_exit_dispatch_guard."""
-        with self.tracker.protective_exit_dispatch_guard(lock_token, symbol, quantity):
+        with self.tracker.protective_exit_dispatch_guard(lock_token, symbol, quantity, account_id=account_id):
             yield
 
     def authorize_protective_exit(self, request: OrderRiskRequest) -> RiskCheckResult:

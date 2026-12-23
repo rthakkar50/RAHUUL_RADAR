@@ -3,6 +3,7 @@ import time
 import asyncio
 import os
 import psutil
+from unittest.mock import patch
 from api.main import health_check, run_swing_scanner, run_intraday_scanner
 from core.telegram_intelligence import TelegramIntelligence
 from core.backend_url_resolver import BackendUrlResolver
@@ -27,6 +28,20 @@ class TestSprint195PerformanceStress(unittest.TestCase):
 
     def test_task2_cached_scanner_latency(self):
         """Task 11 & Task 14: Verify cached scanner response latency is < 100ms across 100 calls."""
+        import api.main as api_main
+        with api_main._CACHE_LOCK:
+            entry = api_main._get_swing_cache_entry(api_main._DEFAULT_SWING_CACHE_KEY)
+            previous_entry = entry.copy()
+            entry["data"] = {
+                "qualified_results": [],
+                "total_universe": 200,
+                "timestamp": time.time(),
+            }
+            entry["last_updated"] = time.time()
+            entry["is_scanning"] = False
+        self.addCleanup(
+            lambda: (entry.clear(), entry.update(previous_entry))
+        )
         latencies = []
         async def run_100_scanner():
             for _ in range(100):
@@ -45,9 +60,10 @@ class TestSprint195PerformanceStress(unittest.TestCase):
     def test_task3_telegram_commands(self):
         """Task 14: Verify 50 Telegram command calls execute without failure."""
         intel = TelegramIntelligence.get_instance()
-        for i in range(50):
-            res = intel.get_system_health()
-            self.assertIn("SYSTEM HEALTH", res)
+        with patch.object(intel, "_fetch_api", return_value={"version": "test", "status": "online"}):
+            for _ in range(50):
+                res = intel.get_system_health()
+                self.assertIn("SYSTEM HEALTH", res)
 
     def test_task4_memory_cpu_stress(self):
         """Task 9 & 14: Measure RAM and CPU footprint under stress."""

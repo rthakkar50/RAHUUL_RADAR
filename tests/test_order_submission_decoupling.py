@@ -66,6 +66,8 @@ class DecouplingTestHarness:
         # Mock broker
         self.mock_broker = MagicMock(spec=PaytmBroker)
         self.mock_broker.is_connected = True
+        self.mock_broker.expected_client_id = "TEST_CLIENT_001"
+        self.mock_broker.client_id = "TEST_CLIENT_001"
         self.mock_broker.place_order.return_value = "BROKER_ORD_TEST_1001"
 
         # Initialize order engine
@@ -288,8 +290,8 @@ def test_successful_sell_order_does_not_mutate_open_positions(harness):
     """
     Verify a SELL order submission does not prematurely close or alter open positions.
     """
-    # Manually seed an existing open position
-    harness.tracker.open_positions["HDFCBANK"] = {
+    # Manually seed an existing open position for the authenticated account
+    harness.tracker._account_open_positions.setdefault("PAYTM:TEST_CLIENT_001", {})["HDFCBANK"] = {
         "qty": 10,
         "entry_price": 1600.0,
         "stop_loss": 1550.0,
@@ -298,8 +300,8 @@ def test_successful_sell_order_does_not_mutate_open_positions(harness):
     }
     with sqlite3.connect(harness.risk_db_path) as conn:
         conn.execute("""
-            INSERT INTO open_positions (symbol, trade_date, qty, entry_price, stop_loss, sector, product)
-            VALUES ('HDFCBANK', '2026-11-21', 10, 1600.0, 1550.0, 'FINANCIAL', 'I')
+            INSERT INTO account_open_positions (account_id, symbol, trade_date, qty, entry_price, stop_loss, sector, product)
+            VALUES ('PAYTM:TEST_CLIENT_001', 'HDFCBANK', '2026-11-21', 10, 1600.0, 1550.0, 'FINANCIAL', 'I')
         """)
 
     # Submit SELL order
@@ -314,9 +316,14 @@ def test_successful_sell_order_does_not_mutate_open_positions(harness):
     assert res["status"] == "SUBMITTED"
 
     # Position must NOT be removed or altered at order submission time
-    assert "HDFCBANK" in harness.tracker.open_positions
-    assert harness.tracker.open_positions["HDFCBANK"]["qty"] == 10
-    assert harness.get_open_positions_count_db() == 1
+    acc_positions = harness.tracker._account_open_positions.get("PAYTM:TEST_CLIENT_001", {})
+    assert "HDFCBANK" in acc_positions
+    assert acc_positions["HDFCBANK"]["qty"] == 10
+    with sqlite3.connect(harness.risk_db_path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM account_open_positions WHERE account_id = 'PAYTM:TEST_CLIENT_001'"
+        ).fetchone()
+        assert row[0] == 1
 
 
 # ==============================================================================
@@ -790,7 +797,8 @@ def test_persistence_and_restart_recovery(harness):
                 symbol="ASIANPAINT",
                 action="BUY",
                 quantity=5,
-                price=2800.0
+                price=2800.0,
+                account_id="PAYTM:TEST_CLIENT_001",
             )
 
         # Confirm zero positions in fresh tracker

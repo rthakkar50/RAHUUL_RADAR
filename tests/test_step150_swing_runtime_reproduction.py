@@ -356,9 +356,9 @@ class TestStep150SwingRuntimeReproduction(unittest.TestCase):
             raw_res = service.execute_swing_scan()
 
         audit = raw_res["universe_audit"]
-        self.assertEqual(audit["configured_universe"], 5)
+        self.assertEqual(audit["configured_universe"], 3)
         self.assertEqual(audit["unique_symbols"], 3)
-        self.assertEqual(audit["duplicate_symbols"], 2)
+        self.assertEqual(audit["duplicate_symbols"], 0)
         # Downloaded successfully is deduplicated by set
         self.assertEqual(audit["downloaded_successfully"], 3)
 

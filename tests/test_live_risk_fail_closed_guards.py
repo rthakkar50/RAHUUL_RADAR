@@ -54,6 +54,12 @@ def _make_engine(tmp_dir: str) -> LiveRiskEngine:
         )
     eng = LiveRiskEngine(config_path=cfg_path)
     eng.tracker = DailyRiskTracker(db_path=os.path.join(tmp_dir, "risk.db"))
+    eng.tracker.configure_account_drawdown(
+        "PAYTM:TEST_001",
+        enabled=False,
+        updated_by="TEST_SUITE",
+        reason="Regression test setup",
+    )
     return eng
 
 
@@ -90,6 +96,7 @@ class TestLiveRiskFailClosedGuards(unittest.TestCase):
             price=2500.0,
             stop_loss=2450.0,
             sizing_method=SizingMethod.FIXED_QUANTITY,
+            account_id="PAYTM:TEST_001",
         )
         with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
             res = self.engine.validate_order(req)
@@ -98,7 +105,7 @@ class TestLiveRiskFailClosedGuards(unittest.TestCase):
 
     def test_2_broker_disconnected_rejects_new_entry(self):
         broker = _mock_broker(connected=False)
-        req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0)
+        req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0, account_id="PAYTM:TEST_001")
         with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
             res = self.engine.validate_order(req)
         self.assertEqual(res.decision, RiskDecision.REJECTED)
@@ -107,7 +114,7 @@ class TestLiveRiskFailClosedGuards(unittest.TestCase):
 
     def test_3_get_funds_exception_rejects_new_entry(self):
         broker = _mock_broker(connected=True, raises=RuntimeError("funds API timeout"))
-        req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0)
+        req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0, account_id="PAYTM:TEST_001")
         with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
             res = self.engine.validate_order(req)
         self.assertEqual(res.decision, RiskDecision.REJECTED)
@@ -115,14 +122,14 @@ class TestLiveRiskFailClosedGuards(unittest.TestCase):
 
     def test_4_missing_available_margin_rejects_new_entry(self):
         broker = _mock_broker(connected=True, funds_obj=SimpleNamespace())
-        req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0)
+        req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0, account_id="PAYTM:TEST_001")
         with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
             res = self.engine.validate_order(req)
         self.assertEqual(res.decision, RiskDecision.REJECTED)
         self.assertTrue(any("missing" in r.lower() for r in res.reasons))
 
     def test_5_zero_negative_non_finite_margin_rejects_safely(self):
-        req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0)
+        req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0, account_id="PAYTM:TEST_001")
         for bad_margin in (0.0, -1000.0, float("nan"), float("inf"), float("-inf")):
             broker = _mock_broker(connected=True, available_margin=bad_margin)
             with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
@@ -134,7 +141,7 @@ class TestLiveRiskFailClosedGuards(unittest.TestCase):
     def test_6_missing_stop_loss_rejects_buy_entry(self):
         broker = _mock_broker(connected=True, available_margin=500000.0)
         for bad_sl in (0.0, -10.0, float("nan"), float("inf")):
-            req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=bad_sl)
+            req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=bad_sl, account_id="PAYTM:TEST_001")
             with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
                 res = self.engine.validate_order(req)
             self.assertEqual(res.decision, RiskDecision.REJECTED)
@@ -144,7 +151,7 @@ class TestLiveRiskFailClosedGuards(unittest.TestCase):
         # Simulate an unheld SELL entry reaching the SL guard directly if no open position exists
         # (validate_order blocks unheld SELL first; verify SL guard on SELL if position check wasn't blocking)
         broker = _mock_broker(connected=True, available_margin=500000.0)
-        req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=10, price=2500.0, stop_loss=0.0)
+        req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=10, price=2500.0, stop_loss=0.0, account_id="PAYTM:TEST_001")
         with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
             res = self.engine.validate_order(req)
         self.assertEqual(res.decision, RiskDecision.REJECTED)
@@ -153,7 +160,7 @@ class TestLiveRiskFailClosedGuards(unittest.TestCase):
     def test_8_wrong_side_stop_loss_rejects(self):
         broker = _mock_broker(connected=True, available_margin=500000.0)
         for bad_sl in (2500.0, 2550.0):
-            req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=bad_sl)
+            req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=bad_sl, account_id="PAYTM:TEST_001")
             with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
                 res = self.engine.validate_order(req)
             self.assertEqual(res.decision, RiskDecision.REJECTED)
@@ -161,13 +168,13 @@ class TestLiveRiskFailClosedGuards(unittest.TestCase):
 
     def test_9_10_valid_buy_stop_loss_and_sell_protective_exit_pass(self):
         broker = _mock_broker(connected=True, available_margin=500000.0)
-        buy_req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0)
+        buy_req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0, account_id="PAYTM:TEST_001")
         with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
             res_buy = self.engine.validate_order(buy_req)
         self.assertTrue(res_buy.is_approved)
 
     def test_11_12_protective_exit_and_position_reduction_preserved_even_when_broker_disconnected(self):
-        self.engine.tracker.open_positions["RELIANCE"] = {
+        self.engine.tracker._account_open_positions.setdefault("PAYTM:TEST_001", {})["RELIANCE"] = {
             "qty": 10,
             "entry_price": 2500.0,
             "stop_loss": 2450.0,
@@ -177,9 +184,9 @@ class TestLiveRiskFailClosedGuards(unittest.TestCase):
         disconnected_broker = _mock_broker(connected=False)
 
         # Partial position reduction (5 of 10) without stop_loss
-        reduce_req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=5, price=2440.0, stop_loss=0.0)
+        reduce_req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=5, price=2440.0, stop_loss=0.0, account_id="PAYTM:TEST_001")
         # Full protective exit (10 of 10) without stop_loss
-        exit_req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=10, price=2440.0, stop_loss=0.0)
+        exit_req = OrderRiskRequest(symbol="RELIANCE", action="SELL", quantity=10, price=2440.0, stop_loss=0.0, account_id="PAYTM:TEST_001")
 
         with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=disconnected_broker):
             res_reduce = self.engine.validate_order(reduce_req)
@@ -192,25 +199,26 @@ class TestLiveRiskFailClosedGuards(unittest.TestCase):
 
     def test_13_daily_loss_max_orders_and_kill_switch_unchanged(self):
         broker = _mock_broker(connected=True, available_margin=500000.0)
-        req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0)
+        req = OrderRiskRequest(symbol="RELIANCE", action="BUY", quantity=10, price=2500.0, stop_loss=2450.0, account_id="PAYTM:TEST_001")
 
         # Daily loss breach
-        self.engine.tracker.daily_realized_pnl = -5000.0
+        st = self.engine.tracker._get_or_init_account_daily_locked("PAYTM:TEST_001")
+        st["daily_realized_pnl"] = -5000.0
         with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
             res_loss = self.engine.validate_order(req)
         self.assertEqual(res_loss.decision, RiskDecision.REJECTED)
         self.assertTrue(any("Daily Loss Limit" in r for r in res_loss.reasons))
 
         # Max orders breach
-        self.engine.tracker.daily_realized_pnl = 0.0
-        self.engine.tracker.orders_today = 20
+        st["daily_realized_pnl"] = 0.0
+        st["orders_today"] = 20
         with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
             res_orders = self.engine.validate_order(req)
         self.assertEqual(res_orders.decision, RiskDecision.REJECTED)
         self.assertTrue(any("Max Orders Per Day" in r for r in res_orders.reasons))
 
         # Kill switch
-        self.engine.tracker.orders_today = 0
+        st["orders_today"] = 0
         self.engine.activate_kill_switch()
         with patch("broker.paytm.paytm_broker.PaytmBroker", return_value=broker):
             res_ks = self.engine.validate_order(req)

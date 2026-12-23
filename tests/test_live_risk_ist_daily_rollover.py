@@ -48,6 +48,12 @@ class TestLiveRiskIstDailyRollover(unittest.TestCase):
         with patch.object(DailyRiskTracker, "get_instance", return_value=tracker):
             eng = LiveRiskEngine(config_path="nonexistent_config_for_defaults.json")
         eng.tracker = tracker
+        tracker.configure_account_drawdown(
+            "PAYTM:TEST_001",
+            enabled=False,
+            updated_by="TEST_SUITE",
+            reason="Regression test setup",
+        )
         return eng
 
     def test_1_2_initial_date_uses_asia_kolkata_across_utc_ist_boundary(self):
@@ -83,14 +89,14 @@ class TestLiveRiskIstDailyRollover(unittest.TestCase):
             eng = self._make_engine(tracker)
 
             # Day 1: seed an open position, a pending order, daily loss, orders_today, kill_switch=True
-            buy_id = tracker.reserve_order_intent("RELIANCE", "BUY", 10, 2500.0, product="I", exchange="NSE")
+            buy_id = tracker.reserve_order_intent("RELIANCE", "BUY", 10, 2500.0, product="I", exchange="NSE", account_id="PAYTM:TEST_001")
             tracker.confirm_order_submitted(buy_id, "ORD-DAY1-B")
             f = tracker.record_fill(
                 buy_id, 10, 2500.0, order_no="ORD-DAY1-B",
                 broker_client_id="PM_01", identity_verified=True, identity_evidence_source="PAYTM_API_ORDER_BOOK",
             )
             tracker.apply_fill_to_position(f.fill_id)
-            sell_id = tracker.reserve_order_intent("RELIANCE", "SELL", 4, 2510.0, product="I", exchange="NSE")
+            sell_id = tracker.reserve_order_intent("RELIANCE", "SELL", 4, 2510.0, product="I", exchange="NSE", account_id="PAYTM:TEST_001")
             tracker.confirm_order_submitted(sell_id, "ORD-DAY1-S")
 
             tracker.register_order_attempt("RELIANCE", "BUY", 10, 2500.0)
@@ -115,8 +121,8 @@ class TestLiveRiskIstDailyRollover(unittest.TestCase):
             self.assertTrue(snap_day2["kill_switch"])
             self.assertFalse(snap_day2["auto_trading"])
             # open_positions and pending_orders must remain intact!
-            self.assertEqual(tracker.open_positions["RELIANCE"]["qty"], 10)
-            self.assertEqual(len(tracker.get_active_pending_orders("RELIANCE")), 1)
+            self.assertEqual(tracker._account_open_positions["PAYTM:TEST_001"]["RELIANCE"]["qty"], 10)
+            self.assertEqual(len(tracker.get_active_pending_orders("RELIANCE", account_id="PAYTM:TEST_001")), 1)
 
             # Historical Day 1 daily_state row must be preserved in SQLite
             conn = sqlite3.connect(self.db_path)
@@ -132,11 +138,14 @@ class TestLiveRiskIstDailyRollover(unittest.TestCase):
 
             # If kill switch is explicitly deactivated on Day 2, daily_loss_limit starts fresh at 0.0
             tracker.deactivate_kill_switch()
-            req = OrderRiskRequest(symbol="TCS", action="BUY", quantity=5, price=3500.0, stop_loss=3450.0)
+            acc_st = tracker._get_or_init_account_daily_locked("PAYTM:TEST_001")
+            acc_st["kill_switch"] = False
+            acc_st["auto_trading"] = True
+            req = OrderRiskRequest(symbol="TCS", action="BUY", quantity=5, price=3500.0, stop_loss=3450.0, account_id="PAYTM:TEST_001")
             self.assertEqual(eng.validate_order(req).decision, RiskDecision.APPROVED)
 
             # And Day 2 daily_loss_limit still blocks if Day 2 hits -5000.0
-            tracker.daily_realized_pnl = -5000.0
+            tracker._get_or_init_account_daily_locked("PAYTM:TEST_001")["daily_realized_pnl"] = -5000.0
             res_limit = eng.validate_order(req)
             self.assertEqual(res_limit.decision, RiskDecision.REJECTED)
             self.assertIn("Daily Loss Limit hit", res_limit.reasons[0])
@@ -172,7 +181,7 @@ class TestLiveRiskIstDailyRollover(unittest.TestCase):
             tracker = DailyRiskTracker(db_path=self.db_path)
             eng = self._make_engine(tracker)
 
-            buy_id = tracker.reserve_order_intent("RELIANCE", "BUY", 10, 2500.0, product="I", exchange="NSE")
+            buy_id = tracker.reserve_order_intent("RELIANCE", "BUY", 10, 2500.0, product="I", exchange="NSE", account_id="PAYTM:TEST_001")
             tracker.confirm_order_submitted(buy_id, "ORD-U-B")
             fb = tracker.record_fill(
                 buy_id, 10, 2500.0, order_no="ORD-U-B",
@@ -180,7 +189,7 @@ class TestLiveRiskIstDailyRollover(unittest.TestCase):
             )
             tracker.apply_fill_to_position(fb.fill_id)
 
-            sell_id = tracker.reserve_order_intent("RELIANCE", "SELL", 10, 2400.0, product="I", exchange="NSE")
+            sell_id = tracker.reserve_order_intent("RELIANCE", "SELL", 10, 2400.0, product="I", exchange="NSE", account_id="PAYTM:TEST_001")
             tracker.confirm_order_submitted(sell_id, "ORD-U-S")
             fs = tracker.record_fill(
                 sell_id, 10, 2400.0, order_no="ORD-U-S",
@@ -190,7 +199,7 @@ class TestLiveRiskIstDailyRollover(unittest.TestCase):
 
         # Roll over to next IST day: unattributed negative P&L MUST STILL BLOCK new entries
         with patch("core.live_risk_engine._current_ist_date_str", return_value="2026-11-29"):
-            req = OrderRiskRequest(symbol="TCS", action="BUY", quantity=5, price=3500.0, stop_loss=3450.0)
+            req = OrderRiskRequest(symbol="TCS", action="BUY", quantity=5, price=3500.0, stop_loss=3450.0, account_id="PAYTM:TEST_001")
             res = eng.validate_order(req)
             self.assertEqual(res.decision, RiskDecision.REJECTED)
             self.assertIn("Unresolved realized P&L attribution", res.reasons[0])

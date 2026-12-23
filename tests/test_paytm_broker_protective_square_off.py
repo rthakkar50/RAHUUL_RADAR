@@ -72,8 +72,13 @@ class TestPaytmBrokerProtectiveSquareOff(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
 
+        from broker.broker_manager import BrokerManager
+        self._orig_active_broker = BrokerManager().active_broker
         self.broker = PaytmBroker()
         self.broker.is_connected = True
+        self.broker.expected_client_id = "TEST_CLIENT_001"
+        self.broker.client_id = "TEST_CLIENT_001"
+        BrokerManager().active_broker = self.broker
         self.broker.get_verified_quote = MagicMock(
             return_value=BrokerQuote(
                 price=2480.0,
@@ -88,12 +93,14 @@ class TestPaytmBrokerProtectiveSquareOff(unittest.TestCase):
         self.broker.place_order = MagicMock(return_value="ORD-SQ-1")
 
     def tearDown(self):
+        from broker.broker_manager import BrokerManager
+        BrokerManager().active_broker = self._orig_active_broker
         LiveRiskEngine._instance = self._orig_re
         DailyRiskTracker._instance = self._orig_tr
         self.tmp_dir.cleanup()
 
     def _seed_long(self, symbol: str, qty: int, product: str = "I"):
-        self.risk_engine.tracker.open_positions[symbol] = {
+        self.risk_engine.tracker._account_open_positions.setdefault("PAYTM:TEST_CLIENT_001", {})[symbol] = {
             "qty": qty,
             "entry_price": 2500.0,
             "stop_loss": 2450.0,

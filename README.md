@@ -1,72 +1,49 @@
-# RAHUUL RADAR PRO v1.0
+# RAHUUL RADAR
 
-## Project Overview
-RAHUUL RADAR PRO is a high-performance, institutional-grade stock screening and analysis platform tailored for the Indian Equity Market (F&O). It bridges the gap between retail trading tools and professional quantitative analysis by leveraging adaptive ranking, multi-timeframe engines, and robust real-time market regime detection.
+RAHUUL RADAR is a stock screening and analysis project for the Indian equity market. The repository contains a Python desktop application, a FastAPI backend, and a Flutter mobile client. It includes intraday, swing, and active scanners, market analytics, signal ranking, and data export features.
 
-## Features
-- **Intraday Scanner**: Fast, multi-threaded scanner identifying breakouts and breakdowns.
-- **Swing Scanner**: Deep structural analysis for multi-day position holding.
-- **Active Scanner**: Live real-time market updates tracking extreme momentum and liquidity shifts.
-- **Institutional Analytics Dashboard**: Complete top-down market perspective, ADX trend filtering, and sector rotation metrics.
-- **Advanced Ranking System**: proprietary Confidence and Grade-based scoring (A+, A, B, C, D).
-- **Data Export**: Complete CSV, JSON, and Excel data dumps for downstream analysis.
+## Project components
 
-## System Requirements
-- **OS**: Windows 10/11 (64-bit)
-- **CPU**: 4 Cores / 8 Threads minimum (Intel i5/AMD Ryzen 5 equivalent or better)
-- **RAM**: 8 GB RAM (16 GB Recommended for intensive intraday scanning)
-- **Network**: Stable broadband internet connection (low latency preferred)
-- **Disk Space**: 500 MB free space (SSD strongly recommended)
+- **Python desktop application:** scanner and analysis UI, launched with `python main.py`.
+- **FastAPI backend:** REST API, launched with Uvicorn as described in [SETUP.md](SETUP.md).
+- **Flutter mobile client:** Android/iOS source under [`mobile/`](mobile/).
+- **Tests:** Python tests under [`tests/`](tests/), run with pytest.
 
-## Installation
-See [INSTALL_GUIDE.md](INSTALL_GUIDE.md) for full installation instructions.
+## Requirements
 
-## Quick Start
-1. Launch **RahuulRadarPro.exe**.
-2. Navigate to the **Swing Scanner** tab.
-3. Click **Scan F&O Universe**.
-4. Review the top **BUY** signals in the results table.
-5. Export results via the **Export to Excel** button.
+- Python 3.11 or newer (CI validates with Python 3.11).
+- Flutter 3.22 stable and Java 17 for mobile development and Android builds.
+- A supported market data or broker provider configuration for live data features. See [`.env.example`](.env.example) and [API.md](API.md); never commit credentials.
 
-## Screenshots Placeholder
-![Dashboard](assets/dashboard_placeholder.png)
-![Scanner](assets/scanner_placeholder.png)
+## Quick start
 
-## Folder Structure
-```text
-RAHUUL RADAR PRO/
-├── RahuulRadarPro.exe
-├── config/
-├── logs/
-├── exports/
-├── cache/
-├── reports/
-├── resources/
-├── icons/
-├── images/
-└── fonts/
+```bash
+python3 -m venv .venv
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install -r requirements-dev.txt
+python main.py                   # Desktop application
 ```
 
-## Architecture
-The system employs a multi-layered, decoupled architecture:
-1. **Core Engines**: Momentum, Trend, Structure, Sector Rotation, and Risk Management.
-2. **Scanner Service**: Thread-pool execution for concurrent multi-symbol analysis.
-3. **Data Providers**: Fault-tolerant API handlers (Yahoo Finance / Dhan).
-4. **UI Layer**: Asynchronous PySide6 interfaces ensuring 60 FPS responsiveness.
+To start the API, use the same virtual environment:
 
-## Known Limitations
-- Data delays depending on the Yahoo Finance / Free-tier API constraints.
-- Real-time options data strictly depends on the broker API (Dhan) uptime.
-- High memory usage if cache is strictly maintained over 24+ hour uninterrupted sessions.
+```bash
+python -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
 
-## Roadmap
-- **v1.1**: Direct Broker API Execution (One-click trading).
-- **v1.2**: Advanced Options Chain Greeks visualization.
-- **v2.0**: Machine Learning Pattern Recognition models.
+For the complete setup, API configuration, and mobile instructions, see [SETUP.md](SETUP.md), [API.md](API.md), and [`mobile/README.md`](mobile/README.md).
 
-## Support
-For technical support, licensing, and general inquiries, please contact:
-**Rahul Thakkar** (Commercial Distribution Team)
+## Checks
+
+```bash
+QT_QPA_PLATFORM=offscreen python -m pytest -q
+```
+
+The GitHub Actions build workflow also checks Python syntax and API imports, runs the Python suite, and analyzes the Flutter client. Production deployment is a separate manual workflow requiring an explicitly approved commit SHA; see [DEPLOYMENT.md](DEPLOYMENT.md).
+
+## Data and trading risk
+
+Market data availability and freshness depend on the configured provider and its service limits. Signals are analytical outputs and are not a guarantee of returns. Review provider, broker, and operational settings before using live features.
 
 ## License
-See [LICENSE](LICENSE) for terms of use. All rights reserved.
+
+See [LICENSE](LICENSE) for the project terms.

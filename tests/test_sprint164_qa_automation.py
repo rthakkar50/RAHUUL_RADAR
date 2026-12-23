@@ -1,9 +1,12 @@
+import asyncio
 import unittest
-import urllib.request
 import json
 import time
 import psutil
 import os
+import tempfile
+from unittest.mock import patch
+import api.main as api_main
 from application.paper_trading_service import PaperTradingEngine
 
 BASE_URL = "http://127.0.0.1:8000/api/v1"
@@ -11,21 +14,89 @@ BASE_URL = "http://127.0.0.1:8000/api/v1"
 class TestSprint164QAAutomation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.service = PaperTradingEngine.get_instance()
+        cls._tmp_dir = tempfile.TemporaryDirectory(prefix="rahuul_s164_")
+        cls._orig_pte = PaperTradingEngine._instance
+        PaperTradingEngine._instance = None
+        cls.service = PaperTradingEngine(db_path=os.path.join(cls._tmp_dir.name, "paper.db"))
         cls.service.engine.max_open_positions = 100
         cls.service.engine.max_exposure_pct = 500.0
+        cls._pte_patch = patch("application.paper_trading_service.PaperTradingEngine.get_instance", return_value=cls.service)
+        cls._auth_patch = patch("api.main._validate_trading_token", return_value=True)
+        cls._pte_patch.start()
+        cls._auth_patch.start()
+        with api_main._CACHE_LOCK:
+            entry = api_main._get_swing_cache_entry(api_main._DEFAULT_SWING_CACHE_KEY)
+            if entry["data"] is None:
+                entry["data"] = {
+                    "qualified_results": [],
+                    "total_universe": 200,
+                    "total_scanned": 200,
+                    "qualified_count": 0,
+                    "rejected_count": 200,
+                    "timestamp": time.time(),
+                }
+                entry["last_updated"] = time.time()
+                entry["is_scanning"] = False
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._auth_patch.stop()
+        cls._pte_patch.stop()
+        PaperTradingEngine._instance = cls._orig_pte
+        cls._tmp_dir.cleanup()
 
     def _fetch_json(self, endpoint, method="GET", body=None, timeout=20):
-        url = f"{BASE_URL}{endpoint}"
-        headers = {"Content-Type": "application/json"}
-        data = json.dumps(body).encode('utf-8') if body else None
-        
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        raw_body = json.dumps(body).encode("utf-8") if body else b""
+        headers = [(b"host", b"testserver"), (b"content-type", b"application/json")]
+        if raw_body:
+            headers.append((b"content-length", str(len(raw_body)).encode("ascii")))
+        full_path = f"/api/v1{endpoint}"
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method.upper(),
+            "scheme": "http",
+            "path": full_path,
+            "raw_path": full_path.encode("ascii"),
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        done = asyncio.Event()
+        sent = False
+        status_code = 500
+        chunks = []
+
+        async def receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": raw_body, "more_body": False}
+            await done.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(msg):
+            nonlocal status_code
+            if msg["type"] == "http.response.start":
+                status_code = msg["status"]
+            elif msg["type"] == "http.response.body":
+                chunks.append(msg.get("body", b""))
+                if not msg.get("more_body", False):
+                    done.set()
+
+        async def _run():
+            try:
+                await api_main.app(scope, receive, send)
+            finally:
+                done.set()
+
         start_time = time.time()
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            latency = (time.time() - start_time) * 1000
-            res_data = json.loads(response.read().decode('utf-8'))
-            return response.status, latency, res_data
+        asyncio.run(_run())
+        latency = (time.time() - start_time) * 1000
+        res_data = json.loads(b"".join(chunks).decode("utf-8"))
+        return status_code, latency, res_data
 
     def test_task1_and_3_api_health_latency_and_endpoints(self):
         """Task 1 & 3: Test API health, latency, error status across 10 core endpoints."""

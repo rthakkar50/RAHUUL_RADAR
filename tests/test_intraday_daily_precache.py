@@ -217,7 +217,7 @@ class TestIntradayDailyPrecache(unittest.TestCase):
 
         def spy_eval(**kwargs):
             captured_1d.append(kwargs.get("ohlcv_1d"))
-            return {"status": "WAIT", "signal": "WAIT", "reason": "Weak Trend (Mixed HTF)"}
+            return {"status": "WAIT", "signal": "WAIT", "reason": "No clear setup"}
 
         with patch("application.intraday_scanner_service.get_fno_symbols", return_value=universe), \
              patch("market.market_data_manager.MarketDataManager", return_value=mock_manager), \

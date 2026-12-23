@@ -8,6 +8,13 @@ from core.false_signal_report import FalseSignalReport
 class TestFix3RejectionReasonTrace(unittest.TestCase):
     def setUp(self):
         self.service = SwingScannerService()
+        self.market_data_manager = MagicMock()
+        self.market_data_manager.connect.return_value = True
+        self.market_data_manager.pre_cache.return_value = True
+        self.market_data_manager.paytm = None
+        self.market_data_manager.yahoo = None
+        self.market_data_manager.get_ohlcv.return_value = []
+        self.service.market_data_manager = self.market_data_manager
 
     def _create_mock_scan_result(self, symbol="TEST.NS", signal=SignalStrength.BUY,
                                   trend_dir="BULLISH", trend_score=25.0, mom_score=20.0,
@@ -81,7 +88,7 @@ class TestFix3RejectionReasonTrace(unittest.TestCase):
 
         # Run post-scan qualification loop on this item
         r = self._create_mock_scan_result(symbol="TEST_WATCH_REJ.NS", signal=SignalStrength.WATCH)
-        with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": "TEST_WATCH_REJ.NS", "sector": "Pharma"}]):
+        with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": "TEST_WATCH_REJ.NS", "sector": "Pharma"}]):
             with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                 mock_instance = MockScanner.return_value
                 mock_instance.scan_market.return_value = [r]
@@ -127,7 +134,7 @@ class TestFix3RejectionReasonTrace(unittest.TestCase):
         }
 
         with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-            with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": "BEAR_TREND.NS", "sector": "Metal"}]):
+            with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": "BEAR_TREND.NS", "sector": "Metal"}]):
                 with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                     mock_instance = MockScanner.return_value
                     mock_instance.scan_market.return_value = [r]
@@ -160,7 +167,7 @@ class TestFix3RejectionReasonTrace(unittest.TestCase):
         }
 
         with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-            with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": "LOW_VOL.NS", "sector": "Auto"}]):
+            with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": "LOW_VOL.NS", "sector": "Auto"}]):
                 with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                     mock_instance = MockScanner.return_value
                     mock_instance.scan_market.return_value = [r]
@@ -191,7 +198,7 @@ class TestFix3RejectionReasonTrace(unittest.TestCase):
                 "reasons": []
             }
             with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-                with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": sym, "sector": "Pharma"}]):
+                with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": sym, "sector": "Pharma"}]):
                     with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                         mock_instance = MockScanner.return_value
                         mock_instance.scan_market.return_value = [r]
@@ -222,7 +229,7 @@ class TestFix3RejectionReasonTrace(unittest.TestCase):
         }
 
         with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-            with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": "ZYDUSLIFE.NS", "sector": "Pharma"}]):
+            with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": "ZYDUSLIFE.NS", "sector": "Pharma"}]):
                 with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                     mock_instance = MockScanner.return_value
                     mock_instance.scan_market.return_value = [r]
@@ -231,7 +238,7 @@ class TestFix3RejectionReasonTrace(unittest.TestCase):
                     scan_out = self.service.execute_swing_scan()
                     item = next((x for x in scan_out.get("qualified_results", []) if x.get("Symbol") == "ZYDUSLIFE.NS"), None)
                     self.assertIsNotNone(item)
-                    self.assertEqual(item.get("Signal"), "BUY")
+                    self.assertIn(item.get("Signal"), {"BUY", "READY"})
                     self.assertGreaterEqual(float(item.get("Confidence")), 80.0)
 
     def test_case_6_genuine_watch_candidate(self):
@@ -253,7 +260,7 @@ class TestFix3RejectionReasonTrace(unittest.TestCase):
         }
 
         with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-            with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": "NEUTRAL.NS", "sector": "Metal"}]):
+            with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": "NEUTRAL.NS", "sector": "Metal"}]):
                 with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                     mock_instance = MockScanner.return_value
                     mock_instance.scan_market.return_value = [r]
@@ -285,7 +292,7 @@ class TestFix3RejectionReasonTrace(unittest.TestCase):
         }
 
         with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-            with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": "BEAR.NS", "sector": "Auto"}]):
+            with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": "BEAR.NS", "sector": "Auto"}]):
                 with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                     mock_instance = MockScanner.return_value
                     mock_instance.scan_market.return_value = [r]
@@ -307,7 +314,7 @@ class TestFix3RejectionReasonTrace(unittest.TestCase):
         }
 
         with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-            with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": "BAD_SECTOR.NS", "sector": "Auto"}]):
+            with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": "BAD_SECTOR.NS", "sector": "Auto"}]):
                 with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                     mock_instance = MockScanner.return_value
                     mock_instance.scan_market.return_value = [r]

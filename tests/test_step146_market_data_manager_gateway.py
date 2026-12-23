@@ -239,11 +239,14 @@ class TestStep146MarketDataManagerGateway(unittest.TestCase):
         provider.connect()
         provider._cache.clear()
 
-        # Prime warm entry for TATAMOTORS
+        # Prime warm entry for TATAMOTORS (sufficient 1wk 1y candle count)
         cache_key = "TATAMOTORS.NS_1wk_1y"
         provider._cache[cache_key] = {
             'timestamp': time.time(),
-            'data': [OHLCV(timestamp=datetime.now(), open=800, high=810, low=790, close=805, volume=5000)]
+            'data': [
+                OHLCV(timestamp=datetime.now() - timedelta(weeks=i), open=800, high=810, low=790, close=805, volume=5000)
+                for i in range(25, 0, -1)
+            ]
         }
 
         manager = MarketDataManager(yahoo_provider=provider)

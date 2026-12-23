@@ -185,7 +185,8 @@ def test_06_journal_review_requires_auth_and_returns_truthful_unavailable(monkey
     assert "timestamp" in body
     assert "data_source" in body or "provider" in body or "timestamp" in body
 
-    raw = str(body)
+    sanitized = {k: v for k, v in body.items() if k not in ("timestamp", "server_timestamp")}
+    raw = str(sanitized)
     for forbidden in ("A+", "Outstanding Execution", "Scanner Breakout", "1:2.4", "92", "LOW"):
         assert forbidden not in raw
 

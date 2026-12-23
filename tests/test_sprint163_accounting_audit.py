@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 import sqlite3
 from application.paper_trading_service import PaperTradingEngine
@@ -5,9 +7,17 @@ from application.paper_trading_service import PaperTradingEngine
 class TestSprint163AccountingAudit(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.service = PaperTradingEngine.get_instance()
+        cls._tmp_dir = tempfile.TemporaryDirectory(prefix="rahuul_s163_")
+        cls._orig_pte = PaperTradingEngine._instance
+        PaperTradingEngine._instance = None
+        cls.service = PaperTradingEngine(db_path=os.path.join(cls._tmp_dir.name, "paper.db"))
         cls.service.engine.max_open_positions = 100
         cls.service.engine.max_exposure_pct = 500.0
+
+    @classmethod
+    def tearDownClass(cls):
+        PaperTradingEngine._instance = cls._orig_pte
+        cls._tmp_dir.cleanup()
 
     def test_task1_accounting_identity_verification(self):
         """Verify Total Equity == Virtual Capital + Unrealized P&L and Total Equity == Starting + Realized + Unrealized."""

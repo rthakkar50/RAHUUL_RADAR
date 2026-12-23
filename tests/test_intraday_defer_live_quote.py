@@ -113,7 +113,7 @@ class TestIntradayDeferLiveQuote(unittest.TestCase):
         raw = [_make_scan_result("SYM_000.NS", SignalStrength.BUY)]
         res, mgr, pipe = self._run_scan(
             raw,
-            ie_side_effect=lambda **kw: {"status": "WAIT", "signal": "WAIT", "reason": "Weak Trend (Mixed HTF)"},
+            ie_side_effect=lambda **kw: {"status": "WAIT", "signal": "WAIT", "reason": "No clear setup"},
         )
         mgr.get_live_price.assert_not_called()
         mgr.get_live_quote.assert_not_called()

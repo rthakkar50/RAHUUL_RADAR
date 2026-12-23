@@ -72,17 +72,20 @@ def test_journal():
     assert restart_count == initial_count + 1
 
 def test_settings():
+    import tempfile
     print("\nTesting Settings Persistence...")
-    cm = ConfigManager()
-    cm.save_config({"capital": 999999})
-    
-    cm2 = ConfigManager()
-    val = cm2.load_config().get("capital")
-    print("Loaded capital after restart:", val)
-    assert val == 999999
-    
-    # Restore
-    cm2.save_config({"capital": 100000})
+    with tempfile.TemporaryDirectory(prefix="rahuul_s42_") as tmpdir:
+        cfg_file = os.path.join(tmpdir, "config.json")
+        cm = ConfigManager(filepath=cfg_file)
+        cm.save_config({"capital": 999999})
+
+        cm2 = ConfigManager(filepath=cfg_file)
+        val = cm2.load_config().get("capital")
+        print("Loaded capital after restart:", val)
+        assert val == 999999
+
+        # Restore
+        cm2.save_config({"capital": 100000})
 
 if __name__ == "__main__":
     test_scanner()

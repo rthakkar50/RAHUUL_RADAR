@@ -1,13 +1,61 @@
 import unittest
 import os
 import json
+from unittest.mock import MagicMock, patch
 from application.swing_scanner_service import SwingScannerService
 
 class TestSprint160ScannerAudit(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.service = SwingScannerService()
-        cls.scan_output = cls.service.execute_swing_scan()
+        manager = MagicMock()
+        manager.paytm = None
+        manager.yahoo = None
+        manager.connect.return_value = True
+        manager.pre_cache.return_value = True
+        manager.last_ohlcv_status = {}
+        cls.service = SwingScannerService(market_data_manager=manager)
+        universe = [
+            {"symbol": "RELIANCE.NS", "sector": "ENERGY", "mcap": "Large Cap"},
+            {"symbol": "TCS.NS", "sector": "IT", "mcap": "Large Cap"},
+        ]
+        raw_results = [
+            {"symbol": "RELIANCE.NS", "signal": "BUY", "confidence": 82.0, "price": 2500.0, "sector": "ENERGY"},
+            {"symbol": "TCS.NS", "signal": "SELL", "confidence": 78.0, "price": 3500.0, "sector": "IT"},
+        ]
+
+        def fake_scan_market(self_scanner, stock_list, mode="SWING", progress_callback=None):
+            self_scanner.last_scan_stats = {
+                "universe": len(stock_list),
+                "engine_success": len(raw_results),
+                "no_data": 0,
+                "errors": 0,
+            }
+            return raw_results
+
+        def fake_pipeline_run(**kwargs):
+            dec = kwargs["decision"]
+            return {
+                "status": "APPROVED",
+                "score": 85.0,
+                "calibrated_confidence": kwargs["confidence"],
+                "recommended_entry": 100.0,
+                "stop_loss": 95.0 if dec != "SELL" else 105.0,
+                "target_1": 110.0 if dec != "SELL" else 90.0,
+                "target_2": 115.0 if dec != "SELL" else 85.0,
+                "execution_status": "READY",
+                "execution_reason": "Valid",
+                "reasons": [],
+                "trend": {"score": 25.0},
+                "momentum": {"score": 20.0},
+                "sector_rotation": {"score": 60.0},
+                "volume": {"score": 60.0},
+                "risk": {"score": 60.0},
+            }
+
+        with patch("application.swing_scanner_service.get_nifty200_symbols", return_value=universe), \
+             patch.object(cls.service.pipeline, "run", side_effect=fake_pipeline_run), \
+             patch("scanner.scanner_engine.ScannerEngine.scan_market", new=fake_scan_market):
+            cls.scan_output = cls.service.execute_swing_scan(exchange="NSE")
 
     def test_task1_universe_audit_reconciliation(self):
         """Verify Universe Audit Totals reconcile perfectly."""

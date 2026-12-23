@@ -92,9 +92,14 @@ class TestPaytmProtectiveExitEndToEnd(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
 
+        from broker.broker_manager import BrokerManager
+        self._orig_active_broker = BrokerManager().active_broker
         # Real PaytmBroker with mocked lowest-level _data_provider lookup/quote
         self.broker = PaytmBroker()
         self.broker.is_connected = True
+        self.broker.expected_client_id = "TEST_CLIENT_001"
+        self.broker.client_id = "TEST_CLIENT_001"
+        BrokerManager().active_broker = self.broker
         self.broker._headers = {"x-jwt-token": "test-only-token", "Content-Type": "application/json"}
         from datetime import datetime, timezone, timedelta
         ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30))).isoformat()
@@ -124,6 +129,8 @@ class TestPaytmProtectiveExitEndToEnd(unittest.TestCase):
         self._poe_init_patch.start()
 
     def tearDown(self):
+        from broker.broker_manager import BrokerManager
+        BrokerManager().active_broker = self._orig_active_broker
         self._poe_init_patch.stop()
         LiveRiskEngine._instance = self._orig_re
         DailyRiskTracker._instance = self._orig_tr
@@ -134,7 +141,7 @@ class TestPaytmProtectiveExitEndToEnd(unittest.TestCase):
         self.tmp_dir.cleanup()
 
     def _seed_tracker_long(self, symbol: str, qty: int, product: str = "I"):
-        self.risk_engine.tracker.open_positions[symbol] = {
+        self.risk_engine.tracker._account_open_positions.setdefault("PAYTM:TEST_CLIENT_001", {})[symbol] = {
             "qty": qty,
             "entry_price": 2500.0,
             "stop_loss": 2450.0,

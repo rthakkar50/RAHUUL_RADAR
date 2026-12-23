@@ -1,5 +1,6 @@
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from market.market_data_manager import MarketDataManager
@@ -57,7 +58,7 @@ class TestStage13DPaytmWebSocketAndMapping(unittest.TestCase):
             def close(self):
                 pass
 
-        with patch("market.paytm_websocket.websocket.WebSocketApp", FakeApp):
+        with patch("market.paytm_websocket.websocket", SimpleNamespace(WebSocketApp=FakeApp)):
             ws_client._ws_run_loop()
 
         self.assertEqual(recorded_kwargs.get("ping_interval"), 10)

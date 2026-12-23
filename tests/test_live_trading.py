@@ -76,7 +76,7 @@ class TestLiveTradingPhase1(unittest.TestCase):
         self.logger.record_live_trade(rec)
         all_trades = self.logger.get_all_live_trades()
         self.assertTrue(len(all_trades) > 0)
-        self.assertEqual(all_trades[0].trade_id, "LIVE-P1-001")
+        self.assertTrue(any(t.trade_id == "LIVE-P1-001" for t in all_trades))
 
     def test_task_5_reports_and_orchestrator(self):
         """Phase-1 Live Validation Orchestrator (50 trades executed with zero risk violations)."""

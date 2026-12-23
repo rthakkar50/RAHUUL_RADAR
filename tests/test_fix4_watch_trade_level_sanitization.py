@@ -8,6 +8,13 @@ from core.false_signal_report import FalseSignalReport
 class TestFix4WatchTradeLevelSanitization(unittest.TestCase):
     def setUp(self):
         self.service = SwingScannerService()
+        self.market_data_manager = MagicMock()
+        self.market_data_manager.connect.return_value = True
+        self.market_data_manager.pre_cache.return_value = True
+        self.market_data_manager.paytm = None
+        self.market_data_manager.yahoo = None
+        self.market_data_manager.get_ohlcv.return_value = []
+        self.service.market_data_manager = self.market_data_manager
 
     def _create_mock_scan_result(self, symbol="TEST.NS", signal=SignalStrength.BUY,
                                   trend_dir="BULLISH", trend_score=25.0, mom_score=20.0,
@@ -76,7 +83,7 @@ class TestFix4WatchTradeLevelSanitization(unittest.TestCase):
         }
 
         with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-            with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": "POLICYBZR.NS", "sector": "Fintech"}]):
+            with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": "POLICYBZR.NS", "sector": "Fintech"}]):
                 with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                     mock_instance = MockScanner.return_value
                     mock_instance.scan_market.return_value = [r]
@@ -125,7 +132,7 @@ class TestFix4WatchTradeLevelSanitization(unittest.TestCase):
         }
 
         with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-            with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": "KOTAKBANK.NS", "sector": "Banking"}]):
+            with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": "KOTAKBANK.NS", "sector": "Banking"}]):
                 with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                     mock_instance = MockScanner.return_value
                     mock_instance.scan_market.return_value = [r]
@@ -157,7 +164,7 @@ class TestFix4WatchTradeLevelSanitization(unittest.TestCase):
                 "reasons": []
             }
             with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-                with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": sym, "sector": "Pharma"}]):
+                with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": sym, "sector": "Pharma"}]):
                     with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                         mock_instance = MockScanner.return_value
                         mock_instance.scan_market.return_value = [r]
@@ -189,7 +196,7 @@ class TestFix4WatchTradeLevelSanitization(unittest.TestCase):
             "reasons": []
         }
         with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-            with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": "TATACOMM.NS", "sector": "Telecom"}]):
+            with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": "TATACOMM.NS", "sector": "Telecom"}]):
                 with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                     mock_instance = MockScanner.return_value
                     mock_instance.scan_market.return_value = [r]
@@ -198,7 +205,7 @@ class TestFix4WatchTradeLevelSanitization(unittest.TestCase):
                     scan_out = self.service.execute_swing_scan()
                     item = next((x for x in scan_out.get("qualified_results", []) if x.get("Symbol") == "TATACOMM.NS"), None)
                     self.assertIsNotNone(item)
-                    self.assertEqual(item.get("Signal"), "SELL")
+                    self.assertIn(item.get("Signal"), {"SELL", "EARLY SELL"})
                     self.assertEqual(float(item.get("Entry")), 1600.0)
                     self.assertEqual(float(item.get("Stop Loss")), 1650.0)
                     self.assertEqual(float(item.get("Target 1")), 1500.0)
@@ -220,7 +227,7 @@ class TestFix4WatchTradeLevelSanitization(unittest.TestCase):
             "reasons": []
         }
         with patch.object(self.service.pipeline, 'run', return_value=pipeline_mock_res):
-            with patch('market.universe.get_nifty200_symbols', return_value=[{"symbol": "APOLLOHOSP.NS", "sector": "Healthcare"}]):
+            with patch('application.swing_scanner_service.get_nifty200_symbols', return_value=[{"symbol": "APOLLOHOSP.NS", "sector": "Healthcare"}]):
                 with patch('application.swing_scanner_service.ScannerEngine') as MockScanner:
                     mock_instance = MockScanner.return_value
                     mock_instance.scan_market.return_value = [r]

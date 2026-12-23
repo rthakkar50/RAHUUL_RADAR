@@ -588,11 +588,18 @@ class TestStep199SecurityRemediation(unittest.TestCase):
             "client": ("127.0.0.1", 12345),
             "server": ("testserver", 80),
         }
+        done = asyncio.Event()
+        sent = False
         status_code = 500
         body_chunks = []
 
         async def receive():
-            return {"type": "http.request", "body": b"", "more_body": False}
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await done.wait()
+            return {"type": "http.disconnect"}
 
         async def send(msg):
             nonlocal status_code
@@ -600,8 +607,13 @@ class TestStep199SecurityRemediation(unittest.TestCase):
                 status_code = msg["status"]
             elif msg["type"] == "http.response.body":
                 body_chunks.append(msg.get("body", b""))
+                if not msg.get("more_body", False):
+                    done.set()
 
-        await app(scope, receive, send)
+        try:
+            await app(scope, receive, send)
+        finally:
+            done.set()
         return status_code, b"".join(body_chunks).decode("utf-8")
 
     def test_public_endpoints_accessible_without_auth(self):

@@ -1,0 +1,43 @@
+name: Approved VPS Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: Exact 40-character commit SHA already approved for deployment from origin/dev
+        required: true
+        type: string
+
+jobs:
+  deploy-to-vps:
+    name: Deploy Approved Commit to VPS
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate deployment ref and approved SHA
+        env:
+          APPROVED_SHA: ${{ inputs.approved_sha }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/dev" ]]; then
+            echo "Run this workflow from the dev branch." >&2
+            exit 1
+          fi
+          if [[ ! "$APPROVED_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "approved_sha must be exactly 40 hexadecimal characters." >&2
+            exit 1
+          fi
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Execute Approved Remote Deployment & Health Verification
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          APPROVED_SHA: ${{ inputs.approved_sha }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          envs: APPROVED_SHA
+          script: |
+            cd /opt/rahuul_radar
+            bash scripts/deploy_approved.sh "$APPROVED_SHA"

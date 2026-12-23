@@ -28,10 +28,17 @@ def _asgi_get(path: str, headers=None):
         "client": ("127.0.0.1", 12345),
         "server": ("testserver", 80),
     }
+    done = asyncio.Event()
+    sent = False
     status_code = 500
     chunks = []
 
     async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await done.wait()
         return {"type": "http.disconnect"}
 
     async def send(msg):
@@ -40,8 +47,16 @@ def _asgi_get(path: str, headers=None):
             status_code = msg["status"]
         elif msg["type"] == "http.response.body":
             chunks.append(msg.get("body", b""))
+            if not msg.get("more_body", False):
+                done.set()
 
-    asyncio.run(api_main.app(scope, receive, send))
+    async def _run():
+        try:
+            await api_main.app(scope, receive, send)
+        finally:
+            done.set()
+
+    asyncio.run(_run())
     return status_code, b"".join(chunks).decode("utf-8")
 
 

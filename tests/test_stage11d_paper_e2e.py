@@ -46,6 +46,7 @@ class _ASGIClient:
             "server": ("testserver", 80),
         }
 
+        done = asyncio.Event()
         sent = False
         status_code = 500
         chunks = []
@@ -55,6 +56,7 @@ class _ASGIClient:
             if not sent:
                 sent = True
                 return {"type": "http.request", "body": raw_body, "more_body": False}
+            await done.wait()
             return {"type": "http.disconnect"}
 
         async def send(message):
@@ -63,6 +65,17 @@ class _ASGIClient:
                 status_code = message["status"]
             elif message["type"] == "http.response.body":
                 chunks.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    done.set()
+
+        async def _run():
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                done.set()
+
+        asyncio.run(_run())
+        return _ASGIResponse(status_code=status_code, body=b"".join(chunks))
 
         asyncio.run(self.app(scope, receive, send))
         return _ASGIResponse(status_code, b"".join(chunks))

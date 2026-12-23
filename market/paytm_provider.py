@@ -167,6 +167,7 @@ class PaytmMoneyProvider(MarketDataProvider):
                 self._ws_disconnect_pending = False
                 self._ws_generation += 1
                 self._connected = True
+                self._use_fallback_only = False
             try:
                 self.fallback.connect()
             except Exception as e:
@@ -187,6 +188,7 @@ class PaytmMoneyProvider(MarketDataProvider):
                 self._ws_disconnect_pending = False
                 self._ws_generation += 1
                 self._connected = True
+                self._use_fallback_only = False
             try:
                 self.fallback.connect()
             except Exception as e:
@@ -196,6 +198,9 @@ class PaytmMoneyProvider(MarketDataProvider):
                 self.ws_cache.connect()
             return True
             
+        with self._meta_lock:
+            self._connected = False
+            self._use_fallback_only = True
         return False
 
     def _refresh_token(self):
