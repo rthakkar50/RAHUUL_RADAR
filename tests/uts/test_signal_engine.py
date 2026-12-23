@@ -192,8 +192,15 @@ class TestUTSSignalEngine(unittest.TestCase):
             self.evaluate(entry_timeframe="")
 
     def test_invalid_price_tolerance_is_rejected(self):
-        with self.assertRaises(ValueError):
-            SignalEngineConfig(price_tolerance=-0.01)
+        for value in (-0.01, float("nan"), "0.1", True):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    SignalEngineConfig(price_tolerance=value)
+
+    def test_non_positive_signal_close_is_rejected(self):
+        result = self.evaluate(structure=structure(close=0.0))
+        self.assertEqual(result.status, "INCOMPLETE")
+        self.assertEqual(result.decision, "NO_TRADE")
 
 
 if __name__ == "__main__":
