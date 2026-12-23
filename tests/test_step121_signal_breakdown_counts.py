@@ -41,8 +41,12 @@ class TestStep121SignalBreakdownCounts(unittest.TestCase):
         self.original_running = api_module._ORCHESTRATION_IS_RUNNING
 
     def tearDown(self):
-        api_module._SCANNER_CACHE = self.original_scanner_cache
-        api_module._INTRADAY_CACHE = self.original_intraday_cache
+        with api_module._CACHE_LOCK:
+            api_module._SCANNER_CACHE.clear()
+            api_module._SCANNER_CACHE.update(self.original_scanner_cache)
+        with api_module._INTRADAY_LOCK:
+            api_module._INTRADAY_CACHE.clear()
+            api_module._INTRADAY_CACHE.update(self.original_intraday_cache)
         api_module._ORCHESTRATION_IS_RUNNING = self.original_running
 
     def _create_six_signal_sample(self):

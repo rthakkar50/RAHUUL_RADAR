@@ -606,8 +606,9 @@ class TestStep189TradingApiAuth(unittest.TestCase):
         res_root = asyncio.run(v1_root())
         self.assertEqual(res_root["status"], "online")
 
-        # Scanner endpoint
-        res_scan = asyncio.run(run_swing_scanner())
+        # Scanner endpoint (avoid spawning unmocked 200-symbol background scan thread)
+        with patch("api.main._run_background_scan"):
+            res_scan = asyncio.run(run_swing_scanner())
         self.assertIn("status", res_scan)
 
         # Brokers list endpoint

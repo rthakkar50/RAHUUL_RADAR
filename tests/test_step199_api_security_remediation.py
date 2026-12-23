@@ -632,9 +632,11 @@ class TestStep199SecurityRemediation(unittest.TestCase):
             "/api/v1/replay/data", "/api/v1/replay/statistics"
         ]
 
-        for p in public_paths:
-            status, _ = asyncio.run(self._call_asgi_get(p))
-            self.assertNotIn(status, (401, 403), f"Public endpoint {p} was unexpectedly rejected with HTTP {status}")
+        with patch("api.main._run_background_scan"), \
+             patch("api.main._run_background_intraday_scan"):
+            for p in public_paths:
+                status, _ = asyncio.run(self._call_asgi_get(p))
+                self.assertNotIn(status, (401, 403), f"Public endpoint {p} was unexpectedly rejected with HTTP {status}")
 
     def test_telemetry_requires_trading_key_auth(self):
         """Stage-13L: GET /api/v1/telemetry requires valid trading key auth."""
