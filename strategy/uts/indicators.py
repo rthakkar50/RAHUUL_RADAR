@@ -208,14 +208,15 @@ def calculate_indicator_snapshot(
     adx_period: int = 14,
 ) -> Dict[str, Optional[float]]:
     """Return latest values; insufficient history is represented by None."""
-    rows = _ohlcv(candles)
+    source = list(candles)
+    rows = _ohlcv(source)
     closes = [row[3] for row in rows]
     output: Dict[str, Optional[float]] = {
         "close": closes[-1] if closes else None,
-        "atr": atr(rows, atr_period)[-1] if rows else None,
+        "atr": atr(source, atr_period)[-1] if rows else None,
         "rsi": rsi(closes, rsi_period)[-1] if rows else None,
-        "adx": adx(rows, adx_period)[-1] if rows else None,
-        "vwap": session_vwap(rows)[-1] if rows else None,
+        "adx": adx(source, adx_period)[-1] if rows else None,
+        "vwap": session_vwap(source)[-1] if rows else None,
     }
     for period in ema_periods:
         output[f"ema_{period}"] = ema(closes, period)[-1] if rows else None
