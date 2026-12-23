@@ -15,10 +15,10 @@ from strategy.uts.trend_engine import TrendResult
 STAMP = datetime(2026, 3, 3, 10, 15)
 
 
-def trend(atr_value=2.0, timestamp=STAMP):
+def trend(atr_value=2.0, timestamp=STAMP, direction="BULLISH"):
     return TrendResult(
         status="READY",
-        direction="BULLISH",
+        direction=direction,
         close=105.0,
         ema_fast=104.0,
         ema_mid=103.0,
@@ -31,12 +31,12 @@ def trend(atr_value=2.0, timestamp=STAMP):
     )
 
 
-def alignment(atr_value=2.0, timestamp=STAMP):
-    evaluation = TimeframeEvaluation(timeframe="5m", trend=trend(atr_value, timestamp))
+def alignment(atr_value=2.0, timestamp=STAMP, direction="BULLISH"):
+    evaluation = TimeframeEvaluation(timeframe="5m", trend=trend(atr_value, timestamp, direction))
     return TimeframeAlignmentResult(
         status="READY",
-        alignment="BULLISH",
-        direction="BULLISH",
+        alignment=direction,
+        direction=direction,
         required_timeframes=("1h", "15m", "5m"),
         evaluations=(evaluation,),
         missing_timeframes=(),
@@ -127,7 +127,7 @@ class TestUTSTradePlanEngine(unittest.TestCase):
     def test_valid_sell_trade_plan(self):
         result = self.engine.evaluate(
             signal=signal("SELL"),
-            timeframe_alignment=alignment(),
+            timeframe_alignment=alignment(direction="BEARISH"),
             structure=structure("SELL"),
         )
         self.assertEqual(result.status, "READY")
@@ -147,6 +147,36 @@ class TestUTSTradePlanEngine(unittest.TestCase):
         self.assertEqual(result.status, "NO_TRADE")
         self.assertEqual(result.decision, "NO_TRADE")
         self.assertIsNone(result.stop_loss)
+
+    def test_timeframe_direction_mismatch_blocks_plan(self):
+        result = self.engine.evaluate(
+            signal=signal("SELL"),
+            timeframe_alignment=alignment(direction="BULLISH"),
+            structure=structure("SELL"),
+        )
+        self.assertEqual(result.status, "NO_TRADE")
+        self.assertEqual(result.decision, "NO_TRADE")
+
+    def test_entry_trend_direction_mismatch_blocks_plan(self):
+        wrong_trend = TimeframeEvaluation(
+            timeframe="5m",
+            trend=trend(direction="BEARISH"),
+        )
+        wrong_alignment = TimeframeAlignmentResult(
+            status="READY",
+            alignment="BULLISH",
+            direction="BULLISH",
+            required_timeframes=("1h", "15m", "5m"),
+            evaluations=(wrong_trend,),
+            missing_timeframes=(),
+            reasons=("fixture",),
+        )
+        result = self.engine.evaluate(
+            signal=signal("BUY"),
+            timeframe_alignment=wrong_alignment,
+            structure=structure(),
+        )
+        self.assertEqual(result.status, "INCOMPLETE")
 
     def test_incomplete_timeframe_data_blocks_plan(self):
         incomplete = SimpleNamespace(status="INCOMPLETE", evaluations=())
@@ -205,7 +235,7 @@ class TestUTSTradePlanEngine(unittest.TestCase):
     def test_sell_requires_swing_high_above_entry(self):
         result = self.engine.evaluate(
             signal=signal("SELL"),
-            timeframe_alignment=alignment(),
+            timeframe_alignment=alignment(direction="BEARISH"),
             structure=structure("SELL", swing_high=104.0),
         )
         self.assertEqual(result.status, "INCOMPLETE")
