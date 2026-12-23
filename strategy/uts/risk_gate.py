@@ -155,12 +155,35 @@ class UTSRiskGate:
                 "Trade plan or UTS sizing contains invalid numeric values.",
                 product=normalized_product,
             )
+        try:
+            sizing_entry = float(sizing.entry)
+            sizing_stop_loss = float(sizing.stop_loss)
+            equity_value = float(sizing.equity_value)
+            risk_pct = float(sizing.risk_pct)
+            sizing_estimated_risk = float(sizing.estimated_risk)
+        except (TypeError, ValueError, OverflowError):
+            return self._blocked(
+                plan, sizing, "REJECTED",
+                "Position sizing metadata contains invalid numeric values.",
+                product=normalized_product,
+            )
+
         if (
-            not all(isfinite(value) for value in (entry, stop_loss, risk_per_unit, risk_budget))
+            not all(isfinite(value) for value in (
+                entry, stop_loss, risk_per_unit, risk_budget,
+                sizing_entry, sizing_stop_loss, equity_value, risk_pct,
+                sizing_estimated_risk,
+            ))
             or entry <= 0
             or stop_loss <= 0
             or risk_per_unit <= 0
             or risk_budget <= 0
+            or equity_value <= 0
+            or risk_pct <= 0
+            or risk_pct > 0.50
+            or sizing_entry <= 0
+            or sizing_stop_loss <= 0
+            or sizing_estimated_risk <= 0
         ):
             return self._blocked(
                 plan, sizing, "REJECTED",
@@ -168,7 +191,40 @@ class UTSRiskGate:
                 product=normalized_product,
             )
 
+        if abs(sizing_entry - entry) > 1e-8 or abs(sizing_stop_loss - stop_loss) > 1e-8:
+            return self._blocked(
+                plan, sizing, "REJECTED",
+                "Position sizing Entry/Stop Loss do not match the approved trade plan.",
+                product=normalized_product,
+            )
+        if plan.decision == "BUY" and stop_loss >= entry:
+            return self._blocked(
+                plan, sizing, "REJECTED",
+                "BUY risk gate requires Stop Loss below Entry.",
+                product=normalized_product,
+            )
+        if plan.decision == "SELL" and stop_loss <= entry:
+            return self._blocked(
+                plan, sizing, "REJECTED",
+                "SELL risk gate requires Stop Loss above Entry.",
+                product=normalized_product,
+            )
+
+        expected_risk_budget = equity_value * risk_pct / 100.0
+        if abs(expected_risk_budget - risk_budget) > max(0.01, expected_risk_budget * 1e-8):
+            return self._blocked(
+                plan, sizing, "REJECTED",
+                "Position sizing risk budget does not match verified equity and risk percentage.",
+                product=normalized_product,
+            )
+
         requested_risk = risk_per_unit * sizing.quantity
+        if abs(requested_risk - sizing_estimated_risk) > max(0.01, requested_risk * 1e-8):
+            return self._blocked(
+                plan, sizing, "REJECTED",
+                "Position sizing estimated risk does not match risk per unit and quantity.",
+                product=normalized_product,
+            )
         if requested_risk > risk_budget + 1e-8:
             return self._blocked(
                 plan, sizing, "REJECTED",
@@ -198,7 +254,8 @@ class UTSRiskGate:
                 product=normalized_product,
             )
 
-        risk_check_decision = str(getattr(risk_result, "decision", "UNKNOWN"))
+        raw_decision = getattr(risk_result, "decision", "UNKNOWN")
+        risk_check_decision = str(getattr(raw_decision, "value", raw_decision))
         reasons = tuple(getattr(risk_result, "reasons", ()) or ())
         warnings = tuple(getattr(risk_result, "warnings", ()) or ())
         if not bool(getattr(risk_result, "is_approved", False)):
