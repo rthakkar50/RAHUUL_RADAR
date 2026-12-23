@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from strategy.uts.market_data_adapter import UTSMarketDataResult, UTSMarketDataRequest
 from strategy.uts.market_workflow import UTSMarketWorkflow
+from strategy.uts.trade_readiness import TradeReadinessResult
 
 
 NOW = datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc)
@@ -59,11 +60,13 @@ def readiness_result(
         execution_eligible=gate_execution_eligible,
         approved_quantity=approved_quantity,
     )
-    return SimpleNamespace(
+    return TradeReadinessResult(
         status=status,
         decision=decision,
         symbol=symbol,
         entry_timeframe=entry_timeframe,
+        signal_id="UTS-SIG-1",
+        strategy_result=None,
         trade_plan=plan,
         position_sizing=sizing,
         risk_gate=gate,
