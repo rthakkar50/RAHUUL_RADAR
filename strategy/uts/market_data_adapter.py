@@ -207,6 +207,10 @@ class UTSMarketDataAdapter:
 
         provenance = self._extract_provenance(raw)
         provider = str(provenance.get("provider", "UNKNOWN"))
+        raw_candles = self._extract_candles(raw)
+        if not raw_candles:
+            return [], provenance, f"{timeframe}: provider returned no OHLCV candles."
+
         declared_type = str(provenance.get("candle_timestamp_type") or "").strip().lower() or None
         timestamp_type = request.timestamp_type or declared_type
         if request.timestamp_type and declared_type and request.timestamp_type != declared_type:
@@ -217,10 +221,6 @@ class UTSMarketDataAdapter:
             return [], provenance, (
                 f"{timeframe}: candle timestamp semantics are unknown; open or close must be explicitly verified."
             )
-
-        raw_candles = self._extract_candles(raw)
-        if not raw_candles:
-            return [], provenance, f"{timeframe}: provider returned no OHLCV candles."
 
         normalized = []
         previous_timestamp = None
