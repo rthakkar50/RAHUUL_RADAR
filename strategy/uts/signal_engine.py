@@ -27,7 +27,12 @@ class SignalEngineConfig:
     price_tolerance: float = 0.0
 
     def __post_init__(self) -> None:
-        if not isfinite(float(self.price_tolerance)) or self.price_tolerance < 0:
+        if (
+            isinstance(self.price_tolerance, bool)
+            or not isinstance(self.price_tolerance, (int, float))
+            or not isfinite(float(self.price_tolerance))
+            or self.price_tolerance < 0
+        ):
             raise ValueError("price_tolerance must be a finite non-negative number.")
 
 
@@ -250,15 +255,28 @@ class SignalEngine:
                 liquidity_sweep, structure_event,
                 "Signal candle close is missing.",
             )
-        price_difference = abs(float(liquidity.close) - float(structure.close))
-        if not isfinite(price_difference) or price_difference > self.config.price_tolerance:
+        liquidity_close = float(liquidity.close)
+        structure_close = float(structure.close)
+        if (
+            not isfinite(liquidity_close)
+            or not isfinite(structure_close)
+            or liquidity_close <= 0
+            or structure_close <= 0
+        ):
+            return self._incomplete_result(
+                normalized_symbol, normalized_timeframe, trend_alignment,
+                liquidity_sweep, structure_event,
+                "Signal candle close must be a finite positive price.",
+            )
+        price_difference = abs(liquidity_close - structure_close)
+        if price_difference > self.config.price_tolerance:
             return self._incomplete_result(
                 normalized_symbol, normalized_timeframe, trend_alignment,
                 liquidity_sweep, structure_event,
                 "Liquidity and structure close prices do not match within configured tolerance.",
             )
 
-        entry_price = float(structure.close)
+        entry_price = structure_close
         timestamp_key = (
             structure.last_bar_timestamp.isoformat()
             if hasattr(structure.last_bar_timestamp, "isoformat")
