@@ -288,6 +288,23 @@ class UTSMarketProfileRegistry:
         return profile
 
     @classmethod
+    def allowed_providers_by_timeframe(
+        cls,
+        *,
+        market_id: str,
+        trading_style: str,
+    ) -> Mapping[str, Tuple[str, ...]]:
+        """Return the exact provider allow-list shape accepted by market readiness."""
+        market = cls.get_market_profile(market_id)
+        timeframe = cls.get_timeframe_profile(trading_style)
+        if not market.signal_analysis_supported or not market.data_providers:
+            raise ValueError(f"Market {market.market_id} has no supported signal-data provider.")
+        return {
+            interval: tuple(market.data_providers)
+            for interval in timeframe.required_timeframes
+        }
+
+    @classmethod
     def build_timeframe_requests(
         cls,
         *,

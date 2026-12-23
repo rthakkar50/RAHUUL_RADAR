@@ -75,6 +75,32 @@ class TestUTSMarketProfileRegistry(unittest.TestCase):
         self.assertEqual(scalp.min_candles, 200)
         self.assertEqual(intraday.min_candles, 200)
 
+    def test_provider_allowlist_matches_market_readiness_contract(self):
+        nse = UTSMarketProfileRegistry.allowed_providers_by_timeframe(
+            market_id="NSE_CASH",
+            trading_style="INTRADAY",
+        )
+        self.assertEqual(set(nse), {"1h", "15m", "5m"})
+        self.assertTrue(all(set(values) == {"PaytmMoney", "AngelOne"} for values in nse.values()))
+
+        mcx = UTSMarketProfileRegistry.allowed_providers_by_timeframe(
+            market_id="MCX_COMMODITY",
+            trading_style="SCALPING",
+        )
+        self.assertTrue(all(values == ("AngelOne",) for values in mcx.values()))
+
+        bse = UTSMarketProfileRegistry.allowed_providers_by_timeframe(
+            market_id="BSE_CASH",
+            trading_style="INTRADAY",
+        )
+        self.assertTrue(all(values == ("YahooFinance",) for values in bse.values()))
+
+        with self.assertRaises(ValueError):
+            UTSMarketProfileRegistry.allowed_providers_by_timeframe(
+                market_id="FOREX_SPOT_CFD",
+                trading_style="SCALPING",
+            )
+
     def test_paytm_windows_respect_current_five_day_provider_cap(self):
         requests = UTSMarketProfileRegistry.build_timeframe_requests(
             market_id="NSE_CASH",
