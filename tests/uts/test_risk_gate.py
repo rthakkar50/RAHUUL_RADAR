@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 
 from core.live_risk_engine import RiskCheckResult, RiskDecision, SizingMethod
 from strategy.uts.position_sizing_engine import PositionSizingResult
@@ -255,6 +256,72 @@ class TestUTSRiskGate(unittest.TestCase):
         self.assertEqual(result.status, "REJECTED")
         self.assertFalse(result.risk_approved)
         self.assertFalse(result.execution_eligible)
+
+
+    def test_risk_percentage_above_half_percent_is_rejected(self):
+        live = StubLiveRiskEngine()
+        result = UTSRiskGate(live).evaluate(
+            plan=plan(),
+            sizing=replace(sizing(), risk_pct=0.51, risk_budget=510.0, estimated_risk=500.0),
+            expected_account_id="PAYTM:ACC123",
+            product="I",
+        )
+        self.assertEqual(result.status, "REJECTED")
+        self.assertIsNone(live.request)
+
+    def test_sizing_entry_must_match_trade_plan(self):
+        live = StubLiveRiskEngine()
+        result = UTSRiskGate(live).evaluate(
+            plan=plan(),
+            sizing=replace(sizing(), entry=101.0),
+            expected_account_id="PAYTM:ACC123",
+            product="I",
+        )
+        self.assertEqual(result.status, "REJECTED")
+        self.assertIsNone(live.request)
+
+    def test_sizing_stop_must_match_trade_plan(self):
+        live = StubLiveRiskEngine()
+        result = UTSRiskGate(live).evaluate(
+            plan=plan(),
+            sizing=replace(sizing(), stop_loss=94.0),
+            expected_account_id="PAYTM:ACC123",
+            product="I",
+        )
+        self.assertEqual(result.status, "REJECTED")
+        self.assertIsNone(live.request)
+
+    def test_risk_budget_must_match_equity_and_risk_percentage(self):
+        live = StubLiveRiskEngine()
+        result = UTSRiskGate(live).evaluate(
+            plan=plan(),
+            sizing=replace(sizing(), risk_budget=450.0, unused_risk_budget=-50.0),
+            expected_account_id="PAYTM:ACC123",
+            product="I",
+        )
+        self.assertEqual(result.status, "REJECTED")
+        self.assertIsNone(live.request)
+
+    def test_estimated_risk_must_match_quantity_and_risk_per_unit(self):
+        live = StubLiveRiskEngine()
+        result = UTSRiskGate(live).evaluate(
+            plan=plan(),
+            sizing=replace(sizing(), estimated_risk=450.0),
+            expected_account_id="PAYTM:ACC123",
+            product="I",
+        )
+        self.assertEqual(result.status, "REJECTED")
+        self.assertIsNone(live.request)
+
+    def test_risk_decision_enum_is_returned_as_plain_value(self):
+        live = StubLiveRiskEngine()
+        result = UTSRiskGate(live).evaluate(
+            plan=plan(),
+            sizing=sizing(),
+            expected_account_id="PAYTM:ACC123",
+            product="I",
+        )
+        self.assertEqual(result.risk_check_decision, "APPROVED")
 
     def test_invalid_engine_is_rejected_at_construction(self):
         with self.assertRaises(ValueError):
