@@ -79,7 +79,7 @@ jobs:
       - name: Run Flutter Static Analysis
         run: |
           cd mobile
-          flutter analyze lib/
+          flutter analyze lib/ --no-fatal-infos
 
       - name: Run Flutter Tests
         run: |

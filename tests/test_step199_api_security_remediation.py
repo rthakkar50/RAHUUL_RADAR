@@ -4,6 +4,7 @@ import json
 import asyncio
 import subprocess
 import unittest
+from pathlib import Path
 from collections import Counter
 from unittest.mock import patch, MagicMock
 
@@ -38,15 +39,16 @@ class TestSwaggerAndCorsSubprocess(unittest.TestCase):
     """
 
     def _run_isolated_script(self, code: str, custom_env: dict) -> str:
+        repo_root = Path(__file__).resolve().parents[1]
         env = os.environ.copy()
         env.update(custom_env)
-        env["PYTHONPATH"] = "/Users/pr/RAHUUL_RADAR"
+        env["PYTHONPATH"] = str(repo_root)
         res = subprocess.run(
-            ["/Users/pr/RAHUUL_RADAR/.venv/bin/python", "-c", code],
+            [sys.executable, "-c", code],
             env=env,
             capture_output=True,
             text=True,
-            cwd="/Users/pr/RAHUUL_RADAR"
+            cwd=repo_root,
         )
         if res.returncode != 0:
             raise RuntimeError(f"Subprocess failed with code {res.returncode}:\nSTDERR: {res.stderr}\nSTDOUT: {res.stdout}")

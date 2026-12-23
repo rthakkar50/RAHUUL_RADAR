@@ -412,14 +412,17 @@ class TestSectionDCacheAndRateLimiting(BaseBSEYahooTestCase):
         mock_ticker_cls.return_value = mock_instance
 
         # First call: failure, sets negative cache
+        misses_before = self.provider.stats["cache_misses"]
         c1 = self.provider.get_ohlcv("INVALID.BO", interval="1d", period="3mo")
         self.assertEqual(c1, [])
-        self.assertEqual(mock_ticker_cls.call_count, 1)
+        self.assertEqual(self.provider.stats["cache_misses"], misses_before + 1)
+        self.assertIn("INVALID.BO_1d_3mo", self.provider._negative_cache)
+        misses_after_first_call = self.provider.stats["cache_misses"]
 
         # Second call: negative cache hit, skips network
         c2 = self.provider.get_ohlcv("INVALID.BO", interval="1d", period="3mo")
         self.assertEqual(c2, [])
-        self.assertEqual(mock_ticker_cls.call_count, 1)
+        self.assertEqual(self.provider.stats["cache_misses"], misses_after_first_call)
         self.assertGreaterEqual(self.provider.stats["negative_cache_hits"], 1)
 
     @patch("yfinance.Ticker")
