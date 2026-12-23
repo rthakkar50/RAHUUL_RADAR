@@ -50,7 +50,7 @@ class TestUTSIndicators(unittest.TestCase):
         self.assertIsNotNone(result[9])
         self.assertTrue(all(0 <= value <= 100 for value in result if value is not None))
 
-    def test_session_vwap_resets_on_new_date(self):
+    def test_volume_sma_warmup_and_average(self):\n        rows = candles(25)\n        result = volume_sma(rows, 20)\n        self.assertTrue(all(value is None for value in result[:19]))\n        self.assertAlmostEqual(result[19], sum(row["volume"] for row in rows[:20]) / 20)\n\n    def test_session_vwap_resets_on_new_date(self):
         rows = candles(2)
         rows[0]["timestamp"] = datetime(2026, 1, 5, 15, 25)
         rows[1]["timestamp"] = datetime(2026, 1, 6, 9, 15)
@@ -66,7 +66,7 @@ class TestUTSIndicators(unittest.TestCase):
         self.assertIsNotNone(result["atr"])
         self.assertIsNotNone(result["rsi"])
         self.assertIsNotNone(result["adx"])
-        self.assertIsNotNone(result["vwap"])
+        self.assertIsNotNone(result["vwap"])\n        self.assertIsNotNone(result["volume_sma_20"])
 
     def test_insufficient_history_is_explicit(self):
         result = calculate_indicator_snapshot(candles(8))
