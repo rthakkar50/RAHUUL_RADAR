@@ -139,6 +139,11 @@ class PositionSizingEngine:
                 plan, "INCOMPLETE",
                 "A verified broker equity snapshot is required for position sizing.",
             )
+        if not isinstance(equity_snapshot, VerifiedEquitySnapshot):
+            return self._blocked(
+                plan, "REJECTED",
+                "Equity snapshot must be a VerifiedEquitySnapshot instance.",
+            )
         if equity_snapshot.source != "CERTIFIED_BROKER_EQUITY":
             return self._blocked(
                 plan, "REJECTED",
