@@ -216,8 +216,25 @@ def calculate_indicator_snapshot(
         "atr": atr(source, atr_period)[-1] if rows else None,
         "rsi": rsi(closes, rsi_period)[-1] if rows else None,
         "adx": adx(source, adx_period)[-1] if rows else None,
-        "vwap": session_vwap(source)[-1] if rows else None,
+        "vwap": session_vwap(source)[-1] if rows else None,\n        "volume_sma_20": volume_sma(source, 20)[-1] if rows else None,
     }
     for period in ema_periods:
         output[f"ema_{period}"] = ema(closes, period)[-1] if rows else None
     return output
+
+
+
+def volume_sma(candles: Iterable[Any], period: int = 20) -> List[Optional[float]]:
+    """Simple moving average of candle volume, aligned to the input candles."""
+    period = _period(period)
+    rows = _ohlcv(candles)
+    volumes = [row[4] for row in rows]
+    result: List[Optional[float]] = [None] * len(volumes)
+    running = 0.0
+    for index, volume in enumerate(volumes):
+        running += volume
+        if index >= period:
+            running -= volumes[index - period]
+        if index >= period - 1:
+            result[index] = running / period
+    return result
