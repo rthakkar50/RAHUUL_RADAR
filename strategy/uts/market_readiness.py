@@ -1,9 +1,13 @@
 """
-UTS Market Readiness — bind closed-candle MarketDataManager data to final readiness.
+UTS Market Readiness — validated MarketDataManager data to risk readiness.
 
 The service composes the read-only UTSMarketDataAdapter with the existing
-TradeReadinessEngine. It validates per-timeframe provider provenance and blocks
-unexpected provider fallback by default. It never dispatches or reserves orders.
+TradeReadinessEngine. Provider provenance, closed-candle counts, verified
+timestamp semantics, trade-plan geometry, sizing, and LiveRiskEngine approval
+are checked before reporting APPROVED.
+
+This is a non-executing readiness gate. It never submits, reserves, modifies,
+or cancels broker orders.
 """
 from __future__ import annotations
 
@@ -14,10 +18,12 @@ from typing import Any, Optional, Tuple
 
 from strategy.uts.market_data_adapter import (
     UTSMarketDataAdapter,
-    UTSMarketDataRequest,
     UTSMarketDataResult,
 )
-from strategy.uts.trade_readiness import TradeReadinessResult
+from strategy.uts.position_sizing_engine import PositionSizingResult
+from strategy.uts.risk_gate import UTSRiskGateResult
+from strategy.uts.trade_plan_engine import TradePlanResult
+from strategy.uts.trade_readiness import TradeReadinessEngine, TradeReadinessResult
 
 
 @dataclass(frozen=True)
@@ -36,13 +42,13 @@ class UTSMarketReadinessResult:
 
 
 class UTSMarketReadinessEngine:
-    """Run data validation, provenance policy, strategy, sizing, and risk gate."""
+    """Run closed-candle validation, strategy, 0.50% sizing, and risk approval."""
 
     def __init__(
         self,
         *,
-        market_data_adapter: Any,
-        trade_readiness_engine: Any,
+        market_data_adapter: UTSMarketDataAdapter,
+        trade_readiness_engine: TradeReadinessEngine,
     ) -> None:
         if market_data_adapter is None or not callable(getattr(market_data_adapter, "fetch", None)):
             raise ValueError("A UTSMarketDataAdapter-compatible fetcher is required.")
@@ -76,7 +82,10 @@ class UTSMarketReadinessEngine:
             if isinstance(raw_values, str):
                 values = (raw_values,)
             else:
-                values = tuple(raw_values or ())
+                try:
+                    values = tuple(raw_values or ())
+                except TypeError:
+                    raise ValueError(f"Provider allow-list for {timeframe} must be a sequence.") from None
             providers = {
                 str(value or "").strip().casefold()
                 for value in values
@@ -102,6 +111,7 @@ class UTSMarketReadinessEngine:
         market_data: Optional[UTSMarketDataResult] = None,
         providers: Optional[Mapping[str, str]] = None,
         trade_readiness: Optional[TradeReadinessResult] = None,
+        extra_reasons: Sequence[str] = (),
     ) -> UTSMarketReadinessResult:
         return UTSMarketReadinessResult(
             status=status,
@@ -114,23 +124,45 @@ class UTSMarketReadinessEngine:
             provider_by_timeframe=dict(providers or {}),
             risk_approved=False,
             execution_eligible=False,
-            reasons=(reason,),
+            reasons=(reason,) + tuple(str(item) for item in extra_reasons),
         )
 
     @staticmethod
-    def _validate_provenance(
-        market_data: UTSMarketDataResult,
-        required_timeframes: Tuple[str, ...],
+    def _validate_market_data(
+        result: Any,
         *,
+        symbol: str,
+        required_timeframes: Tuple[str, ...],
         allow_fallback: bool,
-        require_single_provider: bool,
         allowed_providers: Optional[Mapping[str, set]],
+        require_single_provider: bool,
     ) -> tuple[dict, Optional[str]]:
-        provenance_map = market_data.provenance
+        if not isinstance(result, UTSMarketDataResult):
+            return {}, "Market data adapter returned an unexpected result type."
+        if result.status != "READY":
+            return {}, "Market data is not READY; strategy, sizing, and risk validation were skipped."
+        if result.symbol != symbol:
+            return {}, "Market data symbol does not match the requested symbol."
+        if tuple(result.required_timeframes) != required_timeframes:
+            return {}, "Market data timeframe set/order does not match the requested timeframe set."
+        if result.missing_timeframes:
+            return {}, "Market data reports missing required timeframes despite READY status."
+        if not isinstance(result.timeframe_candles, dict):
+            return {}, "Market data timeframe candles are malformed."
+        if not isinstance(result.candle_counts, dict) or not isinstance(result.provenance, dict):
+            return {}, "Market data counts or provenance metadata are malformed."
+
         providers = {}
         for timeframe in required_timeframes:
-            metadata = provenance_map.get(timeframe) if isinstance(provenance_map, Mapping) else None
-            if not isinstance(metadata, Mapping):
+            candles = result.timeframe_candles.get(timeframe)
+            if not isinstance(candles, (list, tuple)) or not candles:
+                return providers, f"{timeframe}: READY market data contains no validated candles."
+            count = result.candle_counts.get(timeframe)
+            if isinstance(count, bool) or not isinstance(count, int) or count != len(candles):
+                return providers, f"{timeframe}: candle count does not match the validated candle list."
+
+            metadata = result.provenance.get(timeframe)
+            if not isinstance(metadata, dict):
                 return providers, f"{timeframe}: provider provenance is missing."
             provider = str(metadata.get("provider") or "").strip()
             if not provider or provider.casefold() == "unknown":
@@ -143,13 +175,13 @@ class UTSMarketReadinessEngine:
             timestamp_type = str(metadata.get("timestamp_type_used") or "").strip().lower()
             if timestamp_type not in {"open", "close"}:
                 return providers, f"{timeframe}: verified candle timestamp semantics are missing."
-            try:
-                reported_count = int(metadata.get("closed_candle_count"))
-                actual_count = int(market_data.candle_counts.get(timeframe, -1))
-            except (TypeError, ValueError, AttributeError):
-                return providers, f"{timeframe}: closed-candle provenance count is invalid."
-            if reported_count <= 0 or reported_count != actual_count:
-                return providers, f"{timeframe}: closed-candle provenance count does not match the validated data."
+            closed_count = metadata.get("closed_candle_count")
+            if isinstance(closed_count, bool) or not isinstance(closed_count, int) or closed_count != count:
+                return providers, f"{timeframe}: closed-candle provenance count does not match validated data."
+            raw_count = metadata.get("raw_candle_count")
+            if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < closed_count:
+                return providers, f"{timeframe}: raw-candle provenance count is invalid."
+
             normalized_provider = provider.casefold()
             if allowed_providers is not None and normalized_provider not in allowed_providers[timeframe]:
                 return providers, f"{timeframe}: provider {provider!r} is not in the configured allow-list."
@@ -158,6 +190,83 @@ class UTSMarketReadinessEngine:
         if require_single_provider and len({value.casefold() for value in providers.values()}) > 1:
             return providers, "Required timeframes came from different providers; mixed-source data is blocked."
         return providers, None
+
+    @staticmethod
+    def _validate_readiness(
+        result: Any,
+        *,
+        symbol: str,
+        entry_timeframe: str,
+        expected_account_id: str,
+    ) -> Optional[str]:
+        if not isinstance(result, TradeReadinessResult):
+            return "Trade readiness engine returned an unexpected result type."
+        if result.symbol != symbol or result.entry_timeframe != entry_timeframe:
+            return "Trade readiness symbol or entry timeframe does not match the request."
+        if result.execution_eligible is not False:
+            return "Trade readiness unexpectedly marked the workflow execution-eligible."
+        if result.status != "APPROVED":
+            return None
+        if result.decision not in {"BUY", "SELL"} or result.risk_approved is not True:
+            return "APPROVED readiness must contain a BUY/SELL decision and explicit risk approval."
+
+        plan = result.trade_plan
+        sizing = result.position_sizing
+        gate = result.risk_gate
+        if (
+            not isinstance(plan, TradePlanResult)
+            or plan.status != "READY"
+            or plan.decision != result.decision
+            or plan.symbol != symbol
+            or plan.entry_timeframe != entry_timeframe
+            or plan.execution_eligible is not False
+            or plan.risk_approved is not False
+        ):
+            return "APPROVED readiness is missing a matching non-executing READY trade plan."
+        if (
+            not isinstance(sizing, PositionSizingResult)
+            or sizing.status != "READY"
+            or sizing.decision != result.decision
+            or sizing.symbol != symbol
+            or sizing.entry_timeframe != entry_timeframe
+            or sizing.execution_eligible is not False
+            or sizing.risk_approved is not False
+        ):
+            return "APPROVED readiness is missing matching non-executing position sizing."
+
+        if sizing.account_id != expected_account_id:
+            return "Position sizing account identity does not match the requested account."
+        if (
+            isinstance(sizing.quantity, bool)
+            or not isinstance(sizing.quantity, int)
+            or sizing.quantity <= 0
+            or isinstance(sizing.quantity_step, bool)
+            or not isinstance(sizing.quantity_step, int)
+            or sizing.quantity_step <= 0
+            or sizing.quantity % sizing.quantity_step != 0
+        ):
+            return "Position sizing quantity is invalid or not aligned to the instrument quantity step."
+
+        if not isinstance(gate, UTSRiskGateResult):
+            return "APPROVED readiness is missing a typed LiveRiskEngine gate result."
+        approved_quantity = gate.approved_quantity
+        if (
+            gate.status != "APPROVED"
+            or gate.decision != result.decision
+            or gate.symbol != symbol
+            or gate.account_id != expected_account_id
+            or gate.risk_approved is not True
+            or gate.execution_eligible is not False
+            or gate.requested_quantity != sizing.quantity
+            or gate.quantity_step != sizing.quantity_step
+            or isinstance(approved_quantity, bool)
+            or not isinstance(approved_quantity, int)
+            or approved_quantity <= 0
+            or approved_quantity > sizing.quantity
+            or approved_quantity % sizing.quantity_step != 0
+        ):
+            return "APPROVED readiness is missing a valid non-executing LiveRiskEngine quantity approval."
+        return None
 
     def evaluate(
         self,
@@ -177,12 +286,14 @@ class UTSMarketReadinessEngine:
         now_dt: Optional[datetime] = None,
         allowed_providers_by_timeframe: Optional[Mapping[str, Sequence[str]]] = None,
         allow_fallback: bool = False,
-        require_single_provider: bool = True,
+        require_single_provider: bool = False,
     ) -> UTSMarketReadinessResult:
         normalized_symbol = str(symbol or "").strip().upper()
         if not normalized_symbol:
-            raise ValueError("symbol must be a non-empty string.")
+            raise ValueError("symbol must be non-empty.")
         normalized_entry_timeframe = self._normalize_timeframe(entry_timeframe)
+        if isinstance(required_timeframes, (str, bytes)):
+            raise TypeError("required_timeframes must be a sequence of timeframe names.")
         required = tuple(self._normalize_timeframe(value) for value in required_timeframes)
         if not required or len(set(required)) != len(required):
             raise ValueError("required_timeframes must contain unique, non-empty values.")
@@ -190,43 +301,53 @@ class UTSMarketReadinessEngine:
             raise ValueError("entry_timeframe must be included in required_timeframes.")
         if not isinstance(allow_fallback, bool) or not isinstance(require_single_provider, bool):
             raise TypeError("allow_fallback and require_single_provider must be booleans.")
+        if not expected_account_id or not str(expected_account_id).strip():
+            return self._blocked(
+                status="REJECTED",
+                symbol=normalized_symbol,
+                entry_timeframe=normalized_entry_timeframe,
+                reason="Canonical account identity is required before UTS readiness evaluation.",
+            )
 
         normalized_allowlist = self._normalize_provider_allowlist(
             allowed_providers_by_timeframe,
             required,
         )
 
-        market_data = self.market_data_adapter.fetch(
-            symbol=normalized_symbol,
-            timeframe_requests=timeframe_requests,
-            required_timeframes=required,
-            now_dt=now_dt,
-        )
-        if getattr(market_data, "status", None) != "READY":
-            return self._blocked(
-                status="INCOMPLETE",
+        try:
+            market_data = self.market_data_adapter.fetch(
                 symbol=normalized_symbol,
-                entry_timeframe=normalized_entry_timeframe,
-                reason="Market data is incomplete; strategy, sizing, and risk validation were skipped. "
-                + " ".join(getattr(market_data, "reasons", ()) or ()),
-                market_data=market_data,
+                timeframe_requests=timeframe_requests,
+                required_timeframes=required,
+                now_dt=now_dt,
             )
-
-        providers, provenance_error = self._validate_provenance(
-            market_data,
-            required,
-            allow_fallback=allow_fallback,
-            require_single_provider=require_single_provider,
-            allowed_providers=normalized_allowlist,
-        )
-        if provenance_error:
+        except Exception as exc:
             return self._blocked(
                 status="REJECTED",
                 symbol=normalized_symbol,
                 entry_timeframe=normalized_entry_timeframe,
-                reason=provenance_error,
-                market_data=market_data,
+                reason=f"Market data fetch failed closed: {type(exc).__name__}.",
+            )
+
+        providers, data_error = self._validate_market_data(
+            market_data,
+            symbol=normalized_symbol,
+            required_timeframes=required,
+            allow_fallback=allow_fallback,
+            allowed_providers=normalized_allowlist,
+            require_single_provider=require_single_provider,
+        )
+        if data_error:
+            data_status = str(getattr(market_data, "status", "INCOMPLETE")).upper()
+            status = "INCOMPLETE" if data_status == "INCOMPLETE" else "REJECTED"
+            return self._blocked(
+                status=status,
+                symbol=normalized_symbol,
+                entry_timeframe=normalized_entry_timeframe,
+                reason=data_error,
+                market_data=market_data if isinstance(market_data, UTSMarketDataResult) else None,
                 providers=providers,
+                extra_reasons=tuple(getattr(market_data, "reasons", ()) or ()),
             )
 
         try:
@@ -254,38 +375,50 @@ class UTSMarketReadinessEngine:
                 providers=providers,
             )
 
-        status = str(getattr(readiness, "status", "REJECTED")).upper()
-        decision = str(getattr(readiness, "decision", "NO_TRADE")).upper()
-        risk_approved = bool(getattr(readiness, "risk_approved", False))
-        execution_eligible = bool(getattr(readiness, "execution_eligible", False))
-        if (
-            status != "APPROVED"
-            or decision not in {"BUY", "SELL"}
-            or not risk_approved
-            or execution_eligible
-        ):
+        readiness_error = self._validate_readiness(
+            readiness,
+            symbol=normalized_symbol,
+            entry_timeframe=normalized_entry_timeframe,
+            expected_account_id=str(expected_account_id).strip(),
+        )
+        if readiness_error:
             return self._blocked(
-                status="REJECTED" if execution_eligible else (status if status in {"INCOMPLETE", "REJECTED"} else "NO_TRADE"),
+                status="REJECTED",
                 symbol=normalized_symbol,
                 entry_timeframe=normalized_entry_timeframe,
-                reason="TradeReadinessEngine did not return a valid non-executing risk approval.",
+                reason=readiness_error,
+                market_data=market_data,
+                providers=providers,
+                trade_readiness=readiness if isinstance(readiness, TradeReadinessResult) else None,
+                extra_reasons=tuple(getattr(readiness, "reasons", ()) or ()),
+            )
+
+        if readiness.status != "APPROVED":
+            readiness_status = str(readiness.status).upper()
+            status = readiness_status if readiness_status in {"INCOMPLETE", "REJECTED"} else "NO_TRADE"
+            return self._blocked(
+                status=status,
+                symbol=normalized_symbol,
+                entry_timeframe=normalized_entry_timeframe,
+                reason="Market data was validated, but the UTS readiness pipeline did not approve a directional trade.",
                 market_data=market_data,
                 providers=providers,
                 trade_readiness=readiness,
+                extra_reasons=tuple(readiness.reasons),
             )
 
         return UTSMarketReadinessResult(
             status="APPROVED",
-            decision=decision,
+            decision=readiness.decision,
             symbol=normalized_symbol,
             entry_timeframe=normalized_entry_timeframe,
-            signal_id=getattr(readiness, "signal_id", None),
+            signal_id=readiness.signal_id,
             market_data=market_data,
             trade_readiness=readiness,
             provider_by_timeframe=dict(providers),
             risk_approved=True,
             execution_eligible=False,
-            reasons=tuple(getattr(market_data, "reasons", ()) or ())
-            + tuple(getattr(readiness, "reasons", ()) or ())
+            reasons=tuple(market_data.reasons)
+            + tuple(readiness.reasons)
             + ("UTS market-data and trade-readiness checks passed; no order was dispatched or reserved.",),
         )
