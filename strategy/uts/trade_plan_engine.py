@@ -86,15 +86,37 @@ class TradePlanEngine:
                 signal, "NO_TRADE",
                 "Unexpected execution/risk approval flags on research candidate; fail-closed.",
             )
+        expected_direction = "BULLISH" if signal.decision == "BUY" else "BEARISH"
+        expected_structure_direction = "UP" if signal.decision == "BUY" else "DOWN"
+        expected_structure_event = "BOS_UP" if signal.decision == "BUY" else "BOS_DOWN"
+        if signal.direction != expected_direction:
+            return self._blocked(
+                signal, "NO_TRADE",
+                "Signal decision and direction are inconsistent.",
+            )
         if timeframe_alignment.status != "READY":
             return self._blocked(
                 signal, "INCOMPLETE",
                 "Multi-timeframe evidence is incomplete.",
             )
+        if timeframe_alignment.alignment != expected_direction:
+            return self._blocked(
+                signal, "NO_TRADE",
+                "Multi-timeframe alignment does not match the candidate direction.",
+            )
         if structure.status != "READY":
             return self._blocked(
                 signal, "INCOMPLETE",
                 "Structure evidence is incomplete.",
+            )
+        if (
+            structure.market_bias != expected_direction
+            or structure.direction != expected_structure_direction
+            or structure.event != expected_structure_event
+        ):
+            return self._blocked(
+                signal, "NO_TRADE",
+                "Structure bias, direction, and BOS event do not match the candidate.",
             )
         if structure.last_bar_timestamp is None or signal.signal_timestamp is None:
             return self._blocked(
@@ -112,6 +134,11 @@ class TradePlanEngine:
             item for item in timeframe_alignment.evaluations
             if str(item.timeframe).strip().lower() == entry_timeframe
         ]
+        if entry_timeframe not in tuple(str(value).strip().lower() for value in timeframe_alignment.required_timeframes):
+            return self._blocked(
+                signal, "INCOMPLETE",
+                "Entry timeframe is not part of the required multi-timeframe validation.",
+            )
         if len(evaluations) != 1:
             return self._blocked(
                 signal, "INCOMPLETE",
@@ -119,7 +146,11 @@ class TradePlanEngine:
             )
 
         trend = evaluations[0].trend
-        if trend.status != "READY" or trend.last_bar_timestamp != signal.signal_timestamp:
+        if (
+            trend.status != "READY"
+            or trend.direction != expected_direction
+            or trend.last_bar_timestamp != signal.signal_timestamp
+        ):
             return self._blocked(
                 signal, "INCOMPLETE",
                 "Entry-timeframe ATR evidence is not ready for the signal candle.",
