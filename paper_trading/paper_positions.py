@@ -7,7 +7,7 @@ average entry price, holding time, and unrealized P&L.
 
 import uuid
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from paper_trading.paper_models import PaperPosition
 
 
