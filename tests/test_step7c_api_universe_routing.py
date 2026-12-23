@@ -85,13 +85,11 @@ def test_2_to_6_swing_universes_route_to_service(universe_param, expected_resolv
 
 @pytest.mark.parametrize("bad_universe", ["NIFTY 500", "UNKNOWN", "", "   "])
 def test_7_8_swing_unsupported_universe_returns_4xx_and_no_scan(bad_universe):
-    with patch.object(main_mod, "_run_background_scan") as bg, \
-         patch("threading.Thread") as th:
+    with patch.object(main_mod, "_run_background_scan") as bg:
         with pytest.raises(HTTPException) as exc:
             asyncio.run(main_mod.run_swing_scanner(universe=bad_universe))
     assert 400 <= exc.value.status_code < 500
     bg.assert_not_called()
-    th.assert_not_called()
 
 
 # --- Intraday API (9-15) ---

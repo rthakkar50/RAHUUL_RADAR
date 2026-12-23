@@ -515,10 +515,16 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         mock_ticker_inst = MagicMock()
         mock_ticker_inst.history.return_value = pd.DataFrame()
 
-        with patch("yfinance.Ticker", return_value=mock_ticker_inst) as mock_cls:
+        misses_before = self.provider.stats["cache_misses"]
+
+        def ticker_for_expiry_test(symbol, *args, **kwargs):
+            # Keep unrelated background provider activity away from this fixture.
+            return mock_ticker_inst if symbol.startswith("EXPIRY_TEST") else MagicMock()
+
+        with patch("yfinance.Ticker", side_effect=ticker_for_expiry_test):
             # 1. First call fails -> negative cache populated
             self.provider.get_ohlcv("EXPIRY_TEST", interval="1d", period="3mo")
-            self.assertEqual(mock_cls.call_count, 1)
+            self.assertEqual(self.provider.stats["cache_misses"], misses_before + 1)
 
             # Wait for negative cache TTL to expire
             time.sleep(0.06)
@@ -562,8 +568,9 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
             for t in threads:
                 t.join(timeout=3.0)
 
-            # Total network calls must be 2 (1 initial failed + 1 recovery request across the 3 threads)
-            self.assertEqual(mock_cls.call_count, 2)
+            # Provider-local owner requests are one initial failure plus one recovery.
+            self.assertEqual(self.provider.stats["cache_misses"], misses_before + 2)
+            self.assertGreaterEqual(self.provider.stats["dedup_waits"], 2)
             for res in results:
                 self.assertEqual(len(res), 30)
 
