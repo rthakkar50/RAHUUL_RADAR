@@ -21,6 +21,7 @@ class ExchangeReferenceBatch:
     retrieved_at: datetime
     raw_payload: bytes
     records: tuple
+    source_receipt: object = None
 
 
 def _utc(dt):
@@ -30,7 +31,12 @@ def _utc(dt):
 
 
 def reconcile_angel_cash(records, reference, *, now_dt, approve_reference):
-    """Require full broker-record coverage and exact lot/tick agreement."""
+    """Require full broker-record coverage and exact metadata agreement.
+
+    The NSE MII raw-source path re-verifies its attached source receipt and
+    reparses the same raw bytes before accepting the supplied reference rows.
+    Raw tick comparison is numeric-only; it does not convert units to rupees.
+    """
     now = _utc(now_dt)
     if not isinstance(reference, ExchangeReferenceBatch) or not isinstance(records, tuple) or not records:
         raise ValueError("Non-empty immutable broker records and exchange batch required")
@@ -44,8 +50,34 @@ def reconcile_angel_cash(records, reference, *, now_dt, approve_reference):
     if not isinstance(reference.records, tuple) or not reference.records:
         raise ValueError("Immutable exchange reference records required")
     digest = sha256(reference.raw_payload).hexdigest()
-    if not callable(approve_reference) or approve_reference(reference, digest) is not True:
-        raise ValueError("Independent exchange reference approval required")
+
+    if reference.source_id == "NSE_CM_MII_NSE_LISTED_RAW":
+        from strategy.uts.cash_tick_decoder import parse_raw_tick_decimal
+        from strategy.uts.nse_cm_mii_master_parser import parse_nse_cm_mii_master
+        from strategy.uts.nse_cm_source_receipt import verify_nse_cm_source_receipt
+
+        if reference.source_receipt is None:
+            raise ValueError("NSE CM MII source receipt required")
+        verify_nse_cm_source_receipt(
+            reference.raw_payload,
+            reference.source_receipt,
+            approve=lambda receipt, receipt_digest: (
+                receipt_digest == digest
+                and callable(approve_reference)
+                and approve_reference(reference, receipt_digest) is True
+            ),
+        )
+        reparsed = parse_nse_cm_mii_master(
+            reference.raw_payload,
+            retrieved_at=reference.retrieved_at,
+            decode_tick=parse_raw_tick_decimal,
+        )
+        if reparsed != reference.records:
+            raise ValueError("NSE MII reference records are not bound to the raw payload")
+    else:
+        if not callable(approve_reference) or approve_reference(reference, digest) is not True:
+            raise ValueError("Independent exchange reference approval required")
+
     by_symbol = {}
     for ref in reference.records:
         if (not isinstance(ref, ExchangeCashReference) or not isinstance(ref.symbol, str)
