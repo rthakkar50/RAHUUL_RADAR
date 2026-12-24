@@ -498,7 +498,10 @@ class TestSectionDCacheAndRateLimiting(BaseBSEYahooTestCase):
 
         self.assertEqual(len(candles), 30)
         self.assertGreaterEqual(self.provider.stats["dedup_waits"], 1)
-        mock_ticker_cls.assert_not_called()
+        # The full suite can have unrelated background workers using the shared
+        # yfinance.Ticker patch. Assert the single-flight invariant for this symbol.
+        ticker_symbols = [call.args[0] for call in mock_ticker_cls.call_args_list if call.args]
+        self.assertNotIn("TCS.BO", ticker_symbols)
 
     def test_d6_is_transient_error_detection(self):
         """D.6 Verifies transient vs permanent error classification logic."""
