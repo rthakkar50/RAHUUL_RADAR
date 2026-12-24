@@ -79,6 +79,8 @@ def reconcile_angel_cash(records, reference, *, now_dt, approve_reference):
 
         if reference.source_receipt is None:
             raise ValueError("NSE CM MII source receipt required")
+        if _utc(reference.source_receipt.retrieved_at) != _utc(reference.retrieved_at):
+            raise ValueError("NSE batch timestamp does not match its source receipt")
         verify_nse_cm_source_receipt(
             reference.raw_payload,
             reference.source_receipt,
@@ -201,6 +203,8 @@ def reconcile_angel_nse_cash_batches(
     nse_digest = sha256(exchange_batch.raw_payload).hexdigest()
     if exchange_batch.source_receipt is None:
         raise ValueError("NSE MII source receipt required")
+    if _utc(exchange_batch.source_receipt.retrieved_at) != nse_retrieved_at:
+        raise ValueError("NSE batch timestamp does not match its source receipt")
     verify_nse_cm_source_receipt(
         exchange_batch.raw_payload,
         exchange_batch.source_receipt,
