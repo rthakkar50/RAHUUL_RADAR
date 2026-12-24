@@ -16,9 +16,9 @@ from strategy.uts.nse_cm_source_receipt import (
 
 def sample_payload():
     csv_bytes = (
-        "FinInstrmId,TckrSymb,SctySrs,ISIN,NewBrdLotQty,BidIntrvl,UpdDt,DelFlg,"
+        "FinInstrmId,TckrSymb,SctySrs,ISIN,NewBrdLotQty,BidIntrvl,TickSz,UpdDt,DelFlg,"
         "PrtdToTrad,SctyStsNrmlMkt,ElgbltyNrmlMkt\n"
-        "2885,RELIANCE,EQ,INE002A01018,1,10,1482517061,N,0,6,1\n"
+        "2885,RELIANCE,EQ,INE002A01018,1,10,,1482517061,N,0,6,1\n"
     ).encode()
     return gzip.compress(csv_bytes)
 
@@ -76,6 +76,7 @@ class NSECMSourceReceiptTests(unittest.TestCase):
         self.assertEqual(batch.records[0].symbol, "RELIANCE")
         self.assertEqual(batch.records[0].tick_size, __import__("decimal").Decimal("10"))
         self.assertEqual(batch.records[0].raw_bid_interval, "10")
+        self.assertEqual(batch.records[0].raw_tick_sz, "")
 
     def test_wrong_edition_url_filename_status_and_approval_rejected(self):
         payload = sample_payload()
