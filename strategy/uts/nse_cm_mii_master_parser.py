@@ -15,7 +15,7 @@ from strategy.uts.angel_exchange_reconciliation import ExchangeCashReference
 
 _REQUIRED = {
     "FinInstrmId", "TckrSymb", "SctySrs", "ISIN",
-    "NewBrdLotQty", "BidIntrvl", "UpdDt", "DelFlg",
+    "NewBrdLotQty", "BidIntrvl", "TickSz", "UpdDt", "DelFlg",
     "PrtdToTrad", "SctyStsNrmlMkt", "ElgbltyNrmlMkt",
 }
 _TOKEN = re.compile(r"[1-9][0-9]*")
@@ -32,6 +32,7 @@ class NSECashMasterRecord(ExchangeCashReference):
     isin: str
     record_updated_at: datetime
     raw_bid_interval: str
+    raw_tick_sz: str
     permitted_to_trade_raw: str
     normal_market_status_raw: str
     normal_market_eligible_raw: str
@@ -92,6 +93,7 @@ def parse_nse_cm_mii_master(payload, *, retrieved_at, decode_tick):
         isin = row.get("ISIN")
         lot_raw = row.get("NewBrdLotQty")
         tick_raw = row.get("BidIntrvl")
+        tick_sz_raw = row.get("TickSz")
         updated_raw = row.get("UpdDt")
         permitted_raw = row.get("PrtdToTrad")
         status_raw = row.get("SctyStsNrmlMkt")
@@ -106,6 +108,8 @@ def parse_nse_cm_mii_master(payload, *, retrieved_at, decode_tick):
             raise ValueError("Invalid NSE board lot quantity")
         if not isinstance(updated_raw, str) or not _TOKEN.fullmatch(updated_raw):
             raise ValueError("Invalid NSE record update timestamp")
+        if not isinstance(tick_sz_raw, str):
+            raise ValueError("Invalid NSE TickSz raw field")
         if not isinstance(permitted_raw, str) or not permitted_raw.strip():
             raise ValueError("Missing NSE permitted-to-trade raw field")
         if not isinstance(status_raw, str) or not status_raw.strip().isdigit():
@@ -132,6 +136,7 @@ def parse_nse_cm_mii_master(payload, *, retrieved_at, decode_tick):
             isin=isin.strip(),
             record_updated_at=record_updated_at,
             raw_bid_interval=tick_raw,
+            raw_tick_sz=tick_sz_raw,
             permitted_to_trade_raw=permitted_raw,
             normal_market_status_raw=status_raw,
             normal_market_eligible_raw=eligible_raw,
