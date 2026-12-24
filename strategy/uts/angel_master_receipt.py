@@ -59,6 +59,13 @@ def verify_angel_master_receipt(payload, receipt, *, approve):
         raise ValueError("Unexpected HTTP status")
     if not isinstance(receipt.content_type, str) or not receipt.content_type.strip():
         raise ValueError("Missing content type")
+    if receipt.content_disposition:
+        from email.message import Message
+        disposition = Message()
+        disposition["content-disposition"] = receipt.content_disposition
+        disposition_name = disposition.get_filename()
+        if disposition_name and disposition_name != "OpenAPIScripMaster.json":
+            raise ValueError("Angel Content-Disposition filename mismatch")
     if type(receipt.byte_length) is not int or receipt.byte_length != len(payload):
         raise ValueError("Payload length mismatch")
     digest = sha256(payload).hexdigest()
