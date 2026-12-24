@@ -115,6 +115,8 @@ def verify_nse_cm_source_receipt(payload, receipt, *, approve):
         raise ValueError("NSE download HTTP status must be 200")
     if not isinstance(receipt.content_type, str) or not receipt.content_type.strip():
         raise ValueError("NSE response Content-Type required")
+    if receipt.content_type.split(";", 1)[0].strip().lower() in {"text/html", "application/xhtml+xml"}:
+        raise ValueError("NSE source response cannot be HTML")
     if receipt.content_disposition:
         from email.message import Message
         disposition = Message()
