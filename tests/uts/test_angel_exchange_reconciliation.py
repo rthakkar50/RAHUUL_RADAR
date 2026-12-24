@@ -16,6 +16,9 @@ from strategy.uts.angel_exchange_reconciliation import (
 from strategy.uts.nse_cm_source_receipt import (
     NSECMSourceReceipt, acquire_nse_cm_mii_offline, NSE_REPORTS_PAGE,
 )
+from strategy.uts.angel_instrument_master_parser import (
+    AngelCashRawRecord, parse_angel_cash_master_raw,
+)
 
 NOW = datetime(2026, 12, 24, tzinfo=timezone.utc)
 PAYLOAD = json.dumps([{"token": "2885", "symbol": "RELIANCE-EQ", "exch_seg": "NSE",
@@ -202,6 +205,42 @@ class ReconciliationTests(unittest.TestCase):
                 approve_angel_receipt=lambda *a: True,
                 approve_nse_reference=lambda *a: False,
             )
+
+
+    def test_angel_raw_parser_keeps_tick_as_decimal_without_contract_spec(self):
+        payload = json.dumps([
+            {"token": "2885", "symbol": "RELIANCE-EQ", "exch_seg": "NSE",
+             "instrumenttype": "", "expiry": "", "lotsize": "1", "tick_size": "10.000000"},
+            {"token": "99926000", "symbol": "NIFTY", "exch_seg": "NSE",
+             "instrumenttype": "AMXIDX", "expiry": "", "lotsize": "1", "tick_size": "0"},
+            {"token": "123", "symbol": "OTHER-EQ", "exch_seg": "BSE",
+             "instrumenttype": "", "expiry": "", "lotsize": "1", "tick_size": "5"},
+        ]).encode()
+        rows = parse_angel_cash_master_raw(payload)
+        self.assertEqual(len(rows), 1)
+        self.assertIsInstance(rows[0], AngelCashRawRecord)
+        self.assertEqual(rows[0].symbol, "RELIANCE")
+        self.assertEqual(rows[0].raw_tick_size, Decimal("10.000000"))
+        self.assertFalse(hasattr(rows[0], "market_id"))
+        self.assertFalse(hasattr(rows[0], "point_value_per_quantity_unit"))
+
+    def test_angel_raw_parser_rejects_duplicate_and_invalid_nse_cash_rows(self):
+        duplicate_payload = json.dumps([
+            {"token": "1", "symbol": "ABC-EQ", "exch_seg": "NSE",
+             "instrumenttype": "", "expiry": "", "lotsize": "1", "tick_size": "5"},
+            {"token": "2", "symbol": "ABC-EQ", "exch_seg": "NSE",
+             "instrumenttype": "", "expiry": "", "lotsize": "1", "tick_size": "5"},
+        ]).encode()
+        with self.assertRaises(ValueError):
+            parse_angel_cash_master_raw(duplicate_payload)
+
+        invalid_payload = json.dumps([{
+            "token": "1", "symbol": "ABC-EQ", "exch_seg": "NSE",
+            "instrumenttype": "", "expiry": "", "lotsize": "1", "tick_size": "NaN",
+        }]).encode()
+        with self.assertRaises(ValueError):
+            parse_angel_cash_master_raw(invalid_payload)
+
 
 
 if __name__ == "__main__":
