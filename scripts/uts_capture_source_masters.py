@@ -69,7 +69,8 @@ def main(argv=None):
     parser.add_argument(
         "--nse-url",
         required=True,
-        help="Exact direct archive URL copied from the NSE All Reports download link",
+        help=("Exact URL copied from the NSE Listed securities row download action; "
+              "preserve the full URL and query string. Filename alone cannot select an edition."),
     )
     parser.add_argument(
         "--nse-edition",
