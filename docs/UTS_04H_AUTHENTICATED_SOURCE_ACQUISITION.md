@@ -94,7 +94,7 @@ python scripts/uts_capture_source_masters.py \
   --out-dir "/secure/uts-capture"
 ```
 
-Replace the date placeholder with the exact direct download URL copied from the **NSE Listed securities** row on the official All Reports page. Do not use the combined NSE-listed-and-BSE-exclusive row. The script deliberately does not guess the report date or synthesize the URL.
+Replace the date placeholder with the exact direct download URL copied from the **NSE Listed securities** row on the official All Reports page. Do not use the combined NSE-listed-and-BSE-exclusive row. Both rows can display the same filename, so do not reconstruct the URL from the filename; preserve the full copied URL, including any query string, exactly. The script deliberately does not guess the report date or synthesize the URL.
 
 The output directory must be empty. The script captures both files before writing and emits:
 - original source payload;
