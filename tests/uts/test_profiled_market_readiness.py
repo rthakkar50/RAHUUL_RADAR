@@ -36,6 +36,12 @@ class ProfiledReadinessTests(unittest.TestCase):
         self.adapter.fetch.assert_not_called()
         self.readiness.evaluate.assert_not_called()
 
+    def test_raw_entry_point_is_blocked_even_with_arbitrary_arguments(self):
+        result = self.engine.evaluate(symbol="RELIANCE", entry_timeframe="5m",
+                                      allow_fallback=True)
+        self.assert_stopped(result, "REJECTED")
+        self.assertIn("evaluate_profiled", result.reasons[0])
+
     def test_missing_contract_stops_before_data_and_risk(self):
         self.assert_stopped(self.call(), "INCOMPLETE")
 
