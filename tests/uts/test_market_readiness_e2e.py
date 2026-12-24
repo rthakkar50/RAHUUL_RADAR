@@ -298,6 +298,47 @@ class TestUTSMarketReadinessEndToEnd(unittest.TestCase):
                 self.assertEqual(paytm.calls, [])
                 self.assertEqual(live_risk.requests, [])
 
+    def test_analysis_only_and_unconfigured_market_profiles_block_before_market_fetch_and_risk(self):
+        now = datetime.now(timezone.utc)
+        paytm = MultiTimeframePaytmProvider({})
+        live_risk = FakeLiveRiskEngine()
+        with patch.dict("os.environ", {"MARKET_PROVIDER": "paytm"}):
+            manager = MarketDataManager(
+                yahoo_provider=NeverCallYahoo(), paytm_provider=paytm,
+                config=SimpleNamespace(market_provider="paytm"))
+            engine = UTSProfiledMarketReadinessEngine(
+                market_data_adapter=UTSMarketDataAdapter(manager),
+                trade_readiness_engine=TradeReadinessEngine(
+                    strategy_controller=StrategyController(),
+                    position_sizing_engine=PositionSizingEngine(),
+                    risk_gate=UTSRiskGate(live_risk)))
+            blocked_profiles = (
+                ("NSE_INDEX", "PaytmMoney"),
+                ("NSE_FNO", "AngelOne"),
+                ("MCX_COMMODITY", "AngelOne"),
+                ("NSE_CURRENCY_DERIVATIVES", "AngelOne"),
+                ("FOREX_SPOT_CFD", "AngelOne"),
+                ("BSE_CASH", "PaytmMoney"),
+            )
+            for market_id, provider in blocked_profiles:
+                with self.subTest(market_id=market_id, provider=provider):
+                    result = engine.evaluate_profiled(
+                        market_id=market_id, trading_style="INTRADAY",
+                        provider=provider, contract=None, symbol="TEST",
+                        expected_account_id=ACCOUNT_ID, equity_snapshot=None,
+                        sector="GENERAL", order_type="MARKET", now_dt=now)
+                    self.assertEqual(result.status, "REJECTED")
+                    self.assertFalse(result.risk_approved)
+                    self.assertFalse(result.execution_eligible)
+                    self.assertIsNone(result.market_data)
+                    self.assertIsNone(result.trade_readiness)
+                    self.assertTrue(any(
+                        "Market profile blocked trade readiness" in reason
+                        for reason in result.reasons
+                    ))
+        self.assertEqual(paytm.calls, [])
+        self.assertEqual(live_risk.requests, [])
+
     def test_paytm_fallback_does_not_inherit_paytm_timestamp_semantics(self):
         provider = PaytmMoneyProvider()
         rows = rising_series(count=3)
