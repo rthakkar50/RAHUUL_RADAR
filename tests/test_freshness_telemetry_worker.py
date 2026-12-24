@@ -497,24 +497,35 @@ class TestQueueAndDatabaseWriter(unittest.TestCase):
     def test_sqlite_wal_mode_and_schema_initialized(self):
         async def _test():
             await self.worker.start()
-            # Give writer a moment to initialize schema
-            time.sleep(0.1)
+            # The dedicated writer initializes SQLite on a background thread.
+            # Poll for the committed schema rather than assuming a fixed 100 ms delay.
+            deadline = time.monotonic() + 5.0
+            journal_mode = None
+            tables = []
+            while time.monotonic() < deadline:
+                if os.path.exists(self.db_path):
+                    try:
+                        with sqlite3.connect(self.db_path, timeout=0.2) as conn:
+                            cur = conn.cursor()
+                            cur.execute("PRAGMA journal_mode;")
+                            journal_mode = str(cur.fetchone()[0]).lower()
+                            cur.execute("SELECT name FROM sqlite_master WHERE type='table';")
+                            tables = [row[0] for row in cur.fetchall()]
+                    except sqlite3.OperationalError:
+                        # The writer may still be applying the initial WAL/schema transaction.
+                        time.sleep(0.05)
+                        continue
+
+                    if (journal_mode == "wal"
+                            and "raw_packet_events" in tables
+                            and "cache_samples" in tables):
+                        break
+                time.sleep(0.05)
 
             self.assertTrue(os.path.exists(self.db_path))
-            conn = sqlite3.connect(self.db_path)
-            cur = conn.cursor()
-
-            # Verify WAL mode
-            cur.execute("PRAGMA journal_mode;")
-            journal_mode = str(cur.fetchone()[0]).lower()
             self.assertEqual(journal_mode, "wal")
-
-            # Verify tables exist
-            cur.execute("SELECT name FROM sqlite_master WHERE type='table';")
-            tables = [row[0] for row in cur.fetchall()]
             self.assertIn("raw_packet_events", tables)
             self.assertIn("cache_samples", tables)
-            conn.close()
 
             await self.worker.stop()
         run_async(_test())
