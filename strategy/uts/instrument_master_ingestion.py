@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from typing import Callable, Tuple
 
-from strategy.uts.instrument_contract_resolver import _canonical, _identity
+from strategy.uts.instrument_contract_resolver import ContractIdentity, _canonical
 from strategy.uts.market_profiles import InstrumentContractSpec, UTSMarketProfileRegistry
 
 
@@ -66,7 +66,9 @@ class UTSInstrumentMasterIngestion:
                 raise ValueError("Invalid record ID")
             if not isinstance(contract, InstrumentContractSpec):
                 raise ValueError("Invalid contract type")
-            identity = _identity(contract)
+            identity = ContractIdentity(contract.market_id, contract.exchange_segment,
+                                        contract.instrument_type, contract.instrument_token,
+                                        contract.symbol, contract.product, contract.expiry)
             if not _canonical(identity):
                 raise ValueError("Invalid canonical identity")
             # Derivative unit conversion and expiry conventions are not yet
@@ -93,8 +95,3 @@ class UTSInstrumentMasterIngestion:
             normalized.append((record_id, contract))
         return sha256(batch.raw_payload).hexdigest(), tuple(normalized)
 
-
-def timedelta_zero():
-    # Avoid local-time arithmetic; all comparisons use aware UTC datetimes.
-    from datetime import timedelta
-    return timedelta(0)
