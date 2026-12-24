@@ -101,3 +101,8 @@ Intermediate earlier commits failed collection because an outdated test still im
 No broker authentication, live quote subscription, live order, service restart, production catalogue update, or deployment is authorized by this stage.
 
 **Decision:** The source-evidence gate and receipt-to-payload binding are implemented. The two current uploads remain `UNVERIFIED_USER_UPLOAD`, and production approval remains blocked until real acquisition receipts, report edition, field-unit semantics and order-eligibility interpretation are independently verified.
+
+
+## UTS-04G follow-up (24-Dec-2026)
+
+The tick-unit blocker recorded at UTS-04E was subsequently cross-checked for the daily NSE CM MII full Security File and Angel NSE cash-equity records. See `docs/UTS_04G_TICK_UNITS_AND_SOURCE_RECEIPTS.md` for the source-specific paise-to-INR decoders, actual 2,851-symbol validation and packet-feed exclusions. Uploaded source provenance and NSE edition proof remain unverified; production catalog approval remains false.
