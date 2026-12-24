@@ -80,7 +80,7 @@ Added `strategy/uts/nse_cm_market_state.py`:
 - maps `PrtdToTrad=0` to listed/not permitted, `1` to permitted-to-trade, and `2` to BSE-exclusive requiring alternate venue invocation;
 - returns `live_order_authorized=False` for every record.
 
-Tests: `tests/uts/test_nse_cm_market_state.py` covers all state values, separate status/eligibility dimensions, BSE-exclusive value 2, unresolved 0/1 values, and unknown/missing-field rejection.
+Tests: `tests/uts/test_nse_cm_market_state.py` covers all state values, separate status/eligibility dimensions, all three permitted-to-trade values, and unknown/missing-field rejection.
 
 ## 5. Tick size remains unapproved
 
