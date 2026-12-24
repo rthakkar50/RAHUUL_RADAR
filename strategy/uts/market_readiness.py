@@ -427,6 +427,15 @@ class UTSMarketReadinessEngine:
 class UTSProfiledMarketReadinessEngine(UTSMarketReadinessEngine):
     """Fail-closed profile-aware entry point; no broker dispatch is enabled."""
 
+    def evaluate(self, **kwargs: Any) -> UTSMarketReadinessResult:
+        """Block inherited raw evaluation on the profile-aware public entry point."""
+        symbol = str(kwargs.get("symbol") or "").strip().upper()
+        entry = str(kwargs.get("entry_timeframe") or "unknown").strip().lower()
+        return self._blocked(
+            status="REJECTED", symbol=symbol, entry_timeframe=entry,
+            reason="Raw readiness evaluation is disabled on the profiled engine; use evaluate_profiled.",
+        )
+
     def evaluate_profiled(
         self, *, market_id: str, trading_style: str, provider: str,
         contract: Any = None, timestamp_contract_overrides: Optional[Mapping[str, str]] = None,
