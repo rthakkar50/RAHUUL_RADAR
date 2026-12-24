@@ -112,3 +112,8 @@ Angel's official SmartAPI documentation lists the current `.angelone.in` URL in 
 5. No raw file is embedded in Git; no broker login, live quote subscription, order placement, service restart or production deployment was performed.
 
 **Decision:** Exact raw metadata overlap is verified offline. This stage does not authorize production contract catalog publication or live orders.
+
+
+## UTS-04G follow-up (24-Dec-2026)
+
+The unit question documented above was subsequently resolved for the **daily NSE CM MII full Security File and Angel NSE cash EQ feed only**. See `docs/UTS_04G_TICK_UNITS_AND_SOURCE_RECEIPTS.md`: the source-specific paise-to-INR decoders and offline exact cross-source checks now exist. This does not establish HTTP provenance for these uploaded files and does not approve a production catalogue or live orders.
