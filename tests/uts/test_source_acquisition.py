@@ -225,6 +225,17 @@ class SourceAcquisitionTests(unittest.TestCase):
             )
         filename = "NSE_CM_security_23122026.csv.gz"
         url = f"https://nsearchives.nseindia.com/content/cm/{filename}"
+        wrong_final_response = FakeResponse(
+            nse_payload(),
+            url=f"https://nsearchives.nseindia.com/content/cm/OTHER_{filename}",
+            headers={"Content-Type": "application/gzip"},
+        )
+        with patch("strategy.uts.source_acquisition.build_opener", return_value=FakeOpener(wrong_final_response)):
+            with self.assertRaises(SourceAcquisitionError):
+                download_nse_cm_mii_master(url, report_edition=NSE_LISTED_EDITION)
+
+        filename = "NSE_CM_security_23122026.csv.gz"
+        url = f"https://nsearchives.nseindia.com/content/cm/{filename}"
         response = FakeResponse(
             b"not-gzip",
             url=url,
