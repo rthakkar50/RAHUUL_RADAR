@@ -6,6 +6,7 @@ and never publishes a production instrument catalog.
 """
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from email.message import Message
 import json
 import re
@@ -28,6 +29,9 @@ from strategy.uts.nse_cm_source_receipt import (
     NSE_ARCHIVE_HOSTS,
     NSECMSourceReceipt,
 )
+from strategy.uts.angel_master_receipt import verify_angel_master_receipt
+from strategy.uts.nse_cm_source_receipt import verify_nse_cm_source_receipt
+from hashlib import sha256
 
 ANGEL_ALLOWED_HOSTS = frozenset({
     "margincalculator.angelone.in",
@@ -258,3 +262,72 @@ def download_nse_cm_mii_master(source_url, *, report_edition, timeout=90):
         content_disposition=disposition,
     )
     return CapturedSource(payload=payload, receipt=receipt)
+
+
+_CAPTURE_SCHEMA = "RAHUUL_RADAR_UTS_HTTP_CAPTURE_V1"
+
+
+def _load_capture_sidecar(payload_path, receipt_path, *, source_kind, receipt_type, expected_name):
+    """Load exact bytes and typed metadata without granting independent approval."""
+    payload_path = Path(payload_path)
+    receipt_path = Path(receipt_path)
+    try:
+        payload = payload_path.read_bytes()
+        document = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SourceAcquisitionError("Unable to read source capture and receipt sidecar") from exc
+
+    if not isinstance(document, dict) or document.get("schema") != _CAPTURE_SCHEMA:
+        raise SourceAcquisitionError("Unsupported source receipt sidecar schema")
+    if document.get("source_kind") != source_kind:
+        raise SourceAcquisitionError("Receipt sidecar source kind mismatch")
+    if document.get("approval_status") != "PENDING_INDEPENDENT_REVIEW":
+        raise SourceAcquisitionError("Capture sidecar is not in pending-review state")
+    fields = document.get("receipt")
+    if not isinstance(fields, dict):
+        raise SourceAcquisitionError("Receipt sidecar object is missing")
+
+    fields = dict(fields)
+    timestamp = fields.get("retrieved_at")
+    if not isinstance(timestamp, str):
+        raise SourceAcquisitionError("Receipt timestamp is missing")
+    try:
+        fields["retrieved_at"] = datetime.fromisoformat(timestamp)
+    except ValueError as exc:
+        raise SourceAcquisitionError("Receipt timestamp is invalid") from exc
+    if isinstance(fields.get("redirect_chain"), list):
+        fields["redirect_chain"] = tuple(fields["redirect_chain"])
+
+    try:
+        receipt = receipt_type(**fields)
+    except (TypeError, ValueError) as exc:
+        raise SourceAcquisitionError("Receipt sidecar fields do not match schema") from exc
+
+    if payload_path.name != expected_name(receipt):
+        raise SourceAcquisitionError("Payload filename does not match its receipt")
+    digest = sha256(payload).hexdigest()
+    if len(payload) != receipt.byte_length or digest != receipt.payload_sha256:
+        raise SourceAcquisitionError("Receipt sidecar does not match exact payload bytes")
+    return CapturedSource(payload=payload, receipt=receipt)
+
+
+def load_angel_capture(payload_path, receipt_path):
+    """Load an Angel capture sidecar; independent approval remains outstanding."""
+    return _load_capture_sidecar(
+        payload_path,
+        receipt_path,
+        source_kind="ANGEL_ONE_DAILY_INSTRUMENT_MASTER",
+        receipt_type=AngelMasterReceipt,
+        expected_name=lambda receipt: "OpenAPIScripMaster.json",
+    )
+
+
+def load_nse_cm_capture(payload_path, receipt_path):
+    """Load an NSE capture sidecar; independent edition approval remains outstanding."""
+    return _load_capture_sidecar(
+        payload_path,
+        receipt_path,
+        source_kind="NSE_CM_MII_NSE_LISTED_SECURITIES",
+        receipt_type=NSECMSourceReceipt,
+        expected_name=lambda receipt: receipt.file_name,
+    )
