@@ -196,6 +196,17 @@ class ReconciliationTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             reconcile_angel_nse_cash_batches(
+                angel_batch,
+                replace(
+                    nse_batch,
+                    retrieved_at=datetime(2026, 12, 23, tzinfo=timezone.utc),
+                ),
+                now_dt=NOW,
+                approve_angel_receipt=lambda *a: True,
+                approve_nse_reference=lambda *a: True,
+            )
+        with self.assertRaises(ValueError):
+            reconcile_angel_nse_cash_batches(
                 angel_batch, nse_batch, now_dt=NOW,
                 approve_angel_receipt=lambda *a: 1,
                 approve_nse_reference=lambda *a: True,
