@@ -115,5 +115,6 @@ def acquire_nse_cm_mii_offline(payload, receipt, *, approve_receipt):
         retrieved_at=receipt.retrieved_at,
         raw_payload=payload,
         records=records,
+        source_receipt=receipt,
     )
     return digest, batch
