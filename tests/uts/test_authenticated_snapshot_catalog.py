@@ -107,6 +107,11 @@ class SnapshotCatalogTests(unittest.TestCase):
         self.assertEqual(self.resolve(self.catalog(active=unavailable)).status,
                          "REJECTED")
 
+    def test_contract_timestamp_cannot_postdate_snapshot(self):
+        future = replace(CONTRACT, retrieved_at=NOW+timedelta(seconds=1))
+        self.assertEqual(self.resolve(self.catalog(
+            snapshot(records=[record(future)]))).status, "REJECTED")
+
     def test_signed_but_stale_or_invalid_contract_rejected(self):
         for contract in (replace(CONTRACT, retrieved_at=NOW-timedelta(days=2)),
                          replace(CONTRACT, quantity_step=0),
