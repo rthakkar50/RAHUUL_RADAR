@@ -1,3 +1,4 @@
+import gzip
 import json
 import tempfile
 import unittest
@@ -31,7 +32,7 @@ def write_capture(root, name, payload, kind, receipt):
 class ReceiptInspectionTests(unittest.TestCase):
     def make_pair(self, root, timestamp=NOW):
         angel_payload = b'[{"token":"1"}]'
-        nse_payload = b"not parsed by structural inspection"
+        nse_payload = gzip.compress(b"not parsed by structural inspection")
         filename = "NSE_CM_security_24122026.csv.gz"
         url = "https://nsearchives.nseindia.com/content/cm/" + filename
         angel = AngelMasterReceipt(
