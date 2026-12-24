@@ -37,13 +37,15 @@ def verify_angel_master_receipt(payload, receipt, *, approve):
     allowed_hosts = {"margincalculator.angelone.in", "margincalculator.angelbroking.com"}
     final_url = receipt.final_url or receipt.source_url
     parsed_final = urlparse(final_url)
-    if parsed_final.scheme != "https" or parsed_final.hostname not in allowed_hosts:
+    if (parsed_final.scheme != "https" or parsed_final.hostname not in allowed_hosts
+            or parsed_final.path != "/OpenAPI_File/files/OpenAPIScripMaster.json"):
         raise ValueError("Unexpected Angel final URL")
     if not isinstance(receipt.redirect_chain, tuple) or len(receipt.redirect_chain) > 3:
         raise ValueError("Invalid Angel redirect chain")
     for redirect_url in receipt.redirect_chain:
         parsed_redirect = urlparse(redirect_url)
-        if parsed_redirect.scheme != "https" or parsed_redirect.hostname not in allowed_hosts:
+        if (parsed_redirect.scheme != "https" or parsed_redirect.hostname not in allowed_hosts
+                or parsed_redirect.path != "/OpenAPI_File/files/OpenAPIScripMaster.json"):
             raise ValueError("Untrusted Angel redirect")
     if receipt.content_length_header is not None and (
         type(receipt.content_length_header) is not int
