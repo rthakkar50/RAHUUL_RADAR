@@ -1,7 +1,8 @@
 """Offline parser for NSE CM MII daily security-master gzip CSV files.
 
-This parser preserves the source's security token and record-update timestamp.
-It does not fetch, authenticate, receipt, or independently approve the file.
+Source unit conversion is intentionally injected. The parser preserves the
+raw BidIntrvl value and never assumes that a similarly named field in another
+NSE master format has the same unit contract.
 """
 import csv
 import gzip
@@ -11,7 +12,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from strategy.uts.angel_exchange_reconciliation import ExchangeCashReference
-from strategy.uts.cash_tick_decoder import decode_nse_cash_tick_paise
 
 _REQUIRED = {
     "FinInstrmId", "TckrSymb", "SctySrs", "ISIN",
@@ -25,23 +25,30 @@ _MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 
 @dataclass(frozen=True)
 class NSECashMasterRecord(ExchangeCashReference):
-    """Active EQ reference row with NSE-specific identity and timestamp."""
+    """Active EQ reference row; tick_size unit is decoder-defined, not implied."""
 
     token: str
     isin: str
     record_updated_at: datetime
+    raw_bid_interval: str
+    permitted_to_trade: bool
+    normal_market_status: str
+    normal_market_eligible: bool
 
 
-def parse_nse_cm_mii_master(payload, *, retrieved_at):
+def parse_nse_cm_mii_master(payload, *, retrieved_at, decode_tick):
     """Parse original .csv.gz bytes into active NSE EQ references.
 
-    Only SctySrs=EQ and DelFlg=N rows are returned. BidIntrvl is decoded from
-    paise to rupees using the NSE CM price-unit rule. PrtdToTrad and market
-    status flags are deliberately retained in the raw file only; this parser
-    does not claim to decide real-time order eligibility.
+    Only SctySrs=EQ and DelFlg=N rows are returned. decode_tick must be
+    explicitly supplied by a caller. For raw cross-source comparison, use
+    parse_raw_tick_decimal (which performs no unit conversion). Do not treat
+    that raw numeric as a rupee tick size or live order permission.
+
+    PrtdToTrad and market eligibility are preserved as fields; this parser
+    does not claim that the contract is currently order-eligible.
     """
-    if not isinstance(payload, bytes) or not payload:
-        raise ValueError("Original non-empty gzip payload required")
+    if not isinstance(payload, bytes) or not payload or not callable(decode_tick):
+        raise ValueError("Original gzip bytes and explicit tick decoder required")
     if (not isinstance(retrieved_at, datetime) or retrieved_at.tzinfo is None
             or retrieved_at.utcoffset() is None):
         raise ValueError("Aware retrieval timestamp required")
@@ -85,6 +92,9 @@ def parse_nse_cm_mii_master(payload, *, retrieved_at):
         lot_raw = row.get("NewBrdLotQty")
         tick_raw = row.get("BidIntrvl")
         updated_raw = row.get("UpdDt")
+        permitted_raw = row.get("PrtdToTrad")
+        status_raw = row.get("SctyStsNrmlMkt")
+        eligible_raw = row.get("ElgbltyNrmlMkt")
         if not isinstance(token, str) or not _TOKEN.fullmatch(token):
             raise ValueError("Invalid NSE cash token")
         if not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol):
@@ -95,12 +105,20 @@ def parse_nse_cm_mii_master(payload, *, retrieved_at):
             raise ValueError("Invalid NSE board lot quantity")
         if not isinstance(updated_raw, str) or not _TOKEN.fullmatch(updated_raw):
             raise ValueError("Invalid NSE record update timestamp")
+        if permitted_raw not in ("0", "1"):
+            raise ValueError("Invalid NSE permitted-to-trade flag")
+        if not isinstance(status_raw, str) or not status_raw.strip().isdigit():
+            raise ValueError("Invalid NSE normal-market status")
+        if eligible_raw not in ("0", "1"):
+            raise ValueError("Invalid NSE normal-market eligibility")
         try:
             record_updated_at = _NSE_EPOCH + timedelta(seconds=int(updated_raw))
         except (OverflowError, ValueError) as exc:
             raise ValueError("Invalid NSE record update timestamp") from exc
 
-        tick_size = decode_nse_cash_tick_paise(tick_raw)
+        tick_size = decode_tick(tick_raw)
+        if not isinstance(tick_size, Decimal) or not tick_size.is_finite() or tick_size <= 0:
+            raise ValueError("Explicit tick decoder must return a positive finite Decimal")
         if token in tokens or symbol in symbols:
             raise ValueError("Duplicate active NSE EQ token or symbol")
         tokens.add(token)
@@ -112,6 +130,10 @@ def parse_nse_cm_mii_master(payload, *, retrieved_at):
             token=token,
             isin=isin.strip(),
             record_updated_at=record_updated_at,
+            raw_bid_interval=tick_raw,
+            permitted_to_trade=permitted_raw == "1",
+            normal_market_status=status_raw,
+            normal_market_eligible=eligible_raw == "1",
         ))
 
     if not result:
