@@ -1,5 +1,6 @@
 """Offline Angel cash-master parser; no authentication or production adapter."""
 import json
+import math
 import re
 from decimal import Decimal
 from datetime import datetime
@@ -48,7 +49,8 @@ def parse_angel_cash_master(payload, *, retrieved_at, decode_tick):
         if not isinstance(raw_tick, str) or not raw_tick.strip():
             raise ValueError("Missing tick size")
         tick = decode_tick(raw_tick)
-        if not isinstance(tick, Decimal) or not tick.is_finite() or tick <= 0:
+        if (not isinstance(tick, Decimal) or not tick.is_finite() or tick <= 0
+                or not math.isfinite(float(tick)) or float(tick) <= 0):
             raise ValueError("Invalid decoded tick size")
         if token in tokens or symbol in symbols:
             raise ValueError("Duplicate token or symbol")
