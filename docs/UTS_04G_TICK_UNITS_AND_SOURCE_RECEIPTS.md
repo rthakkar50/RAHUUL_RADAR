@@ -170,3 +170,8 @@ No broker login, live quote subscription, live order, production catalogue publi
 **Decision:** The NSE CM cash tick unit mapping is cross-checked for the static daily MII cash security master and Angel NSE cash-equity source, using the official CM unit specification, current tick schedule, actual raw-field distributions, and exact 2,851-symbol data match. This is limited to offline cash-equity parsing and is not a universal feed-unit rule.
 
 Actual file provenance, HTTP receipts, and the required NSE Listed-only edition remain unverified. Production contract-catalog publication and live-order approval remain blocked.
+
+
+## UTS-04H follow-up (24-Dec-2026)
+
+The source unit mapping above is unchanged. UTS-04H adds the fail-closed HTTPS capture utility, strict HTTP receipt fields, the selected NSE-listed-only edition gate, sidecar loading and mocked network tests. Live source binaries could not be fetched from the isolated execution environment because DNS resolution failed. See `docs/UTS_04H_AUTHENTICATED_SOURCE_ACQUISITION.md`; no production approval is implied.
