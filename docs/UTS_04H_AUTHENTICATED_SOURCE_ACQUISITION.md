@@ -1,4 +1,4 @@
-# UTS-04H — Authenticated Source Acquisition and HTTP Receipt Capture
+# UTS-04H — HTTPS Source Acquisition and HTTP Receipt Capture
 
 **Date:** 2026-12-24  
 **Branch:** `dev`  
