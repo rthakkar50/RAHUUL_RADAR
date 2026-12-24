@@ -158,7 +158,8 @@ def test_5_paytm_failure_then_yahoo_success_identifies_yahoo():
     assert len(res) == 1
     assert res.provenance["provider"] == "YahooFinance (Fallback)"
     assert res.provenance["fallback_used"] is True
-    assert res.provenance["candle_timestamp_type"] == "open"
+    # A bare fallback list does not establish Yahoo candle timestamp semantics.
+    assert res.provenance["candle_timestamp_type"] is None
 
 
 # ── Test 6: Canonical symbol isolation (.NS vs .BO) ───────────────────────────
