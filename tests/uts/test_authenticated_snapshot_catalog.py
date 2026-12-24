@@ -3,11 +3,21 @@ import hmac
 import json
 import unittest
 from dataclasses import asdict, replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from strategy.uts.authenticated_snapshot_catalog import AuthenticatedSnapshotCatalog
 from strategy.uts.instrument_contract_resolver import UTSInstrumentContractResolver
-from tests.uts.test_instrument_contract_resolver import CONTRACT, IDENTITY, ROUTE, NOW
+from strategy.uts.instrument_contract_resolver import ContractIdentity, RouteBinding
+from strategy.uts.market_profiles import InstrumentContractSpec
+
+NOW = datetime(2026, 12, 24, tzinfo=timezone.utc)
+CONTRACT = InstrumentContractSpec(
+    symbol="RELIANCE", market_id="NSE_CASH", exchange_segment="NSE",
+    instrument_type="EQUITY", instrument_token="2885", lot_size=1,
+    quantity_step=1, point_value_per_quantity_unit=1.0, tick_size=0.05,
+    product="I", source="BROKER_INSTRUMENT_MASTER", retrieved_at=NOW)
+IDENTITY = ContractIdentity("NSE_CASH", "NSE", "EQUITY", "2885", "RELIANCE", "I")
+ROUTE = RouteBinding("PAYTM_PRIMARY", "NSE", "I")
 
 KEY = b"k" * 32
 
