@@ -164,6 +164,24 @@ class ReconciliationTests(unittest.TestCase):
         self.assertTrue(result.tick_unit_semantics_verified)
         self.assertFalse(result.production_catalog_approved)
 
+        mismatched_tick_payload = json.dumps([{
+            "token": "2885", "symbol": "RELIANCE-EQ", "exch_seg": "NSE",
+            "instrumenttype": "", "expiry": "", "lotsize": "1", "tick_size": "5",
+        }]).encode()
+        mismatched_receipt = AngelMasterReceipt(
+            ANGEL_MASTER_URL, NOW, 200, "application/json",
+            len(mismatched_tick_payload), sha256(mismatched_tick_payload).hexdigest(),
+        )
+        mismatched_batch = acquire_angel_cash_batch_offline(
+            mismatched_tick_payload, mismatched_receipt, approve_receipt=lambda *a: True,
+        )
+        with self.assertRaises(ValueError):
+            reconcile_angel_nse_cash_batches(
+                mismatched_batch, nse_batch, now_dt=NOW,
+                approve_angel_receipt=lambda *a: True,
+                approve_nse_reference=lambda *a: True,
+            )
+
         with self.assertRaises(ValueError):
             reconcile_angel_nse_cash_batches(
                 replace(angel_batch, raw_payload=angel_payload + b" "),
