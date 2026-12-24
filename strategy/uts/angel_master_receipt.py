@@ -42,6 +42,10 @@ def verify_angel_master_receipt(payload, receipt, *, approve):
         raise ValueError("Unexpected Angel final URL")
     if not isinstance(receipt.redirect_chain, tuple) or len(receipt.redirect_chain) > 3:
         raise ValueError("Invalid Angel redirect chain")
+    if receipt.redirect_chain and receipt.final_url != receipt.redirect_chain[-1]:
+        raise ValueError("Angel final URL does not match redirect chain")
+    if not receipt.redirect_chain and receipt.final_url and receipt.final_url != receipt.source_url:
+        raise ValueError("Unexpected Angel URL change without redirect evidence")
     for redirect_url in receipt.redirect_chain:
         parsed_redirect = urlparse(redirect_url)
         if (parsed_redirect.scheme != "https" or parsed_redirect.hostname not in allowed_hosts
