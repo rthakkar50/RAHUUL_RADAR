@@ -2,7 +2,8 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
-from strategy.uts.market_profiles import InstrumentContractSpec\nfrom strategy.uts.market_data_adapter import UTSMarketDataResult
+from strategy.uts.market_profiles import InstrumentContractSpec
+from strategy.uts.market_data_adapter import UTSMarketDataResult
 from strategy.uts.market_readiness import UTSMarketReadinessEngine, UTSProfiledMarketReadinessEngine
 
 NOW = datetime(2026, 12, 24, 5, 0, tzinfo=timezone.utc)
