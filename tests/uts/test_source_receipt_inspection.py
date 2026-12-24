@@ -10,6 +10,7 @@ from pathlib import Path
 from scripts.uts_inspect_source_receipts import inspect_capture_pair
 from strategy.uts.angel_master_receipt import ANGEL_MASTER_URL, AngelMasterReceipt
 from strategy.uts.nse_cm_source_receipt import NSE_REPORTS_PAGE, NSECMSourceReceipt
+from strategy.uts.source_acquisition import SourceAcquisitionError
 
 NOW = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)
 
@@ -73,7 +74,7 @@ class ReceiptInspectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             pair = self.make_pair(Path(directory))
             pair["angel_file"].write_bytes(b"tampered")
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(SourceAcquisitionError, "Receipt sidecar does not match exact payload bytes"):
                 inspect_capture_pair(**pair, now_dt=NOW)
 
     def test_combined_edition_fails_closed(self):
