@@ -34,7 +34,16 @@ NSE Circular NSE/MSD/67344 dated 28-Mar-2025 maps:
 Official circular:
 - https://nsearchives.nseindia.com/content/circulars/MSD67344.pdf
 
-The legacy `0/1` semantics are not promoted to a production order-permission rule by this stage. UTS preserves them as raw and reports routing semantics as unresolved. This avoids confusing an old, differently scoped security-file field definition with a complete modern MII authorization contract.
+NSE's earlier Capital Market `security.gz` specification identifies the existing `PermittedToTrade` values as `0 = Listed` and `1 = Permitted to trade`. The 2025 circular extends the existing field with value `2` for BSE-listed securities and maps the MII CSV's field 17 to `PrtdToTrad`. UTS therefore labels:
+- `0`: listed, not permitted to trade;
+- `1`: permitted to trade (still subject to the normal-market status/eligibility flags and live broker/exchange checks);
+- `2`: BSE-exclusive; only tradeable after alternative trading venue invocation.
+
+Sources:
+- https://nsearchives.nseindia.com/content/circulars/cmtr11581.htm
+- https://nsearchives.nseindia.com/content/circulars/MSD67344.pdf
+
+Even `PrtdToTrad=1` does not authorize a live order. The classifier deliberately returns `live_order_authorized=False` for every state.
 
 ## 3. Actual uploaded file distribution
 
@@ -68,8 +77,7 @@ No matched record in this uploaded file has status `2` (Open) or `5` (Stock Open
 Added `strategy/uts/nse_cm_market_state.py`:
 - maps status codes 1–6 to descriptive states from NSE's Oct-2026 FAQ;
 - maps the field-20 eligibility values 0/1 separately from status;
-- recognizes `PrtdToTrad=2` as BSE-exclusive requiring alternate venue invocation;
-- leaves `PrtdToTrad=0/1` routing semantics unresolved in this stage;
+- maps `PrtdToTrad=0` to listed/not permitted, `1` to permitted-to-trade, and `2` to BSE-exclusive requiring alternate venue invocation;
 - returns `live_order_authorized=False` for every record.
 
 Tests: `tests/uts/test_nse_cm_market_state.py` covers all state values, separate status/eligibility dimensions, BSE-exclusive value 2, unresolved 0/1 values, and unknown/missing-field rejection.
