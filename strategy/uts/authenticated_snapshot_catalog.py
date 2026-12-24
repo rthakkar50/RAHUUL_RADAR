@@ -85,7 +85,8 @@ class AuthenticatedSnapshotCatalog(TrustedInstrumentCatalog):
         now = self._clock()
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             return None
-        age = now.astimezone(timezone.utc) - _time(snapshot["issued_at"])
+        issued_at = _time(snapshot["issued_at"])
+        age = now.astimezone(timezone.utc) - issued_at
         if not timedelta(0) <= age <= self.MAX_AGE:
             return None
         records = snapshot["records"]
@@ -103,6 +104,8 @@ class AuthenticatedSnapshotCatalog(TrustedInstrumentCatalog):
                 return None
             fields = dict(record["contract"])
             fields["retrieved_at"] = _time(fields["retrieved_at"])
+            if fields["retrieved_at"] > issued_at:
+                return None
             contract = InstrumentContractSpec(**fields)
             record_identity = _identity(contract)
             if record_id in seen_ids or record_identity in seen_identities:
