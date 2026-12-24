@@ -120,6 +120,10 @@ def _fetch_https(url, *, allowed_hosts, max_bytes, timeout, referer, expected_pa
         final = _valid_https_url(final_url, allowed_hosts)
         if expected_path is not None and final.path != expected_path:
             raise SourceAcquisitionError("Final source URL path changed")
+        if expected_path is not None:
+            for redirect_url in redirects.redirect_chain:
+                if urlparse(redirect_url).path != expected_path:
+                    raise SourceAcquisitionError("Redirect changed the expected source file path")
         content_type = (response.headers.get("Content-Type") or "").strip()
         media_type = content_type.split(";", 1)[0].strip().lower()
         if not content_type or media_type in {"text/html", "application/xhtml+xml"}:
