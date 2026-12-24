@@ -161,7 +161,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(result.angel_payload_sha256, sha256(angel_payload).hexdigest())
         self.assertEqual(result.nse_payload_sha256, sha256(nse_payload).hexdigest())
         self.assertEqual(result.matched_symbols, 1)
-        self.assertTrue(result.tick_unit_semantics_verified)
+        self.assertTrue(result.tick_unit_mapping_crosschecked)
         self.assertFalse(result.production_catalog_approved)
 
         mismatched_tick_payload = json.dumps([{
