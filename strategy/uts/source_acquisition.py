@@ -29,8 +29,6 @@ from strategy.uts.nse_cm_source_receipt import (
     NSE_ARCHIVE_HOSTS,
     NSECMSourceReceipt,
 )
-from strategy.uts.angel_master_receipt import verify_angel_master_receipt
-from strategy.uts.nse_cm_source_receipt import verify_nse_cm_source_receipt
 from hashlib import sha256
 
 ANGEL_ALLOWED_HOSTS = frozenset({
