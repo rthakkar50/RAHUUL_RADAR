@@ -505,12 +505,15 @@ class TestQueueAndDatabaseWriter(unittest.TestCase):
             while time.monotonic() < deadline:
                 if os.path.exists(self.db_path):
                     try:
-                        with sqlite3.connect(self.db_path, timeout=0.2) as conn:
+                        conn = sqlite3.connect(self.db_path, timeout=0.2)
+                        try:
                             cur = conn.cursor()
                             cur.execute("PRAGMA journal_mode;")
                             journal_mode = str(cur.fetchone()[0]).lower()
                             cur.execute("SELECT name FROM sqlite_master WHERE type='table';")
                             tables = [row[0] for row in cur.fetchall()]
+                        finally:
+                            conn.close()
                     except sqlite3.OperationalError:
                         # The writer may still be applying the initial WAL/schema transaction.
                         time.sleep(0.05)
