@@ -105,10 +105,11 @@ def acquire_nse_cm_mii_offline(payload, receipt, *, approve_receipt):
     digest = verify_nse_cm_source_receipt(payload, receipt, approve=approve_receipt)
     from strategy.uts.angel_exchange_reconciliation import ExchangeReferenceBatch
     from strategy.uts.nse_cm_mii_master_parser import parse_nse_cm_mii_master
-    from strategy.uts.cash_tick_decoder import parse_raw_tick_decimal
+    from strategy.uts.cash_tick_decoder import decode_nse_mii_bid_interval_paise
 
     records = parse_nse_cm_mii_master(
-        payload, retrieved_at=receipt.retrieved_at, decode_tick=parse_raw_tick_decimal
+        payload, retrieved_at=receipt.retrieved_at,
+        decode_tick=decode_nse_mii_bid_interval_paise,
     )
     batch = ExchangeReferenceBatch(
         source_id="NSE_CM_MII_NSE_LISTED_RAW",
