@@ -194,6 +194,59 @@ class TestUTSMarketReadinessEndToEnd(unittest.TestCase):
         self.assertTrue(any("no order was dispatched or reserved" in reason.lower()
                             for reason in result.reasons))
 
+    def test_profiled_policy_rejections_never_fetch_or_reach_risk(self):
+        now = datetime.now(timezone.utc)
+        paytm = MultiTimeframePaytmProvider({})
+        live_risk = FakeLiveRiskEngine()
+        contract = InstrumentContractSpec(
+            symbol="TEST", market_id="NSE_CASH", exchange_segment="NSE",
+            instrument_type="EQUITY", instrument_token="TEST-TOKEN",
+            lot_size=1, quantity_step=1, point_value_per_quantity_unit=1.0,
+            tick_size=0.05, product="I", source="BROKER_INSTRUMENT_MASTER",
+            retrieved_at=now)
+        with patch.dict("os.environ", {"MARKET_PROVIDER": "paytm"}):
+            manager = MarketDataManager(
+                yahoo_provider=NeverCallYahoo(), paytm_provider=paytm,
+                config=SimpleNamespace(market_provider="paytm"))
+            engine = UTSProfiledMarketReadinessEngine(
+                market_data_adapter=UTSMarketDataAdapter(manager),
+                trade_readiness_engine=TradeReadinessEngine(
+                    strategy_controller=StrategyController(),
+                    position_sizing_engine=PositionSizingEngine(),
+                    risk_gate=UTSRiskGate(live_risk)))
+            base = dict(
+                market_id="NSE_CASH", trading_style="INTRADAY",
+                provider="PaytmMoney", contract=contract, symbol="TEST",
+                expected_account_id=ACCOUNT_ID, equity_snapshot=None,
+                sector="GENERAL", order_type="MARKET", now_dt=now)
+            cases = (
+                ("unknown market", {"market_id": "UNKNOWN"}, "Unsupported"),
+                ("unknown style", {"trading_style": "UNKNOWN"}, "Unsupported"),
+                ("symbol mismatch", {"symbol": "OTHER"}, "symbol mismatch"),
+                ("fallback override", {"allow_fallback": True}, "protected"),
+                ("mixed-provider override", {"require_single_provider": False}, "protected"),
+                ("provider allowlist override", {"allowed_providers_by_timeframe": {
+                    "1h": ("YahooFinance",)}}, "protected"),
+                ("timeframe override", {"required_timeframes": ("5m",)}, "protected"),
+                ("product mismatch", {"product": "C"}, "does not match"),
+                ("quantity mismatch", {"quantity_step": 2}, "does not match"),
+                ("point-value mismatch", {"point_value_per_quantity_unit": 2.0}, "does not match"),
+                ("invalid timestamp", {"timestamp_contract_overrides": {"1h": "unknown"}},
+                 "Invalid timeframe configuration"),
+                ("non-required timestamp", {"timestamp_contract_overrides": {"1m": "close"}},
+                 "Invalid timeframe configuration"),
+            )
+            for label, changes, expected_reason in cases:
+                with self.subTest(label=label):
+                    result = engine.evaluate_profiled(**{**base, **changes})
+                    self.assertEqual(result.status, "REJECTED")
+                    self.assertFalse(result.risk_approved)
+                    self.assertFalse(result.execution_eligible)
+                    self.assertIsNone(result.trade_readiness)
+                    self.assertIn(expected_reason, " | ".join(result.reasons))
+            self.assertEqual(paytm.calls, [])
+            self.assertEqual(live_risk.requests, [])
+
     def test_paytm_fallback_does_not_inherit_paytm_timestamp_semantics(self):
         provider = PaytmMoneyProvider()
         rows = rising_series(count=3)
