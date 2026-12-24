@@ -3,6 +3,7 @@ import unittest
 from datetime import datetime, timezone
 from hashlib import sha256
 
+from strategy.uts.cash_tick_decoder import decode_nse_mii_bid_interval_paise
 from strategy.uts.nse_cm_source_receipt import (
     NSE_REPORTS_PAGE,
     NSECMSourceReceipt,
@@ -74,7 +75,11 @@ class NSECMSourceReceiptTests(unittest.TestCase):
         self.assertEqual(batch.source_id, "NSE_CM_MII_NSE_LISTED_RAW")
         self.assertEqual(batch.raw_payload, payload)
         self.assertEqual(batch.records[0].symbol, "RELIANCE")
-        self.assertEqual(batch.records[0].tick_size, __import__("decimal").Decimal("10"))
+        self.assertEqual(batch.records[0].tick_size, __import__("decimal").Decimal("0.10"))
+        self.assertEqual(
+            batch.records[0].tick_size,
+            decode_nse_mii_bid_interval_paise(batch.records[0].raw_bid_interval),
+        )
         self.assertEqual(batch.records[0].raw_bid_interval, "10")
         self.assertEqual(batch.records[0].raw_tick_sz, "")
 
