@@ -233,7 +233,7 @@ def download_nse_cm_mii_master(source_url, *, report_edition, timeout=90):
             expected_path=expected_path,
         )
     )
-    if not payload.startswith(b"\\x1f\\x8b"):
+    if not payload.startswith(b"\x1f\x8b"):
         raise SourceAcquisitionError("NSE MII response is not a gzip file")
     disposition_name = _header_filename(disposition)
     if disposition_name and disposition_name != filename:
