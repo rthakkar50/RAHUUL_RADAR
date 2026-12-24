@@ -37,6 +37,10 @@ class NSECMSourceReceipt:
     content_type: str
     byte_length: int
     payload_sha256: str
+    final_url: str = ""
+    redirect_chain: tuple = ()
+    content_length_header: int | None = None
+    content_disposition: str = ""
 
 
 def make_user_upload_manifest(payload, file_name):
@@ -82,8 +86,24 @@ def verify_nse_cm_source_receipt(payload, receipt, *, approve):
     if not re.fullmatch(r"NSE_CM_security_\d{8}\.csv\.gz", receipt.file_name):
         raise ValueError("Unexpected NSE MII filename")
     parsed = urlparse(receipt.source_url)
-    if parsed.scheme != "https" or parsed.hostname not in NSE_ARCHIVE_HOSTS or not parsed.path.endswith("/" + receipt.file_name):
+    expected_path = "/content/cm/" + receipt.file_name
+    if parsed.scheme != "https" or parsed.hostname not in NSE_ARCHIVE_HOSTS or parsed.path != expected_path:
         raise ValueError("Unverified NSE archive URL")
+    final_url = receipt.final_url or receipt.source_url
+    parsed_final = urlparse(final_url)
+    if parsed_final.scheme != "https" or parsed_final.hostname not in NSE_ARCHIVE_HOSTS or parsed_final.path != expected_path:
+        raise ValueError("Unverified NSE final URL")
+    if not isinstance(receipt.redirect_chain, tuple) or len(receipt.redirect_chain) > 3:
+        raise ValueError("Invalid NSE redirect chain")
+    for redirect_url in receipt.redirect_chain:
+        parsed_redirect = urlparse(redirect_url)
+        if parsed_redirect.scheme != "https" or parsed_redirect.hostname not in NSE_ARCHIVE_HOSTS:
+            raise ValueError("Untrusted NSE redirect")
+    if receipt.content_length_header is not None and (
+        type(receipt.content_length_header) is not int
+        or receipt.content_length_header != len(payload)
+    ):
+        raise ValueError("NSE Content-Length header mismatch")
     if not isinstance(receipt.retrieved_at, datetime) or receipt.retrieved_at.tzinfo is None or receipt.retrieved_at.utcoffset() is None:
         raise ValueError("Aware NSE retrieval timestamp required")
     if type(receipt.http_status) is not int or receipt.http_status != 200:
