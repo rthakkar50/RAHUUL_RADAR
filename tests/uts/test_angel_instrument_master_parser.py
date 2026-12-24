@@ -23,6 +23,11 @@ class AngelParserTests(unittest.TestCase):
         self.assertEqual(contract.quantity_step, 1)
         self.assertEqual(contract.retrieved_at, NOW)
 
+    def test_official_sample_shape_accepts_blank_instrument_type(self):
+        row = dict(ROW, instrumenttype="", tick_size="5.000000")
+        records = parse([row], decoder=lambda value: Decimal(value) / Decimal(100))
+        self.assertEqual(records[0][1].tick_size, 0.05)
+
     def test_missing_or_invalid_metadata(self):
         for field, value in (("token", "0"), ("lotsize", "0"), ("tick_size", ""),
                              ("tick_size", "NaN"), ("tick_size", "-1"),
