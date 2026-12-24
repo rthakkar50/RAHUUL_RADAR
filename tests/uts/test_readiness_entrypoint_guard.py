@@ -13,6 +13,7 @@ def legacy_references(source, filename='<source>'):
     module_aliases = set()
     import_module_aliases = set()
     importlib_aliases = set()
+    builtin_import_aliases = {'__import__'}
     findings = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == MODULE:
@@ -30,10 +31,16 @@ def legacy_references(source, filename='<source>'):
                 if alias.name == 'importlib':
                     importlib_aliases.add(alias.asname or alias.name)
     for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in builtin_import_aliases:
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    builtin_import_aliases.add(target.id)
         if isinstance(node, ast.Call):
             fn = node.func
             dynamic = (isinstance(fn, ast.Name) and fn.id in import_module_aliases or isinstance(fn, ast.Attribute) and fn.attr == 'import_module' and isinstance(fn.value, ast.Name) and fn.value.id in importlib_aliases)
-            if dynamic and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == MODULE:
+            literal_module_import = (isinstance(fn, ast.Name) and fn.id in builtin_import_aliases
+                and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == MODULE)
+            if (dynamic or literal_module_import) and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == MODULE:
                 findings.append((node.lineno, 'dynamic readiness import; review manually'))
             if isinstance(fn, ast.Name) and fn.id == 'getattr' and any(isinstance(arg, ast.Constant) and arg.value == LEGACY for arg in node.args):
                 findings.append((node.lineno, 'dynamic legacy lookup; review manually'))
@@ -67,6 +74,8 @@ class ReadinessEntrypointGuardTests(unittest.TestCase):
         for source in (
             "import importlib\nimportlib.import_module('strategy.uts.market_readiness')",
             "from importlib import import_module as load\nload('strategy.uts.market_readiness')",
+            "__import__('strategy.uts.market_readiness')",
+            "load_module = __import__\nload_module('strategy.uts.market_readiness')",
             "getattr(module, 'UTSMarketReadinessEngine')",
         ):
             with self.subTest(source=source):
