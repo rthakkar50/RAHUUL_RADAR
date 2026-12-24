@@ -56,6 +56,8 @@ For the raw-comparison batch, the parser uses `parse_raw_tick_decimal`; this val
 
 ### Reconciliation binding
 
+`reconcile_angel_nse_cash_batches` is the combined entry point. It re-verifies the Angel receipt, re-hashes and re-parses the exact Angel JSON bytes, and compares the result with the immutable Angel batch rows before calling the NSE reconciliation path.
+
 For source ID `NSE_CM_MII_NSE_LISTED_RAW`, `reconcile_angel_cash`:
 1. requires the attached NSE receipt;
 2. validates receipt and independent approval;
@@ -79,7 +81,7 @@ The parser preserves `PrtdToTrad`, `SctyStsNrmlMkt`, and `ElgbltyNrmlMkt` as raw
 
 - `tests/uts/test_nse_cm_source_receipt.py`: upload-only manifest, hash tampering, wrong edition, wrong URL, invalid HTTP status, unapproved callback, and successful receipt-bound parsing.
 - `tests/uts/test_cash_tick_decoder_and_nse_cm_parser.py`: explicit decoder requirement, raw field preservation, raw trading-status flags and malformed MII rows.
-- `tests/uts/test_angel_exchange_reconciliation.py`: NSE receipt required and record rows must reparse exactly from the attached payload.
+- `tests/uts/test_angel_exchange_reconciliation.py`: NSE receipt required, record rows must reparse exactly from the attached payload, and both Angel/NSE receipts are reverified in the combined offline entry point.
 
 ## 6. CI and deployment status
 
@@ -87,7 +89,7 @@ Prior UTS-04D runs:
 - parser/tests: Run 51601993029 — SUCCESS.
 - reconciliation report: Run 51602362541 — SUCCESS.
 
-UTS-04E code/test commits are subject to the current Enterprise CI workflow. Final CI must be checked before this stage is marked complete.
+UTS-04E code/test commits are subject to the current Enterprise CI workflow. The first intermediate commits failed collection because tests still imported the removed paise decoder; the tests were updated to raw-only semantics. Run 51604979517 (pre-dual-source wrapper) still needs final confirmation, and Run 51605581346 covers the latest dual-receipt implementation. Final CI must be checked before this stage is marked complete.
 
 No broker authentication, live quote subscription, live order, service restart, production catalogue update, or deployment is authorized by this stage.
 
