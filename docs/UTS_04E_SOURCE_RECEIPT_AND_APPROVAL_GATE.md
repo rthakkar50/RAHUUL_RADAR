@@ -89,7 +89,12 @@ Prior UTS-04D runs:
 - parser/tests: Run 51601993029 — SUCCESS.
 - reconciliation report: Run 51602362541 — SUCCESS.
 
-UTS-04E code/test commits are subject to the current Enterprise CI workflow. The first intermediate commits failed collection because tests still imported the removed paise decoder; the tests were updated to raw-only semantics. Run 51604979517 (pre-dual-source wrapper) still needs final confirmation, and Run 51605581346 covers the latest dual-receipt implementation. Final CI must be checked before this stage is marked complete.
+UTS-04E verification:
+- Run 51604979517 — SUCCESS for the NSE receipt parser/reconciliation and pre-combined-entry-point implementation.
+- Run 51605581346 — in progress for the first combined dual-receipt implementation.
+- Run 51605735887 — latest run after correcting the dual-source fixture line endings; final result pending.
+
+Intermediate earlier commits failed collection because an outdated test still imported the removed paise decoder. A later test fixture newline defect was also caught and corrected. These intermediate failures are not treated as final validation. The latest CI run must pass before Stage 04E is marked complete.
 
 No broker authentication, live quote subscription, live order, service restart, production catalogue update, or deployment is authorized by this stage.
 
