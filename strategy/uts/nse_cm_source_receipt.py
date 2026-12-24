@@ -10,7 +10,7 @@ from hmac import compare_digest
 from urllib.parse import urlparse
 import re
 
-NSE_REPORTS_PAGE = "https://www.nseindia.com/all-reports"
+NSE_REPORTS_PAGE = "https://www.nseindia.in/all-reports"
 NSE_ARCHIVE_HOSTS = frozenset({"nsearchives.nseindia.com", "www.nseindia.com"})
 
 
