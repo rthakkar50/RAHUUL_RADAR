@@ -247,6 +247,57 @@ class TestUTSMarketReadinessEndToEnd(unittest.TestCase):
             self.assertEqual(paytm.calls, [])
             self.assertEqual(live_risk.requests, [])
 
+    def test_real_manager_rejects_stale_or_unsupported_contract_before_any_fetch_or_risk(self):
+        now = datetime.now(timezone.utc)
+        candles = {
+            "1h": rising_series(interval_minutes=60, now=now),
+            "15m": rising_series(interval_minutes=15, now=now),
+            "5m": rising_series(interval_minutes=5, now=now),
+        }
+        invalid_contracts = (
+            InstrumentContractSpec(
+                symbol="TEST", market_id="NSE_CASH", exchange_segment="NSE",
+                instrument_type="EQUITY", instrument_token="TEST-TOKEN",
+                lot_size=1, quantity_step=1, point_value_per_quantity_unit=1.0,
+                tick_size=0.05, product="I", source="BROKER_INSTRUMENT_MASTER",
+                retrieved_at=now - timedelta(hours=25)),
+            InstrumentContractSpec(
+                symbol="TEST", market_id="NSE_CASH", exchange_segment="NSE",
+                instrument_type="EQUITY", instrument_token="TEST-TOKEN",
+                lot_size=1, quantity_step=1, point_value_per_quantity_unit=1.0,
+                tick_size=0.05, product="NRML", source="BROKER_INSTRUMENT_MASTER",
+                retrieved_at=now),
+        )
+
+        for contract in invalid_contracts:
+            with self.subTest(contract=contract):
+                paytm = MultiTimeframePaytmProvider(candles)
+                live_risk = FakeLiveRiskEngine()
+                strategy = StrategyController()
+                with patch.dict("os.environ", {"MARKET_PROVIDER": "paytm"}):
+                    manager = MarketDataManager(
+                        yahoo_provider=NeverCallYahoo(), paytm_provider=paytm,
+                        config=SimpleNamespace(market_provider="paytm"))
+                    engine = UTSProfiledMarketReadinessEngine(
+                        market_data_adapter=UTSMarketDataAdapter(manager),
+                        trade_readiness_engine=TradeReadinessEngine(
+                            strategy_controller=strategy,
+                            position_sizing_engine=PositionSizingEngine(),
+                            risk_gate=UTSRiskGate(live_risk)))
+                    result = engine.evaluate_profiled(
+                        market_id="NSE_CASH", trading_style="INTRADAY",
+                        provider="PaytmMoney", contract=contract, symbol="TEST",
+                        expected_account_id=ACCOUNT_ID, equity_snapshot=None,
+                        sector="GENERAL", order_type="MARKET", now_dt=now)
+
+                self.assertEqual(result.status, "REJECTED")
+                self.assertFalse(result.risk_approved)
+                self.assertFalse(result.execution_eligible)
+                self.assertIsNone(result.market_data)
+                self.assertIsNone(result.trade_readiness)
+                self.assertEqual(paytm.calls, [])
+                self.assertEqual(live_risk.requests, [])
+
     def test_paytm_fallback_does_not_inherit_paytm_timestamp_semantics(self):
         provider = PaytmMoneyProvider()
         rows = rising_series(count=3)
