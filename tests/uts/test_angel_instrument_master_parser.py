@@ -32,7 +32,7 @@ class AngelParserTests(unittest.TestCase):
         for field, value in (("token", "0"), ("lotsize", "0"), ("tick_size", ""),
                              ("tick_size", "NaN"), ("tick_size", "-1"),
                              ("tick_size", "1e9999"), ("expiry", None),
-                             ("instrumenttype", ""), ("symbol", "reliance-EQ")):
+                             ("instrumenttype", None), ("symbol", "reliance-EQ")):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 parse([dict(ROW, **{field: value})])
 
