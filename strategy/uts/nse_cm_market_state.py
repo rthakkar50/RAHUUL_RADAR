@@ -1,11 +1,10 @@
 """NSE CM MII market-state interpretation without live-order authorization.
 
 Status/eligibility meanings follow NSE's Oct-2026 CM pre-open FAQ. The
-MII PrtdToTrad value 2 is identified by NSE circular NSE/MSD/67344 (2025)
-as BSE-listed, tradeable only when the alternative venue is invoked.
-Values 0/1 are preserved but deliberately not interpreted here: the uploaded
-NSE MII sample plus these references are insufficient to approve their live
-order semantics for a production routing decision.
+MII PrtdToTrad values 0/1 follow the older NSE Capital Market security.gz
+field definition (listed / permitted to trade). Value 2 is identified by NSE
+circular NSE/MSD/67344 (2025) as BSE-listed, tradeable only when the alternative
+venue is invoked. These are snapshot descriptors, not live order authorization.
 """
 from dataclasses import dataclass
 
