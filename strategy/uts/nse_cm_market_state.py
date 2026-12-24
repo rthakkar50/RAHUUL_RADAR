@@ -57,10 +57,11 @@ def classify_nse_cm_market_state(
     if eligibility is None:
         raise ValueError("Unknown NSE MII normal-market eligibility")
 
-    if permitted_to_trade_raw == "2":
-        venue_restriction = "BSE_EXCLUSIVE_REQUIRES_ALTERNATE_VENUE_INVOCATION"
-    else:
-        venue_restriction = "PERMITTED_TO_TRADE_SEMANTICS_NOT_APPROVED_FOR_ROUTING"
+    venue_restriction = {
+        "0": "LISTED_NOT_PERMITTED_TO_TRADE",
+        "1": "PERMITTED_TO_TRADE",
+        "2": "BSE_EXCLUSIVE_REQUIRES_ALTERNATE_VENUE_INVOCATION",
+    }[permitted_to_trade_raw]
 
     return NSECMMarketStateSnapshot(
         permitted_to_trade_raw=permitted_to_trade_raw,
