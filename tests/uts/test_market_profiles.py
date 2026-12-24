@@ -315,5 +315,44 @@ class TestUTSMarketProfileRegistry(unittest.TestCase):
         self.assertTrue(any("expired" in item.lower() for item in reasons))
 
 
+    def test_malformed_contract_field_types_fail_closed_without_exceptions(self):
+        malformed = (
+            cash_contract(symbol=None),
+            cash_contract(market_id=None),
+            cash_contract(exchange_segment=123),
+            cash_contract(instrument_type=None),
+            cash_contract(instrument_token=None),
+            cash_contract(product=None),
+            cash_contract(source=None),
+            cash_contract(expiry=123),
+            cash_contract(retrieved_at="2026-12-23T10:00:00+00:00"),
+            cash_contract(retrieved_at=datetime(2026, 12, 23, 10, 0)),
+            cash_contract(point_value_per_quantity_unit=10 ** 1000),
+            cash_contract(tick_size=10 ** 1000),
+        )
+        for contract in malformed:
+            with self.subTest(contract=contract):
+                valid, reasons = UTSMarketProfileRegistry.validate_contract_spec(
+                    market_id="NSE_CASH", contract=contract, now_dt=NOW)
+                self.assertFalse(valid)
+                self.assertTrue(reasons)
+
+    def test_invalid_now_datetime_fails_closed_without_exceptions(self):
+        for invalid_now in ("2026-12-23T10:00:00Z", datetime(2026, 12, 23, 10, 0)):
+            with self.subTest(now_dt=invalid_now):
+                valid, reasons = UTSMarketProfileRegistry.validate_contract_spec(
+                    market_id="NSE_CASH", contract=cash_contract(), now_dt=invalid_now)
+                self.assertFalse(valid)
+                self.assertTrue(any("now_dt must be a timezone-aware datetime" in reason
+                                    for reason in reasons))
+
+                compatibility = UTSMarketProfileRegistry.assess_compatibility(
+                    market_id="NSE_CASH", trading_style="INTRADAY",
+                    provider="PaytmMoney", contract=cash_contract(), now_dt=invalid_now)
+                self.assertEqual(compatibility.status, "REJECTED")
+                self.assertTrue(any("now_dt must be a timezone-aware datetime" in reason
+                                    for reason in compatibility.reasons))
+
+
 if __name__ == "__main__":
     unittest.main()
