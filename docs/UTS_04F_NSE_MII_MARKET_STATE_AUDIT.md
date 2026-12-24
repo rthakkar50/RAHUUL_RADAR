@@ -84,9 +84,19 @@ Tests: `tests/uts/test_nse_cm_market_state.py` covers all state values, separate
 
 ## 5. Tick size remains unapproved
 
-NSE circular NSE/CMTR/67133 says applicable CM tick size is available in the security files and must be refreshed on the effective date. The circular also gives the price-linked tick-size schedule. The uploaded MII CSV's `TickSz` column is blank, and raw `BidIntrvl` matches Angel's raw `tick_size` for the 2,851 common symbols.
+NSE's Capital Market Consolidated Circular dated 28-Apr-2026 (Part C, section 3.3) says applicable tick size is security-specific, reviewed monthly using the previous month's last trading-day close, and loaded from the security files including `NSE_CM_security_ddmmyyyy.csv.gz`. Its price-linked schedule for non-ETF EQ-series shares is:
 
-The circular does not, in the cited passages, specify the unit encoding for this MII CSV's `BidIntrvl` field. Accordingly, no paise-to-rupee conversion is approved in UTS:
+| Reference security price | Tick size (₹) |
+|---|---:|
+| Below 250 | 0.01 |
+| 250 to 1,000 | 0.05 |
+| Above 1,000 to 5,000 | 0.10 |
+| Above 5,000 to 10,000 | 0.50 |
+| Above 10,000 to 20,000 | 1.00 |
+| Above 20,000 | 5.00 |
+
+The uploaded MII CSV's `TickSz` column is blank, and raw `BidIntrvl` matches Angel's raw `tick_size` for the 2,851 common symbols. The current circular does not define the numeric unit encoding of this MII CSV's `BidIntrvl` column in the cited section. Therefore no paise-to-rupee conversion is approved in UTS:
+- https://avantiscdnprodstorage.blob.core.windows.net/legalupdatedocs/55296/NSE-issued-a-circular-regarding-the-Capital-Market-Consolidated-Circular-April282026.pdf
 - https://nsearchives.nseindia.com/content/circulars/CMTR67133.pdf
 
 ## 6. Remaining live-order requirements
