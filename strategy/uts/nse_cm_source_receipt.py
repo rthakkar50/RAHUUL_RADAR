@@ -97,7 +97,8 @@ def verify_nse_cm_source_receipt(payload, receipt, *, approve):
         raise ValueError("Invalid NSE redirect chain")
     for redirect_url in receipt.redirect_chain:
         parsed_redirect = urlparse(redirect_url)
-        if parsed_redirect.scheme != "https" or parsed_redirect.hostname not in NSE_ARCHIVE_HOSTS:
+        if (parsed_redirect.scheme != "https" or parsed_redirect.hostname not in NSE_ARCHIVE_HOSTS
+                or parsed_redirect.path != expected_path):
             raise ValueError("Untrusted NSE redirect")
     if receipt.content_length_header is not None and (
         type(receipt.content_length_header) is not int
@@ -110,6 +111,13 @@ def verify_nse_cm_source_receipt(payload, receipt, *, approve):
         raise ValueError("NSE download HTTP status must be 200")
     if not isinstance(receipt.content_type, str) or not receipt.content_type.strip():
         raise ValueError("NSE response Content-Type required")
+    if receipt.content_disposition:
+        from email.message import Message
+        disposition = Message()
+        disposition["content-disposition"] = receipt.content_disposition
+        disposition_name = disposition.get_filename()
+        if disposition_name and disposition_name != receipt.file_name:
+            raise ValueError("NSE Content-Disposition filename mismatch")
     if type(receipt.byte_length) is not int or receipt.byte_length != len(payload):
         raise ValueError("NSE payload length mismatch")
     digest = sha256(payload).hexdigest()
