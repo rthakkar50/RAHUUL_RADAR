@@ -16,6 +16,7 @@ from strategy.uts.angel_exchange_reconciliation import ExchangeCashReference
 _REQUIRED = {
     "FinInstrmId", "TckrSymb", "SctySrs", "ISIN",
     "NewBrdLotQty", "BidIntrvl", "UpdDt", "DelFlg",
+    "PrtdToTrad", "SctyStsNrmlMkt", "ElgbltyNrmlMkt",
 }
 _TOKEN = re.compile(r"[1-9][0-9]*")
 _SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9&-]*")
@@ -31,9 +32,9 @@ class NSECashMasterRecord(ExchangeCashReference):
     isin: str
     record_updated_at: datetime
     raw_bid_interval: str
-    permitted_to_trade: bool
-    normal_market_status: str
-    normal_market_eligible: bool
+    permitted_to_trade_raw: str
+    normal_market_status_raw: str
+    normal_market_eligible_raw: str
 
 
 def parse_nse_cm_mii_master(payload, *, retrieved_at, decode_tick):
@@ -44,8 +45,8 @@ def parse_nse_cm_mii_master(payload, *, retrieved_at, decode_tick):
     parse_raw_tick_decimal (which performs no unit conversion). Do not treat
     that raw numeric as a rupee tick size or live order permission.
 
-    PrtdToTrad and market eligibility are preserved as fields; this parser
-    does not claim that the contract is currently order-eligible.
+    Trading/eligibility values are preserved verbatim; no order eligibility
+    is inferred from this offline reference parser.
     """
     if not isinstance(payload, bytes) or not payload or not callable(decode_tick):
         raise ValueError("Original gzip bytes and explicit tick decoder required")
@@ -105,12 +106,12 @@ def parse_nse_cm_mii_master(payload, *, retrieved_at, decode_tick):
             raise ValueError("Invalid NSE board lot quantity")
         if not isinstance(updated_raw, str) or not _TOKEN.fullmatch(updated_raw):
             raise ValueError("Invalid NSE record update timestamp")
-        if permitted_raw not in ("0", "1"):
-            raise ValueError("Invalid NSE permitted-to-trade flag")
+        if not isinstance(permitted_raw, str) or not permitted_raw.strip():
+            raise ValueError("Missing NSE permitted-to-trade raw field")
         if not isinstance(status_raw, str) or not status_raw.strip().isdigit():
-            raise ValueError("Invalid NSE normal-market status")
-        if eligible_raw not in ("0", "1"):
-            raise ValueError("Invalid NSE normal-market eligibility")
+            raise ValueError("Invalid NSE normal-market status raw field")
+        if not isinstance(eligible_raw, str) or not eligible_raw.strip():
+            raise ValueError("Missing NSE normal-market eligibility raw field")
         try:
             record_updated_at = _NSE_EPOCH + timedelta(seconds=int(updated_raw))
         except (OverflowError, ValueError) as exc:
@@ -131,9 +132,9 @@ def parse_nse_cm_mii_master(payload, *, retrieved_at, decode_tick):
             isin=isin.strip(),
             record_updated_at=record_updated_at,
             raw_bid_interval=tick_raw,
-            permitted_to_trade=permitted_raw == "1",
-            normal_market_status=status_raw,
-            normal_market_eligible=eligible_raw == "1",
+            permitted_to_trade_raw=permitted_raw,
+            normal_market_status_raw=status_raw,
+            normal_market_eligible_raw=eligible_raw,
         ))
 
     if not result:
