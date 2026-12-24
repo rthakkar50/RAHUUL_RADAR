@@ -1,6 +1,10 @@
 import gzip
 import json
 import unittest
+import tempfile
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
 from email.message import Message
 from hashlib import sha256
 from unittest.mock import patch
@@ -14,6 +18,8 @@ from strategy.uts.source_acquisition import (
     _AllowlistedRedirectHandler,
     download_angel_master,
     download_nse_cm_mii_master,
+    load_angel_capture,
+    load_nse_cm_capture,
 )
 
 
@@ -110,6 +116,23 @@ class SourceAcquisitionTests(unittest.TestCase):
             sha256(payload).hexdigest(),
         )
 
+        with tempfile.TemporaryDirectory() as directory:
+            payload_path = Path(directory) / "OpenAPIScripMaster.json"
+            receipt_path = Path(directory) / "OpenAPIScripMaster.json.receipt.json"
+            payload_path.write_bytes(payload)
+            receipt_path.write_text(json.dumps({
+                "schema": "RAHUUL_RADAR_UTS_HTTP_CAPTURE_V1",
+                "source_kind": "ANGEL_ONE_DAILY_INSTRUMENT_MASTER",
+                "approval_status": "PENDING_INDEPENDENT_REVIEW",
+                "receipt": asdict(captured.receipt),
+            }, default=lambda value: value.isoformat() if isinstance(value, datetime) else None))
+            loaded = load_angel_capture(payload_path, receipt_path)
+            self.assertEqual(loaded.payload, payload)
+            self.assertEqual(loaded.receipt, captured.receipt)
+            payload_path.write_bytes(payload + b" ")
+            with self.assertRaises(SourceAcquisitionError):
+                load_angel_capture(payload_path, receipt_path)
+
     def test_nse_capture_requires_named_edition_and_binds_archive_file(self):
         payload = nse_payload()
         filename = "NSE_CM_security_23122026.csv.gz"
@@ -141,6 +164,25 @@ class SourceAcquisitionTests(unittest.TestCase):
             ),
             sha256(payload).hexdigest(),
         )
+
+        with tempfile.TemporaryDirectory() as directory:
+            payload_path = Path(directory) / filename
+            receipt_path = Path(directory) / (filename + ".receipt.json")
+            payload_path.write_bytes(payload)
+            receipt_path.write_text(json.dumps({
+                "schema": "RAHUUL_RADAR_UTS_HTTP_CAPTURE_V1",
+                "source_kind": "NSE_CM_MII_NSE_LISTED_SECURITIES",
+                "approval_status": "PENDING_INDEPENDENT_REVIEW",
+                "receipt": asdict(captured.receipt),
+            }, default=lambda value: value.isoformat() if isinstance(value, datetime) else None))
+            loaded = load_nse_cm_capture(payload_path, receipt_path)
+            self.assertEqual(loaded.payload, payload)
+            self.assertEqual(loaded.receipt, captured.receipt)
+            document = json.loads(receipt_path.read_text(encoding="utf-8"))
+            document["approval_status"] = "APPROVED"
+            receipt_path.write_text(json.dumps(document), encoding="utf-8")
+            with self.assertRaises(SourceAcquisitionError):
+                load_nse_cm_capture(payload_path, receipt_path)
 
     def test_combined_nse_edition_is_rejected_before_network_request(self):
         with patch("strategy.uts.source_acquisition.build_opener") as build:
