@@ -56,7 +56,7 @@ For the raw-comparison batch, the parser uses `parse_raw_tick_decimal`; this val
 
 ### Reconciliation binding
 
-`reconcile_angel_nse_cash_batches` is the combined entry point. It re-verifies the Angel receipt, re-hashes and re-parses the exact Angel JSON bytes, and compares the result with the immutable Angel batch rows before calling the NSE reconciliation path.
+`reconcile_angel_nse_cash_batches` is the combined entry point. It re-verifies both source receipts, checks both source timestamps against the 24-hour freshness policy, re-hashes and re-parses both exact raw files, and compares immutable raw rows. It checks symbol, token, lot size and raw tick field equality. It returns `RawInstrumentReconciliationResult` with both hashes and match count; `tick_units_approved=False` and `production_catalog_approved=False` are explicit defaults. It does not build a production contract specification.
 
 For source ID `NSE_CM_MII_NSE_LISTED_RAW`, `reconcile_angel_cash`:
 1. requires the attached NSE receipt;
@@ -81,7 +81,7 @@ The parser preserves `PrtdToTrad`, `SctyStsNrmlMkt`, and `ElgbltyNrmlMkt` as raw
 
 - `tests/uts/test_nse_cm_source_receipt.py`: upload-only manifest, hash tampering, wrong edition, wrong URL, invalid HTTP status, unapproved callback, and successful receipt-bound parsing.
 - `tests/uts/test_cash_tick_decoder_and_nse_cm_parser.py`: explicit decoder requirement, raw field preservation, raw trading-status flags and malformed MII rows.
-- `tests/uts/test_angel_exchange_reconciliation.py`: NSE receipt required, record rows must reparse exactly from the attached payload, and both Angel/NSE receipts are reverified in the combined offline entry point.
+- `tests/uts/test_angel_exchange_reconciliation.py`: NSE receipt required, record rows must reparse exactly from the attached payload, both Angel/NSE receipts are reverified, stale/future Angel receipts are rejected, and the raw match result explicitly does not grant tick-unit or catalog approval.
 
 ## 6. CI and deployment status
 
@@ -92,7 +92,9 @@ Prior UTS-04D runs:
 UTS-04E verification:
 - Run 51604979517 — SUCCESS for the NSE receipt parser/reconciliation and pre-combined-entry-point implementation.
 - Run 51605581346 — in progress for the first combined dual-receipt implementation.
-- Run 51605735887 — latest run after correcting the dual-source fixture line endings; final result pending.
+- Run 51605735887 — pre-raw-record refactor run; final result pending at time of this update.
+- Run 51605910107 — receipt freshness check run; final result pending.
+- New raw-record refactor/test commits trigger a further Enterprise CI run; its ID/result must be checked after GitHub registers it.
 
 Intermediate earlier commits failed collection because an outdated test still imported the removed paise decoder. A later test fixture newline defect was also caught and corrected. These intermediate failures are not treated as final validation. The latest CI run must pass before Stage 04E is marked complete.
 
