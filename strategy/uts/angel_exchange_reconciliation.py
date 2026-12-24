@@ -41,7 +41,7 @@ class RawInstrumentReconciliationResult:
     angel_payload_sha256: str
     nse_payload_sha256: str
     matched_symbols: int
-    tick_units_approved: bool = False
+    tick_unit_semantics_verified: bool = False
     production_catalog_approved: bool = False
 
 
@@ -73,7 +73,7 @@ def reconcile_angel_cash(records, reference, *, now_dt, approve_reference):
     digest = sha256(reference.raw_payload).hexdigest()
 
     if reference.source_id == "NSE_CM_MII_NSE_LISTED_RAW":
-        from strategy.uts.cash_tick_decoder import parse_raw_tick_decimal
+        from strategy.uts.cash_tick_decoder import decode_nse_mii_bid_interval_paise
         from strategy.uts.nse_cm_mii_master_parser import parse_nse_cm_mii_master
         from strategy.uts.nse_cm_source_receipt import verify_nse_cm_source_receipt
 
@@ -91,7 +91,7 @@ def reconcile_angel_cash(records, reference, *, now_dt, approve_reference):
         reparsed = parse_nse_cm_mii_master(
             reference.raw_payload,
             retrieved_at=reference.retrieved_at,
-            decode_tick=parse_raw_tick_decimal,
+            decode_tick=decode_nse_mii_bid_interval_paise,
         )
         if reparsed != reference.records:
             raise ValueError("NSE MII reference records are not bound to the raw payload")
@@ -156,7 +156,11 @@ def reconcile_angel_nse_cash_batches(
     This function deliberately returns a diagnostic match result, not
     InstrumentContractSpec objects or an approved trading catalogue.
     """
-    from strategy.uts.cash_tick_decoder import parse_raw_tick_decimal
+    from strategy.uts.cash_tick_decoder import (
+        decode_angel_nse_cash_tick_paise,
+        decode_nse_mii_bid_interval_paise,
+        parse_raw_tick_decimal,
+    )
     from strategy.uts.angel_instrument_master_parser import (
         AngelCashRawRecord, parse_angel_cash_master_raw,
     )
@@ -209,7 +213,7 @@ def reconcile_angel_nse_cash_batches(
     reparsed_nse = parse_nse_cm_mii_master(
         exchange_batch.raw_payload,
         retrieved_at=exchange_batch.retrieved_at,
-        decode_tick=parse_raw_tick_decimal,
+        decode_tick=decode_nse_mii_bid_interval_paise,
     )
     if reparsed_nse != exchange_batch.records:
         raise ValueError("NSE MII rows are not bound to the original CSV payload")
@@ -241,13 +245,17 @@ def reconcile_angel_nse_cash_batches(
         if ref is None:
             raise ValueError("NSE MII reference does not cover an Angel instrument")
         raw_nse_tick = parse_raw_tick_decimal(ref.raw_bid_interval)
+        angel_tick_inr = decode_angel_nse_cash_tick_paise(str(item.raw_tick_size))
+        nse_tick_inr = decode_nse_mii_bid_interval_paise(ref.raw_bid_interval)
         if (item.token != ref.token or item.lot_size != ref.lot_size
                 or item.raw_tick_size != raw_nse_tick
-                or ref.tick_size != raw_nse_tick):
+                or ref.tick_size != nse_tick_inr
+                or angel_tick_inr != nse_tick_inr):
             raise ValueError("Raw token, lot size or tick field mismatch")
 
     return RawInstrumentReconciliationResult(
         angel_payload_sha256=angel_digest,
         nse_payload_sha256=nse_digest,
         matched_symbols=len(angel_batch.records),
+        tick_unit_semantics_verified=True,
     )
