@@ -28,7 +28,7 @@ Official source links:
 The current SmartAPI documentation identifies the daily instrument-master endpoint as:
 - `https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json`
 
-The documentation says it is generated once a day and contains instruments across exchanges and segments. The current endpoint and sample record are visible in the official SmartAPI Instruments documentation:
+The documentation says it is generated once a day and contains instruments across exchanges and segments. Its current sample uses `exch_seg: "nse_cm"` (lowercase). The UTS parser now accepts that documented NSE cash segment label as well as the uppercase `"NSE"` value found in the earlier uploaded snapshot; it does not treat NFO/other segments as cash equity. The current endpoint and sample record are visible in the official SmartAPI Instruments documentation:
 - https://smartapi.angelone.in/docs/Edis/
 
 This UTS capture only parses the NSE cash EQ subset for the existing reconciliation workflow; it preserves the complete master payload unchanged in the capture output.
@@ -61,7 +61,7 @@ Controls:
 - Rejects empty responses and HTML responses masquerading as source files.
 - Bounded streaming read (128 MiB Angel / 64 MiB NSE compressed payload).
 - When a Content-Length header is present, it must equal the exact number of captured bytes.
-- Angel payload must parse as a non-empty JSON array and contain valid NSE cash EQ rows.
+- Angel payload must parse as a non-empty JSON array and contain valid NSE cash EQ rows; the parser accepts official `nse_cm` and the earlier uppercase `NSE` label.
 - NSE payload must be gzip and parse as an active NSE CM MII master with the known schema.
 - Captures source URL, final URL, redirect chain, timestamp, HTTP status, Content-Type, Content-Length, Content-Disposition, byte length and SHA-256.
 
@@ -110,6 +110,7 @@ The script never changes this to approved, never creates a trading catalogue, an
 
 New file `tests/uts/test_source_acquisition.py` covers:
 - Angel payload bytes/hash/status/headers and receipt verification;
+- both lowercase `nse_cm` and uppercase `NSE` cash-segment labels, including canonical tick conversion;
 - NSE exact path, edition, compressed bytes and receipt verification;
 - rejection of combined NSE/BSE edition before network access;
 - rejection of HTML responses;
