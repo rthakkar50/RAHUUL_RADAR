@@ -79,7 +79,7 @@ def verify_nse_cm_source_receipt(payload, receipt, *, approve):
         raise ValueError("Unexpected NSE report page")
     if receipt.report_edition != "NSE Listed securities":
         raise ValueError("NSE Listed securities edition approval required")
-    if not re.fullmatch(r"NSE_CM_security_\\d{8}\\.csv\\.gz", receipt.file_name):
+    if not re.fullmatch(r"NSE_CM_security_\d{8}\.csv\.gz", receipt.file_name):
         raise ValueError("Unexpected NSE MII filename")
     parsed = urlparse(receipt.source_url)
     if parsed.scheme != "https" or parsed.hostname not in NSE_ARCHIVE_HOSTS or not parsed.path.endswith("/" + receipt.file_name):
@@ -98,3 +98,22 @@ def verify_nse_cm_source_receipt(payload, receipt, *, approve):
     if not callable(approve) or approve(receipt, digest) is not True:
         raise ValueError("Independent NSE source approval required")
     return digest
+
+
+def acquire_nse_cm_mii_offline(payload, receipt, *, approve_receipt):
+    """Verify the captured source receipt, then parse those exact bytes as raw values."""
+    digest = verify_nse_cm_source_receipt(payload, receipt, approve=approve_receipt)
+    from strategy.uts.angel_exchange_reconciliation import ExchangeReferenceBatch
+    from strategy.uts.nse_cm_mii_master_parser import parse_nse_cm_mii_master
+    from strategy.uts.cash_tick_decoder import parse_raw_tick_decimal
+
+    records = parse_nse_cm_mii_master(
+        payload, retrieved_at=receipt.retrieved_at, decode_tick=parse_raw_tick_decimal
+    )
+    batch = ExchangeReferenceBatch(
+        source_id="NSE_CM_MII_NSE_LISTED_RAW",
+        retrieved_at=receipt.retrieved_at,
+        raw_payload=payload,
+        records=records,
+    )
+    return digest, batch
