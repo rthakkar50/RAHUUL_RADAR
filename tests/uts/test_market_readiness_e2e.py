@@ -1,12 +1,12 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 from core.live_risk_engine import RiskCheckResult, RiskDecision, VerifiedEquitySnapshot
 from market.data_provider import OHLCV
 from market.market_data_manager import MarketDataManager
-from market.paytm_provider import ProvenanceOHLCVList
+from market.paytm_provider import PaytmMoneyProvider, ProvenanceOHLCVList
 from strategy.uts.market_data_adapter import UTSMarketDataAdapter, UTSMarketDataRequest
 from strategy.uts.market_readiness import UTSMarketReadinessEngine, UTSProfiledMarketReadinessEngine
 from strategy.uts.market_profiles import InstrumentContractSpec
@@ -130,6 +130,20 @@ class TestUTSMarketReadinessEndToEnd(unittest.TestCase):
         self.assertIn("timestamp semantics are unknown", " | ".join(result.reasons))
         self.assertIsNone(result.trade_readiness)
         self.assertEqual(live_risk.requests, [])
+
+    def test_paytm_fallback_does_not_inherit_paytm_timestamp_semantics(self):
+        provider = PaytmMoneyProvider()
+        rows = rising_series(count=3)
+        provider.fallback = Mock()
+        provider.fallback.get_ohlcv.return_value = rows
+        with patch.object(provider, "_fetch_paytm_historical_ohlcv",
+                          return_value=([], {"error": "controlled fallback"})):
+            result = provider.get_ohlcv("TEST", interval="5m", period="5d")
+        self.assertEqual(list(result), rows)
+        self.assertEqual(result.provenance["provider"], "YahooFinance (Fallback)")
+        self.assertTrue(result.provenance["fallback_used"])
+        self.assertIsNone(result.provenance["candle_timestamp_type"])
+        self.assertIsNone(provider.last_ohlcv_status["TEST"]["candle_timestamp_type"])
 
     def test_market_manager_to_strategy_position_sizing_and_risk_gate(self):
         now = datetime.now(timezone.utc)
