@@ -71,5 +71,38 @@ class IngestionTests(unittest.TestCase):
                 self.validate(batch)
 
 
+    def test_ingestion_to_signed_catalog_resolution_and_revocation(self):
+        import hmac
+        import json
+        from dataclasses import asdict
+        from strategy.uts.authenticated_snapshot_catalog import AuthenticatedSnapshotCatalog
+        from strategy.uts.instrument_contract_resolver import (
+            ContractIdentity, RouteBinding, UTSInstrumentContractResolver)
+
+        digest, records = self.validate()
+        self.assertEqual(digest, sha256(BATCH.raw_payload).hexdigest())
+        fields = asdict(records[0][1])
+        fields["retrieved_at"] = fields["retrieved_at"].isoformat()
+        payload = json.dumps({
+            "key_id": "test-key", "snapshot_id": "fixture-snapshot",
+            "version": BATCH.source_version, "issued_at": NOW.isoformat(),
+            "records": [{"record_id": records[0][0], "contract": fields}],
+        }, sort_keys=True).encode()
+        key = b"k" * 32
+        signature = hmac.new(key, payload, sha256).hexdigest()
+        active = [True]
+        catalog = AuthenticatedSnapshotCatalog(
+            payload, signature, keys={"test-key": key},
+            is_active=lambda *args: active[0], clock=lambda: NOW)
+        resolver = UTSInstrumentContractResolver(catalog)
+        identity = ContractIdentity("NSE_CASH", "NSE", "EQUITY", "2885", "RELIANCE", "I")
+        route = RouteBinding("FIXTURE_ROUTE", "NSE", "I")
+        def resolve():
+            return resolver.resolve(identity=identity, route=route, now_dt=NOW)
+        self.assertEqual(resolve().status, "RESOLVED")
+        active[0] = False
+        self.assertEqual(resolve().status, "REJECTED")
+
+
 if __name__ == "__main__":
     unittest.main()
