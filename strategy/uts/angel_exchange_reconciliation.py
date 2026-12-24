@@ -148,6 +148,11 @@ def reconcile_angel_nse_cash_batches(
 
     if not isinstance(angel_batch, AngelCashMasterBatch):
         raise ValueError("Receipt-bound Angel cash batch required")
+    now = _utc(now_dt)
+    angel_retrieved_at = _utc(angel_batch.receipt.retrieved_at)
+    angel_age = now - angel_retrieved_at
+    if not timedelta(0) <= angel_age <= UTSMarketProfileRegistry.CONTRACT_METADATA_MAX_AGE:
+        raise ValueError("Angel instrument master receipt outside freshness policy")
     angel_digest = verify_angel_master_receipt(
         angel_batch.raw_payload,
         angel_batch.receipt,
