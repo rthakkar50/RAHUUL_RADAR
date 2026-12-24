@@ -8,8 +8,9 @@ from decimal import Decimal
 from hashlib import sha256
 from strategy.uts.angel_master_receipt import ANGEL_MASTER_URL, AngelMasterReceipt
 from strategy.uts.angel_exchange_reconciliation import (
-    ExchangeCashReference, ExchangeReferenceBatch, acquire_angel_cash_offline,
-    reconcile_angel_cash,
+    AngelCashMasterBatch, ExchangeCashReference, ExchangeReferenceBatch,
+    acquire_angel_cash_batch_offline, acquire_angel_cash_offline,
+    reconcile_angel_cash, reconcile_angel_nse_cash_batches,
 )
 from strategy.uts.nse_cm_source_receipt import (
     NSECMSourceReceipt, acquire_nse_cm_mii_offline, NSE_REPORTS_PAGE,
@@ -110,6 +111,70 @@ class ReconciliationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             reconcile_angel_cash(angel_records, replace(nse_batch, records=(altered_row,)),
                                  now_dt=NOW, approve_reference=lambda *a: True)
+
+
+    def test_dual_source_reconciliation_reverifies_both_receipts_and_raw_payloads(self):
+        csv_text = (
+            "FinInstrmId,TckrSymb,SctySrs,ISIN,NewBrdLotQty,BidIntrvl,TickSz,UpdDt,DelFlg,"
+            "PrtdToTrad,SctyStsNrmlMkt,ElgbltyNrmlMkt\\n"
+            "2885,RELIANCE,EQ,INE002A01018,1,10,,1482517061,N,0,6,1\\n"
+        )
+        nse_payload = gzip.compress(csv_text.encode())
+        nse_name = "NSE_CM_security_23122026.csv.gz"
+        nse_receipt = NSECMSourceReceipt(
+            source_url=f"https://nsearchives.nseindia.com/content/cm/{nse_name}",
+            report_page_url=NSE_REPORTS_PAGE,
+            report_edition="NSE Listed securities",
+            file_name=nse_name,
+            retrieved_at=NOW,
+            http_status=200,
+            content_type="application/gzip",
+            byte_length=len(nse_payload),
+            payload_sha256=sha256(nse_payload).hexdigest(),
+        )
+        _, nse_batch = acquire_nse_cm_mii_offline(
+            nse_payload, nse_receipt, approve_receipt=lambda *a: True
+        )
+        angel_payload = json.dumps([{
+            "token": "2885", "symbol": "RELIANCE-EQ", "exch_seg": "NSE",
+            "instrumenttype": "", "expiry": "", "lotsize": "1", "tick_size": "10",
+        }]).encode()
+        angel_receipt = AngelMasterReceipt(
+            ANGEL_MASTER_URL, NOW, 200, "application/json", len(angel_payload),
+            sha256(angel_payload).hexdigest(),
+        )
+        angel_batch = acquire_angel_cash_batch_offline(
+            angel_payload, angel_receipt, approve_receipt=lambda *a: True,
+            decode_tick=lambda raw: Decimal(raw),
+        )
+        self.assertIsInstance(angel_batch, AngelCashMasterBatch)
+        self.assertEqual(
+            reconcile_angel_nse_cash_batches(
+                angel_batch, nse_batch, now_dt=NOW,
+                approve_angel_receipt=lambda *a: True,
+                approve_nse_reference=lambda *a: True,
+            ),
+            sha256(nse_payload).hexdigest(),
+        )
+
+        with self.assertRaises(ValueError):
+            reconcile_angel_nse_cash_batches(
+                replace(angel_batch, raw_payload=angel_payload + b" "),
+                nse_batch, now_dt=NOW, approve_angel_receipt=lambda *a: True,
+                approve_nse_reference=lambda *a: True,
+            )
+        with self.assertRaises(ValueError):
+            reconcile_angel_nse_cash_batches(
+                angel_batch, nse_batch, now_dt=NOW,
+                approve_angel_receipt=lambda *a: 1,
+                approve_nse_reference=lambda *a: True,
+            )
+        with self.assertRaises(ValueError):
+            reconcile_angel_nse_cash_batches(
+                angel_batch, nse_batch, now_dt=NOW,
+                approve_angel_receipt=lambda *a: True,
+                approve_nse_reference=lambda *a: False,
+            )
 
 
 if __name__ == "__main__":
