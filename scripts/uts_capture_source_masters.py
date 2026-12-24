@@ -96,17 +96,16 @@ def main(argv=None):
 
     try:
         angel = download_angel_master(timeout=args.timeout)
-        angel_name = "OpenAPIScripMaster.json"
-        angel_paths = _save_capture(
-            output_dir, angel_name, "ANGEL_ONE_DAILY_INSTRUMENT_MASTER", angel
-        )
-
         nse = download_nse_cm_mii_master(
             args.nse_url,
             report_edition=args.nse_edition,
             timeout=args.timeout,
         )
+        angel_name = "OpenAPIScripMaster.json"
         nse_name = nse.receipt.file_name
+        angel_paths = _save_capture(
+            output_dir, angel_name, "ANGEL_ONE_DAILY_INSTRUMENT_MASTER", angel
+        )
         nse_paths = _save_capture(
             output_dir, nse_name, "NSE_CM_MII_NSE_LISTED_SECURITIES", nse
         )
