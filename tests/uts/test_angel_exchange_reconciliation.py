@@ -116,8 +116,8 @@ class ReconciliationTests(unittest.TestCase):
     def test_dual_source_reconciliation_reverifies_both_receipts_and_raw_payloads(self):
         csv_text = (
             "FinInstrmId,TckrSymb,SctySrs,ISIN,NewBrdLotQty,BidIntrvl,TickSz,UpdDt,DelFlg,"
-            "PrtdToTrad,SctyStsNrmlMkt,ElgbltyNrmlMkt\\n"
-            "2885,RELIANCE,EQ,INE002A01018,1,10,,1482517061,N,0,6,1\\n"
+            "PrtdToTrad,SctyStsNrmlMkt,ElgbltyNrmlMkt\n"
+            "2885,RELIANCE,EQ,INE002A01018,1,10,,1482517061,N,0,6,1\n"
         )
         nse_payload = gzip.compress(csv_text.encode())
         nse_name = "NSE_CM_security_23122026.csv.gz"
