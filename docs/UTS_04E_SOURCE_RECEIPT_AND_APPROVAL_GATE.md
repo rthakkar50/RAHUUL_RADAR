@@ -67,7 +67,7 @@ This closes the prior gap where a batch's raw payload and its manually supplied 
 
 ## 3. Tick unit remains a hard blocker
 
-The 2,851 matched Angel/NSE rows have identical numeric raw values in Angel `tick_size` and NSE `BidIntrvl`. The NSE MII CSV's `TickSz` column is blank in the uploaded file. The separate NSE `security.txt` master specification's paise statement is not enough to infer the units of the MII CSV `BidIntrvl` field.
+The 2,851 matched Angel/NSE rows have identical numeric raw values in Angel `tick_size` and NSE `BidIntrvl`. The NSE MII CSV's separate `TickSz` column is blank in the uploaded file; the parser now preserves both raw columns. The separate NSE `security.txt` master specification's paise statement is not enough to infer the units of the MII CSV `BidIntrvl` field.
 
 No rupee conversion is implemented in this stage. A production decoder must remain a separately reviewed, source-specific component and have tests against an authoritative MII field definition or exchange-approved example.
 
