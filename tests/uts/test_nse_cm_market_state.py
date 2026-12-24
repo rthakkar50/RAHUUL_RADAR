@@ -45,14 +45,16 @@ class NSECMMarketStateTests(unittest.TestCase):
         )
         self.assertFalse(result.live_order_authorized)
 
-    def test_values_zero_and_one_remain_unresolved_for_routing(self):
-        for raw in ("0", "1"):
+    def test_permitted_to_trade_values_are_explicit_but_not_live_authorization(self):
+        expected = {
+            "0": "LISTED_NOT_PERMITTED_TO_TRADE",
+            "1": "PERMITTED_TO_TRADE",
+            "2": "BSE_EXCLUSIVE_REQUIRES_ALTERNATE_VENUE_INVOCATION",
+        }
+        for raw, state in expected.items():
             with self.subTest(raw=raw):
                 result = self.classify(permitted=raw)
-                self.assertEqual(
-                    result.venue_restriction,
-                    "PERMITTED_TO_TRADE_SEMANTICS_NOT_APPROVED_FOR_ROUTING",
-                )
+                self.assertEqual(result.venue_restriction, state)
                 self.assertFalse(result.live_order_authorized)
 
     def test_unknown_or_missing_values_fail_closed(self):
