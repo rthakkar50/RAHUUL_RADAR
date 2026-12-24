@@ -66,8 +66,10 @@ class MultiTimeframePaytmProvider:
             "fallback_used": False,
             "candle_count": len(candles),
         }
-        if self.timestamp_type is not None:
-            metadata["candle_timestamp_type"] = self.timestamp_type
+        timestamp_type = (self.timestamp_type.get(interval)
+                          if isinstance(self.timestamp_type, dict) else self.timestamp_type)
+        if timestamp_type is not None:
+            metadata["candle_timestamp_type"] = timestamp_type
         return ProvenanceOHLCVList(candles, provenance=metadata)
 
 
@@ -130,6 +132,67 @@ class TestUTSMarketReadinessEndToEnd(unittest.TestCase):
         self.assertIn("timestamp semantics are unknown", " | ".join(result.reasons))
         self.assertIsNone(result.trade_readiness)
         self.assertEqual(live_risk.requests, [])
+
+    def test_profiled_intraday_verified_paytm_reaches_risk_but_never_execution(self):
+        now = datetime.now(timezone.utc)
+        candles = {
+            "1h": rising_series(interval_minutes=60, now=now),
+            "15m": rising_series(interval_minutes=15, now=now),
+            "5m": rising_series(interval_minutes=5, now=now, entry_pattern=True),
+        }
+        paytm = MultiTimeframePaytmProvider(
+            candles, timestamp_type={"1h": "close", "15m": "open", "5m": "open"})
+        live_risk = FakeLiveRiskEngine()
+        strategy = StrategyController()
+        snapshot = VerifiedEquitySnapshot(
+            account_id=ACCOUNT_ID, equity_value=100000.0,
+            source="CERTIFIED_BROKER_EQUITY", retrieved_at=now.isoformat(),
+            broker_timestamp=now.isoformat(),
+            provenance={"provider": "PaytmMoney", "snapshot_id": "UTS-PROFILED-E2E"},
+            data_availability="AVAILABLE", validation_status="VERIFIED",
+            max_staleness_seconds=60.0)
+        contract = InstrumentContractSpec(
+            symbol="TEST", market_id="NSE_CASH", exchange_segment="NSE",
+            instrument_type="EQUITY", instrument_token="TEST-TOKEN",
+            lot_size=1, quantity_step=1, point_value_per_quantity_unit=1.0,
+            tick_size=0.05, product="I", source="BROKER_INSTRUMENT_MASTER",
+            retrieved_at=now)
+        with patch.dict("os.environ", {"MARKET_PROVIDER": "paytm"}):
+            manager = MarketDataManager(
+                yahoo_provider=NeverCallYahoo(), paytm_provider=paytm,
+                config=SimpleNamespace(market_provider="paytm"))
+            engine = UTSProfiledMarketReadinessEngine(
+                market_data_adapter=UTSMarketDataAdapter(manager),
+                trade_readiness_engine=TradeReadinessEngine(
+                    strategy_controller=strategy,
+                    position_sizing_engine=PositionSizingEngine(),
+                    risk_gate=UTSRiskGate(live_risk)))
+            result = engine.evaluate_profiled(
+                market_id="NSE_CASH", trading_style="INTRADAY",
+                provider="PaytmMoney", contract=contract, symbol="TEST",
+                timestamp_contract_overrides={"1h": "close"},
+                expected_account_id=ACCOUNT_ID, equity_snapshot=snapshot,
+                sector="GENERAL", order_type="MARKET", now_dt=now)
+
+        self.assertEqual(result.status, "APPROVED", msg=" | ".join(result.reasons))
+        self.assertEqual(result.decision, "BUY")
+        self.assertTrue(result.risk_approved)
+        self.assertFalse(result.execution_eligible)
+        self.assertEqual([call[1] for call in paytm.calls], ["1h", "15m", "5m"])
+        self.assertEqual(result.provider_by_timeframe, {
+            "1h": "PaytmMoney", "15m": "PaytmMoney", "5m": "PaytmMoney"})
+        self.assertEqual(len(live_risk.requests), 1)
+        self.assertEqual(live_risk.requests[0].account_id, ACCOUNT_ID)
+        readiness = result.trade_readiness
+        self.assertEqual(readiness.trade_plan.status, "READY")
+        self.assertEqual(readiness.position_sizing.status, "READY")
+        self.assertEqual(readiness.risk_gate.status, "APPROVED")
+        self.assertFalse(readiness.execution_eligible)
+        self.assertFalse(readiness.trade_plan.execution_eligible)
+        self.assertFalse(readiness.position_sizing.execution_eligible)
+        self.assertFalse(readiness.risk_gate.execution_eligible)
+        self.assertTrue(any("no order was dispatched or reserved" in reason.lower()
+                            for reason in result.reasons))
 
     def test_paytm_fallback_does_not_inherit_paytm_timestamp_semantics(self):
         provider = PaytmMoneyProvider()
