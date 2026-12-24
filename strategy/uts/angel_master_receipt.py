@@ -63,6 +63,8 @@ def verify_angel_master_receipt(payload, receipt, *, approve):
         raise ValueError("Unexpected HTTP status")
     if not isinstance(receipt.content_type, str) or not receipt.content_type.strip():
         raise ValueError("Missing content type")
+    if receipt.content_type.split(";", 1)[0].strip().lower() in {"text/html", "application/xhtml+xml"}:
+        raise ValueError("Angel source response cannot be HTML")
     if receipt.content_disposition:
         from email.message import Message
         disposition = Message()
