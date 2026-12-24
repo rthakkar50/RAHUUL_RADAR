@@ -63,6 +63,9 @@ class UserUploadManifestTests(unittest.TestCase):
 
 
 class NSECMSourceReceiptTests(unittest.TestCase):
+    def test_report_page_uses_current_nse_canonical_domain(self):
+        self.assertEqual(NSE_REPORTS_PAGE, "https://www.nseindia.in/all-reports")
+
     def test_receipt_verifies_exact_nse_bytes_and_returns_parsed_batch(self):
         payload = sample_payload()
         receipt = receipt_for(payload)
