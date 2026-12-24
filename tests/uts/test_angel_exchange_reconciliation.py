@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
 from strategy.uts.angel_master_receipt import ANGEL_MASTER_URL, AngelMasterReceipt
+from strategy.uts.cash_tick_decoder import decode_angel_nse_cash_tick_paise
 from strategy.uts.angel_exchange_reconciliation import (
     AngelCashMasterBatch, ExchangeCashReference, ExchangeReferenceBatch,
     RawInstrumentReconciliationResult, acquire_angel_cash_batch_offline,
@@ -100,7 +101,7 @@ class ReconciliationTests(unittest.TestCase):
         )
         _, angel_records = acquire_angel_cash_offline(
             angel_payload, angel_receipt, approve_receipt=lambda *a: True,
-            decode_tick=Decimal,
+            decode_tick=decode_angel_nse_cash_tick_paise,
         )
         self.assertEqual(
             reconcile_angel_cash(angel_records, nse_batch, now_dt=NOW,
@@ -160,7 +161,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(result.angel_payload_sha256, sha256(angel_payload).hexdigest())
         self.assertEqual(result.nse_payload_sha256, sha256(nse_payload).hexdigest())
         self.assertEqual(result.matched_symbols, 1)
-        self.assertFalse(result.tick_units_approved)
+        self.assertTrue(result.tick_unit_semantics_verified)
         self.assertFalse(result.production_catalog_approved)
 
         with self.assertRaises(ValueError):
