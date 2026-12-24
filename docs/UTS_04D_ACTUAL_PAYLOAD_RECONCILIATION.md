@@ -90,7 +90,7 @@ The generic NSE Master Data Specification mentions the 1980 epoch, but the exact
 ## 7. Code and tests added
 
 - `strategy/uts/cash_tick_decoder.py`: positive finite raw Decimal parser; no unit conversion.
-- `strategy/uts/nse_cm_mii_master_parser.py`: bounded gzip/CSV parser; active EQ filtering; exact schema checks; duplicate token/symbol rejection; raw tick, permitted-to-trade, normal-market status and eligibility fields preserved.
+- `strategy/uts/nse_cm_mii_master_parser.py`: bounded gzip/CSV parser; active EQ filtering; exact schema checks; duplicate token/symbol rejection; raw `BidIntrvl`, raw `TickSz`, permitted-to-trade, normal-market status and eligibility fields preserved. The uploaded `TickSz` column is blank throughout; the populated `BidIntrvl` remains raw and unit-unassigned.
 - `strategy/uts/nse_cm_source_receipt.py`: user-upload manifest records byte identity without inventing origin; NSE source receipt requires official report page, exact listed-securities edition, HTTPS NSE URL, HTTP 200, response content type, length, hash, timestamp and independent approval.
 - `tests/uts/test_cash_tick_decoder_and_nse_cm_parser.py`: raw tick preservation, no implicit units, gzip/schema/duplicate/flag/timestamp validation.
 - `tests/uts/test_nse_cm_source_receipt.py`: upload-manifest integrity and source-receipt positive/negative tests.
