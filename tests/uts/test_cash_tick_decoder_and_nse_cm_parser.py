@@ -11,7 +11,7 @@ from strategy.uts.nse_cm_mii_master_parser import parse_nse_cm_mii_master
 
 FIELDS = [
     "FinInstrmId", "TckrSymb", "SctySrs", "ISIN",
-    "NewBrdLotQty", "BidIntrvl", "UpdDt", "DelFlg",
+    "NewBrdLotQty", "BidIntrvl", "TickSz", "UpdDt", "DelFlg",
     "PrtdToTrad", "SctyStsNrmlMkt", "ElgbltyNrmlMkt",
 ]
 RETRIEVED_AT = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)
@@ -32,7 +32,7 @@ def row(token, symbol, *, series="EQ", isin="INE000A01000",
         permitted="1", status="2", eligible="1"):
     return {
         "FinInstrmId": token, "TckrSymb": symbol, "SctySrs": series,
-        "ISIN": isin, "NewBrdLotQty": lot, "BidIntrvl": tick,
+        "ISIN": isin, "NewBrdLotQty": lot, "BidIntrvl": tick, "TickSz": "",
         "UpdDt": updated, "DelFlg": deleted, "PrtdToTrad": permitted,
         "SctyStsNrmlMkt": status, "ElgbltyNrmlMkt": eligible,
     }
@@ -68,6 +68,7 @@ class NSECashMasterParserTests(unittest.TestCase):
         self.assertEqual(records[0].lot_size, 1)
         self.assertEqual(records[0].tick_size, Decimal("50"))
         self.assertEqual(records[0].raw_bid_interval, "50")
+        self.assertEqual(records[0].raw_tick_sz, "")
         self.assertEqual(records[1].permitted_to_trade_raw, "0")
         self.assertEqual(records[1].normal_market_status_raw, "6")
         self.assertEqual(records[1].normal_market_eligible_raw, "1")
