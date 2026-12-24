@@ -9,8 +9,9 @@ from hashlib import sha256
 from strategy.uts.angel_master_receipt import ANGEL_MASTER_URL, AngelMasterReceipt
 from strategy.uts.angel_exchange_reconciliation import (
     AngelCashMasterBatch, ExchangeCashReference, ExchangeReferenceBatch,
-    acquire_angel_cash_batch_offline, acquire_angel_cash_offline,
-    reconcile_angel_cash, reconcile_angel_nse_cash_batches,
+    RawInstrumentReconciliationResult, acquire_angel_cash_batch_offline,
+    acquire_angel_cash_offline, reconcile_angel_cash,
+    reconcile_angel_nse_cash_batches,
 )
 from strategy.uts.nse_cm_source_receipt import (
     NSECMSourceReceipt, acquire_nse_cm_mii_offline, NSE_REPORTS_PAGE,
@@ -145,22 +146,30 @@ class ReconciliationTests(unittest.TestCase):
         )
         angel_batch = acquire_angel_cash_batch_offline(
             angel_payload, angel_receipt, approve_receipt=lambda *a: True,
-            decode_tick=lambda raw: Decimal(raw),
         )
         self.assertIsInstance(angel_batch, AngelCashMasterBatch)
-        self.assertEqual(
-            reconcile_angel_nse_cash_batches(
-                angel_batch, nse_batch, now_dt=NOW,
-                approve_angel_receipt=lambda *a: True,
-                approve_nse_reference=lambda *a: True,
-            ),
-            sha256(nse_payload).hexdigest(),
+        result = reconcile_angel_nse_cash_batches(
+            angel_batch, nse_batch, now_dt=NOW,
+            approve_angel_receipt=lambda *a: True,
+            approve_nse_reference=lambda *a: True,
         )
+        self.assertIsInstance(result, RawInstrumentReconciliationResult)
+        self.assertEqual(result.angel_payload_sha256, sha256(angel_payload).hexdigest())
+        self.assertEqual(result.nse_payload_sha256, sha256(nse_payload).hexdigest())
+        self.assertEqual(result.matched_symbols, 1)
+        self.assertFalse(result.tick_units_approved)
+        self.assertFalse(result.production_catalog_approved)
 
         with self.assertRaises(ValueError):
             reconcile_angel_nse_cash_batches(
                 replace(angel_batch, raw_payload=angel_payload + b" "),
                 nse_batch, now_dt=NOW, approve_angel_receipt=lambda *a: True,
+                approve_nse_reference=lambda *a: True,
+            )
+        with self.assertRaises(ValueError):
+            reconcile_angel_nse_cash_batches(
+                replace(angel_batch, records=()), nse_batch, now_dt=NOW,
+                approve_angel_receipt=lambda *a: True,
                 approve_nse_reference=lambda *a: True,
             )
         with self.assertRaises(ValueError):
