@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from strategy.uts.angel_master_receipt import verify_angel_master_receipt
 from strategy.uts.nse_cm_source_receipt import verify_nse_cm_source_receipt
+from strategy.uts.angel_instrument_master_parser import parse_angel_cash_master
+from strategy.uts.cash_tick_decoder import decode_angel_nse_cash_tick_paise
 from strategy.uts.source_acquisition import (
     ANGEL_ALLOWED_HOSTS,
     NSE_LISTED_EDITION,
@@ -72,7 +74,7 @@ def angel_payload():
         "strike": "-1.000000",
         "lotsize": "1",
         "instrumenttype": "",
-        "exch_seg": "NSE",
+        "exch_seg": "nse_cm",
         "tick_size": "10.000000",
     }]).encode("utf-8")
 
@@ -132,6 +134,20 @@ class SourceAcquisitionTests(unittest.TestCase):
             payload_path.write_bytes(payload + b" ")
             with self.assertRaises(SourceAcquisitionError):
                 load_angel_capture(payload_path, receipt_path)
+
+    def test_official_lowercase_nse_cm_label_parses_to_inr_contract(self):
+        payload = angel_payload()
+        records = parse_angel_cash_master(
+            payload,
+            retrieved_at=datetime(2026, 12, 24, tzinfo=timezone.utc),
+            decode_tick=decode_angel_nse_cash_tick_paise,
+        )
+        self.assertEqual(len(records), 1)
+        token, contract = records[0]
+        self.assertEqual(token, "2885")
+        self.assertEqual(contract.symbol, "RELIANCE")
+        self.assertEqual(contract.exchange_segment, "NSE")
+        self.assertEqual(contract.tick_size, 0.10)
 
     def test_nse_capture_requires_named_edition_and_binds_archive_file(self):
         payload = nse_payload()
