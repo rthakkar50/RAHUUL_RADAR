@@ -109,3 +109,8 @@ A daily MII snapshot is not an order authorization. Before any broker route coul
 5. account/client entitlement and broker-side order validation.
 
 **Decision:** The status/eligibility labels are now explicit in the offline audit layer. No order-routing permission or production catalog approval is granted.
+
+
+## UTS-04G follow-up (24-Dec-2026)
+
+The tick-unit question in section 5 was subsequently cross-checked for the daily MII full Security File and Angel NSE cash EQ records. The source-specific decoders are documented in `docs/UTS_04G_TICK_UNITS_AND_SOURCE_RECEIPTS.md`. This later work does not alter the market-state interpretation or grant live order permission; production catalogue approval remains blocked on source receipts and operational checks.
