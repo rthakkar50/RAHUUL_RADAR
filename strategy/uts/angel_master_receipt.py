@@ -15,6 +15,10 @@ class AngelMasterReceipt:
     content_type: str
     byte_length: int
     payload_sha256: str
+    final_url: str = ""
+    redirect_chain: tuple = ()
+    content_length_header: int | None = None
+    content_disposition: str = ""
 
 
 def verify_angel_master_receipt(payload, receipt, *, approve):
@@ -29,6 +33,23 @@ def verify_angel_master_receipt(payload, receipt, *, approve):
         raise ValueError("Invalid receipt")
     if receipt.source_url != ANGEL_MASTER_URL:
         raise ValueError("Unexpected source URL")
+    from urllib.parse import urlparse
+    allowed_hosts = {"margincalculator.angelone.in", "margincalculator.angelbroking.com"}
+    final_url = receipt.final_url or receipt.source_url
+    parsed_final = urlparse(final_url)
+    if parsed_final.scheme != "https" or parsed_final.hostname not in allowed_hosts:
+        raise ValueError("Unexpected Angel final URL")
+    if not isinstance(receipt.redirect_chain, tuple) or len(receipt.redirect_chain) > 3:
+        raise ValueError("Invalid Angel redirect chain")
+    for redirect_url in receipt.redirect_chain:
+        parsed_redirect = urlparse(redirect_url)
+        if parsed_redirect.scheme != "https" or parsed_redirect.hostname not in allowed_hosts:
+            raise ValueError("Untrusted Angel redirect")
+    if receipt.content_length_header is not None and (
+        type(receipt.content_length_header) is not int
+        or receipt.content_length_header != len(payload)
+    ):
+        raise ValueError("Angel Content-Length header mismatch")
     dt = receipt.retrieved_at
     if not isinstance(dt, datetime) or dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError("Aware receipt timestamp required")
