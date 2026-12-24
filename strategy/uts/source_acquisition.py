@@ -109,8 +109,12 @@ def _fetch_https(url, *, allowed_hosts, max_bytes, timeout, referer, expected_pa
     )
     try:
         response = opener.open(request, timeout=timeout)
-    except (HTTPError, URLError, TimeoutError, OSError, SourceAcquisitionError) as exc:
-        raise SourceAcquisitionError("Official source HTTPS request failed") from exc
+    except SourceAcquisitionError:
+        raise
+    except (HTTPError, URLError, TimeoutError, OSError) as exc:
+        raise SourceAcquisitionError(
+            f"Official source HTTPS request failed ({type(exc).__name__}): {exc}"
+        ) from exc
 
     with response:
         status = response.getcode()
