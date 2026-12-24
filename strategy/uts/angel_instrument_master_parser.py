@@ -39,7 +39,7 @@ def parse_angel_cash_master(payload, *, retrieved_at, decode_tick):
         symbol = item.get("symbol")
         if not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol):
             continue
-        if item.get("instrumenttype") != "EQ" or item.get("expiry") != "":
+        if item.get("instrumenttype") not in ("", "EQ") or item.get("expiry") != "":
             raise ValueError("Unverified cash equity classification")
         token, lot, raw_tick = item.get("token"), item.get("lotsize"), item.get("tick_size")
         if not isinstance(token, str) or not _TOKEN.fullmatch(token):
