@@ -5,9 +5,8 @@ Provider-specific adapters must authenticate the upstream source before calling
 this boundary. Only NSE cash equities are enabled pending verified unit maps.
 """
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
-from math import isfinite
 from typing import Callable, Tuple
 
 from strategy.uts.instrument_contract_resolver import _canonical, _identity
@@ -51,7 +50,7 @@ class UTSInstrumentMasterIngestion:
                 raise ValueError("Timezone-aware timestamps required")
         retrieved = batch.retrieved_at.astimezone(timezone.utc)
         now = now_dt.astimezone(timezone.utc)
-        if not timedelta_zero() <= now - retrieved <= UTSMarketProfileRegistry.CONTRACT_METADATA_MAX_AGE:
+        if not timedelta(0) <= now - retrieved <= UTSMarketProfileRegistry.CONTRACT_METADATA_MAX_AGE:
             raise ValueError("Source retrieval time outside freshness policy")
         if not isinstance(batch.records, tuple) or not batch.records:
             raise ValueError("Non-empty immutable record batch required")
