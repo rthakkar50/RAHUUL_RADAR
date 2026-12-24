@@ -76,7 +76,11 @@ This is evidence capture, not upstream digital signature verification. HTTPS pro
 
 The combined NSE+BSE-exclusive edition is intentionally rejected by the source acquisition method.
 
-### 3.3 CLI
+### 3.3 Sidecar reload
+
+`load_angel_capture(payload_path, receipt_path)` and `load_nse_cm_capture(payload_path, receipt_path)` reload the binary payload and typed receipt from the output pair. They verify the sidecar schema, source kind, pending-review state, filename, byte length and SHA-256. The loader does not independently approve the receipt; the existing downstream verifier still requires a separate callback that returns exactly `True`.
+
+### 3.4 CLI
 
 New script:
 - `scripts/uts_capture_source_masters.py`
@@ -111,7 +115,8 @@ New file `tests/uts/test_source_acquisition.py` covers:
 - rejection of HTML responses;
 - rejection of Content-Length truncation/mismatch;
 - rejection of non-allowlisted redirects;
-- rejection of non-gzip NSE payloads and incorrect archive paths.
+- rejection of non-gzip NSE payloads and incorrect archive paths;
+- receipt-sidecar round-trip, exact payload re-hash, and rejection of altered approval state.
 
 Tests use mocked HTTP responses. They prove the local capture/validation logic; they do not claim the official endpoints were reachable during this stage.
 
