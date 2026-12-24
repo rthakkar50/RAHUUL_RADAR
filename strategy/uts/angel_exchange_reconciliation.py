@@ -26,12 +26,23 @@ class ExchangeReferenceBatch:
 
 @dataclass(frozen=True)
 class AngelCashMasterBatch:
-    """Angel cash records bound to their exact raw payload and receipt."""
+    """Angel raw cash records bound to their exact payload and receipt."""
 
     raw_payload: bytes
     receipt: object
     records: tuple
     payload_sha256: str
+
+
+@dataclass(frozen=True)
+class RawInstrumentReconciliationResult:
+    """Diagnostic raw-source match; never a canonical production catalog."""
+
+    angel_payload_sha256: str
+    nse_payload_sha256: str
+    matched_symbols: int
+    tick_units_approved: bool = False
+    production_catalog_approved: bool = False
 
 
 def _utc(dt):
@@ -122,11 +133,12 @@ def acquire_angel_cash_offline(payload, receipt, *, approve_receipt, decode_tick
 
 
 
-def acquire_angel_cash_batch_offline(payload, receipt, *, approve_receipt, decode_tick):
-    """Create a receipt-bound Angel batch from exact original response bytes."""
-    digest, records = acquire_angel_cash_offline(
-        payload, receipt, approve_receipt=approve_receipt, decode_tick=decode_tick
-    )
+def acquire_angel_cash_batch_offline(payload, receipt, *, approve_receipt):
+    """Create a receipt-bound raw Angel batch without canonical tick semantics."""
+    digest = verify_angel_master_receipt(payload, receipt, approve=approve_receipt)
+    from strategy.uts.angel_instrument_master_parser import parse_angel_cash_master_raw
+
+    records = parse_angel_cash_master_raw(payload)
     return AngelCashMasterBatch(
         raw_payload=payload,
         receipt=receipt,
@@ -139,16 +151,22 @@ def reconcile_angel_nse_cash_batches(
     angel_batch, exchange_batch, *, now_dt,
     approve_angel_receipt, approve_nse_reference,
 ):
-    """Reverify both source receipts and bind both parsed row sets to raw bytes.
+    """Reverify both sources and compare raw identity/lot/tick fields only.
 
-    Tick values are compared as source raw numeric values only. No rupee-unit
-    conversion or trading eligibility inference is performed.
+    This function deliberately returns a diagnostic match result, not
+    InstrumentContractSpec objects or an approved trading catalogue.
     """
     from strategy.uts.cash_tick_decoder import parse_raw_tick_decimal
+    from strategy.uts.angel_instrument_master_parser import parse_angel_cash_master_raw
+    from strategy.uts.nse_cm_mii_master_parser import parse_nse_cm_mii_master
+    from strategy.uts.nse_cm_source_receipt import verify_nse_cm_source_receipt
 
     if not isinstance(angel_batch, AngelCashMasterBatch):
-        raise ValueError("Receipt-bound Angel cash batch required")
+        raise ValueError("Receipt-bound Angel raw cash batch required")
+    if not isinstance(exchange_batch, ExchangeReferenceBatch):
+        raise ValueError("Receipt-bound NSE CM MII batch required")
     now = _utc(now_dt)
+
     angel_retrieved_at = _utc(angel_batch.receipt.retrieved_at)
     angel_age = now - angel_retrieved_at
     if not timedelta(0) <= angel_age <= UTSMarketProfileRegistry.CONTRACT_METADATA_MAX_AGE:
@@ -160,17 +178,72 @@ def reconcile_angel_nse_cash_batches(
     )
     if angel_digest != angel_batch.payload_sha256:
         raise ValueError("Angel batch digest mismatch")
-    reparsed_angel = parse_angel_cash_master(
-        angel_batch.raw_payload,
-        retrieved_at=angel_batch.receipt.retrieved_at,
+    reparsed_angel = parse_angel_cash_master_raw(angel_batch.raw_payload)
+    if reparsed_angel != angel_batch.records:
+        raise ValueError("Angel raw rows are not bound to the original JSON payload")
+
+    if exchange_batch.source_id != "NSE_CM_MII_NSE_LISTED_RAW":
+        raise ValueError("NSE Listed securities MII reference required")
+    if not isinstance(exchange_batch.raw_payload, bytes) or not exchange_batch.raw_payload:
+        raise ValueError("Original NSE MII bytes required")
+    nse_retrieved_at = _utc(exchange_batch.retrieved_at)
+    nse_age = now - nse_retrieved_at
+    if not timedelta(0) <= nse_age <= UTSMarketProfileRegistry.CONTRACT_METADATA_MAX_AGE:
+        raise ValueError("NSE MII reference outside freshness policy")
+    if not isinstance(exchange_batch.records, tuple) or not exchange_batch.records:
+        raise ValueError("Parsed NSE MII rows required")
+    nse_digest = sha256(exchange_batch.raw_payload).hexdigest()
+    if exchange_batch.source_receipt is None:
+        raise ValueError("NSE MII source receipt required")
+    verify_nse_cm_source_receipt(
+        exchange_batch.raw_payload,
+        exchange_batch.source_receipt,
+        approve=lambda receipt, receipt_digest: (
+            receipt_digest == nse_digest
+            and callable(approve_nse_reference)
+            and approve_nse_reference(exchange_batch, receipt_digest) is True
+        ),
+    )
+    reparsed_nse = parse_nse_cm_mii_master(
+        exchange_batch.raw_payload,
+        retrieved_at=exchange_batch.retrieved_at,
         decode_tick=parse_raw_tick_decimal,
     )
-    if reparsed_angel != angel_batch.records:
-        raise ValueError("Angel records are not bound to the original JSON payload")
+    if reparsed_nse != exchange_batch.records:
+        raise ValueError("NSE MII rows are not bound to the original CSV payload")
 
-    return reconcile_angel_cash(
-        angel_batch.records,
-        exchange_batch,
-        now_dt=now_dt,
-        approve_reference=approve_nse_reference,
+    exchange_by_symbol = {}
+    for item in exchange_batch.records:
+        if (not isinstance(item, ExchangeCashReference)
+                or not isinstance(getattr(item, "token", None), str)
+                or not item.symbol or item.symbol in exchange_by_symbol):
+            raise ValueError("Invalid or duplicate NSE MII raw identity")
+        exchange_by_symbol[item.symbol] = item
+
+    seen_symbols, seen_tokens = set(), set()
+    for item in angel_batch.records:
+        if (not isinstance(item, tuple) and not hasattr(item, "symbol")):
+            raise ValueError("Malformed Angel raw record")
+        if (not isinstance(item.token, str) or not item.token
+                or not isinstance(item.symbol, str) or not item.symbol
+                or type(item.lot_size) is not int or item.lot_size <= 0
+                or not isinstance(item.raw_tick_size, Decimal)
+                or not item.raw_tick_size.is_finite() or item.raw_tick_size <= 0
+                or item.symbol in seen_symbols or item.token in seen_tokens):
+            raise ValueError("Invalid or duplicate Angel raw identity")
+        seen_symbols.add(item.symbol)
+        seen_tokens.add(item.token)
+        ref = exchange_by_symbol.get(item.symbol)
+        if ref is None:
+            raise ValueError("NSE MII reference does not cover an Angel instrument")
+        raw_nse_tick = parse_raw_tick_decimal(ref.raw_bid_interval)
+        if (item.token != ref.token or item.lot_size != ref.lot_size
+                or item.raw_tick_size != raw_nse_tick
+                or ref.tick_size != raw_nse_tick):
+            raise ValueError("Raw token, lot size or tick field mismatch")
+
+    return RawInstrumentReconciliationResult(
+        angel_payload_sha256=angel_digest,
+        nse_payload_sha256=nse_digest,
+        matched_symbols=len(angel_batch.records),
     )
