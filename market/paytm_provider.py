@@ -989,7 +989,7 @@ class PaytmMoneyProvider(MarketDataProvider):
             "http_status": meta.get("http_status"),
             "candle_count": len(fb_candles),
             "newest_candle_timestamp": newest_fb_ts,
-            "candle_timestamp_type": verified_ts_type if fb_candles else None,
+            "candle_timestamp_type": None,
         }
         with self._meta_lock:
             self.stats["fallback_count"] = int(self.stats.get("fallback_count", 0)) + 1
