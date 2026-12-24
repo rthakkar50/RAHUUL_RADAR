@@ -39,7 +39,7 @@ MAX_ANGEL_BYTES = 128 * 1024 * 1024
 MAX_NSE_BYTES = 64 * 1024 * 1024
 _MAX_REDIRECTS = 3
 _CHUNK_SIZE = 1024 * 1024
-_NSE_NAME = re.compile(r"NSE_CM_security_[0-9]{8}\\.csv\\.gz")
+_NSE_NAME = re.compile(r"NSE_CM_security_[0-9]{8}\.csv\.gz")
 
 
 class SourceAcquisitionError(RuntimeError):
