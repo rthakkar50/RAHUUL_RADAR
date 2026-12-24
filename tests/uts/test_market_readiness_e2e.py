@@ -53,8 +53,9 @@ def rising_series(*, count=240, interval_minutes=5, now=None, entry_pattern=Fals
 
 
 class MultiTimeframePaytmProvider:
-    def __init__(self, candles_by_interval):
+    def __init__(self, candles_by_interval, *, timestamp_type="close"):
         self.candles_by_interval = candles_by_interval
+        self.timestamp_type = timestamp_type
         self.calls = []
 
     def get_intraday(self, symbol, interval="15m", period="5d"):
@@ -63,9 +64,10 @@ class MultiTimeframePaytmProvider:
         metadata = {
             "provider": "PaytmMoney",
             "fallback_used": False,
-            "candle_timestamp_type": "close",
             "candle_count": len(candles),
         }
+        if self.timestamp_type is not None:
+            metadata["candle_timestamp_type"] = self.timestamp_type
         return ProvenanceOHLCVList(candles, provenance=metadata)
 
 
@@ -90,9 +92,14 @@ class FakeLiveRiskEngine:
 
 
 class TestUTSMarketReadinessEndToEnd(unittest.TestCase):
-    def test_profiled_real_wiring_blocks_unverified_timestamp_before_market_and_risk(self):
+    def test_profiled_real_wiring_blocks_unverified_timestamp_before_strategy_and_risk(self):
         now = datetime.now(timezone.utc)
-        paytm = MultiTimeframePaytmProvider({})
+        candles = {
+            "1h": rising_series(interval_minutes=60, now=now),
+            "15m": rising_series(interval_minutes=15, now=now),
+            "5m": rising_series(interval_minutes=5, now=now),
+        }
+        paytm = MultiTimeframePaytmProvider(candles, timestamp_type=None)
         live_risk = FakeLiveRiskEngine()
         strategy = StrategyController()
         with patch.dict("os.environ", {"MARKET_PROVIDER": "paytm"}):
@@ -119,7 +126,9 @@ class TestUTSMarketReadinessEndToEnd(unittest.TestCase):
         self.assertEqual(result.status, "INCOMPLETE")
         self.assertFalse(result.execution_eligible)
         self.assertFalse(result.risk_approved)
-        self.assertEqual(paytm.calls, [])
+        self.assertEqual([call[1] for call in paytm.calls], ["1h", "15m", "5m"])
+        self.assertIn("timestamp semantics are unknown", " | ".join(result.reasons))
+        self.assertIsNone(result.trade_readiness)
         self.assertEqual(live_risk.requests, [])
 
     def test_market_manager_to_strategy_position_sizing_and_risk_gate(self):
