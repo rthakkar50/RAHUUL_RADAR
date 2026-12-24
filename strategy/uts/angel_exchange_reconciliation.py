@@ -41,7 +41,7 @@ class RawInstrumentReconciliationResult:
     angel_payload_sha256: str
     nse_payload_sha256: str
     matched_symbols: int
-    tick_unit_semantics_verified: bool = False
+    tick_unit_mapping_crosschecked: bool = False
     production_catalog_approved: bool = False
 
 
@@ -257,5 +257,5 @@ def reconcile_angel_nse_cash_batches(
         angel_payload_sha256=angel_digest,
         nse_payload_sha256=nse_digest,
         matched_symbols=len(angel_batch.records),
-        tick_unit_semantics_verified=True,
+        tick_unit_mapping_crosschecked=True,
     )
