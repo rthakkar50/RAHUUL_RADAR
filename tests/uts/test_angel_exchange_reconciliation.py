@@ -169,6 +169,24 @@ class ReconciliationTests(unittest.TestCase):
                 approve_angel_receipt=lambda *a: 1,
                 approve_nse_reference=lambda *a: True,
             )
+        stale_receipt = replace(
+            angel_batch.receipt, retrieved_at=datetime(2026, 12, 22, tzinfo=timezone.utc)
+        )
+        with self.assertRaises(ValueError):
+            reconcile_angel_nse_cash_batches(
+                replace(angel_batch, receipt=stale_receipt), nse_batch, now_dt=NOW,
+                approve_angel_receipt=lambda *a: True,
+                approve_nse_reference=lambda *a: True,
+            )
+        future_receipt = replace(
+            angel_batch.receipt, retrieved_at=datetime(2026, 12, 25, tzinfo=timezone.utc)
+        )
+        with self.assertRaises(ValueError):
+            reconcile_angel_nse_cash_batches(
+                replace(angel_batch, receipt=future_receipt), nse_batch, now_dt=NOW,
+                approve_angel_receipt=lambda *a: True,
+                approve_nse_reference=lambda *a: True,
+            )
         with self.assertRaises(ValueError):
             reconcile_angel_nse_cash_batches(
                 angel_batch, nse_batch, now_dt=NOW,
