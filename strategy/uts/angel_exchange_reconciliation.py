@@ -157,7 +157,9 @@ def reconcile_angel_nse_cash_batches(
     InstrumentContractSpec objects or an approved trading catalogue.
     """
     from strategy.uts.cash_tick_decoder import parse_raw_tick_decimal
-    from strategy.uts.angel_instrument_master_parser import parse_angel_cash_master_raw
+    from strategy.uts.angel_instrument_master_parser import (
+        AngelCashRawRecord, parse_angel_cash_master_raw,
+    )
     from strategy.uts.nse_cm_mii_master_parser import parse_nse_cm_mii_master
     from strategy.uts.nse_cm_source_receipt import verify_nse_cm_source_receipt
 
@@ -220,9 +222,11 @@ def reconcile_angel_nse_cash_batches(
             raise ValueError("Invalid or duplicate NSE MII raw identity")
         exchange_by_symbol[item.symbol] = item
 
+    if not isinstance(angel_batch.records, tuple) or not angel_batch.records:
+        raise ValueError("Immutable non-empty Angel raw rows required")
     seen_symbols, seen_tokens = set(), set()
     for item in angel_batch.records:
-        if (not isinstance(item, tuple) and not hasattr(item, "symbol")):
+        if not isinstance(item, AngelCashRawRecord):
             raise ValueError("Malformed Angel raw record")
         if (not isinstance(item.token, str) or not item.token
                 or not isinstance(item.symbol, str) or not item.symbol
