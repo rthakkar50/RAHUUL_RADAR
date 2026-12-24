@@ -99,6 +99,8 @@ class AuthenticatedSnapshotCatalog(TrustedInstrumentCatalog):
             record_id = record["record_id"]
             if not isinstance(record_id, str) or not record_id or record_id != record_id.strip():
                 return None
+            if not isinstance(record["contract"], dict):
+                return None
             fields = dict(record["contract"])
             fields["retrieved_at"] = _time(fields["retrieved_at"])
             contract = InstrumentContractSpec(**fields)
