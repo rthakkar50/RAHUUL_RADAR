@@ -24,6 +24,16 @@ class ExchangeReferenceBatch:
     source_receipt: object = None
 
 
+@dataclass(frozen=True)
+class AngelCashMasterBatch:
+    """Angel cash records bound to their exact raw payload and receipt."""
+
+    raw_payload: bytes
+    receipt: object
+    records: tuple
+    payload_sha256: str
+
+
 def _utc(dt):
     if not isinstance(dt, datetime) or dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError("Aware timestamp required")
@@ -109,3 +119,53 @@ def acquire_angel_cash_offline(payload, receipt, *, approve_receipt, decode_tick
     records = parse_angel_cash_master(payload, retrieved_at=receipt.retrieved_at,
                                       decode_tick=decode_tick)
     return digest, records
+
+
+
+def acquire_angel_cash_batch_offline(payload, receipt, *, approve_receipt, decode_tick):
+    """Create a receipt-bound Angel batch from exact original response bytes."""
+    digest, records = acquire_angel_cash_offline(
+        payload, receipt, approve_receipt=approve_receipt, decode_tick=decode_tick
+    )
+    return AngelCashMasterBatch(
+        raw_payload=payload,
+        receipt=receipt,
+        records=records,
+        payload_sha256=digest,
+    )
+
+
+def reconcile_angel_nse_cash_batches(
+    angel_batch, exchange_batch, *, now_dt,
+    approve_angel_receipt, approve_nse_reference,
+):
+    """Reverify both source receipts and bind both parsed row sets to raw bytes.
+
+    Tick values are compared as source raw numeric values only. No rupee-unit
+    conversion or trading eligibility inference is performed.
+    """
+    from strategy.uts.cash_tick_decoder import parse_raw_tick_decimal
+
+    if not isinstance(angel_batch, AngelCashMasterBatch):
+        raise ValueError("Receipt-bound Angel cash batch required")
+    angel_digest = verify_angel_master_receipt(
+        angel_batch.raw_payload,
+        angel_batch.receipt,
+        approve=approve_angel_receipt,
+    )
+    if angel_digest != angel_batch.payload_sha256:
+        raise ValueError("Angel batch digest mismatch")
+    reparsed_angel = parse_angel_cash_master(
+        angel_batch.raw_payload,
+        retrieved_at=angel_batch.receipt.retrieved_at,
+        decode_tick=parse_raw_tick_decimal,
+    )
+    if reparsed_angel != angel_batch.records:
+        raise ValueError("Angel records are not bound to the original JSON payload")
+
+    return reconcile_angel_cash(
+        angel_batch.records,
+        exchange_batch,
+        now_dt=now_dt,
+        approve_reference=approve_nse_reference,
+    )
