@@ -69,20 +69,21 @@ The schedule is a cross-check, not a replacement for the per-security master val
 
 ## 3. Why the decoder is source-specific
 
-NSE Market Feed — CM L1/L2/L3 Specification v1.31 (13-Jun-2025) distinguishes two data channels:
-- BOD real-time market information carries tick size in paise and says divide by 100 to obtain INR;
-- EOD master addition/modification information carries tick size in INR.
+NSE Market Feed — CM L1/L2/L3 Specification v1.31 (13-Jun-2025), FAQ 6, distinguishes two packet-feed channels:
+- BOD real-time CT master-information packet carries tick size in paise;
+- EOD master addition/modification/deletion packet carries tick size in INR.
 
-Therefore a generic function named merely `decode_tick` would be unsafe across products. The UTS functions now explicitly identify their source and scope:
+This FAQ is specifically about those packet types, not the daily downloadable static MII CSV. It is included here to prevent accidental reuse of a static-MII decoder for a different feed format. A generic function named merely `decode_tick` would therefore be unsafe across products. The UTS functions explicitly identify their source and scope:
 - `decode_nse_mii_bid_interval_paise`: daily NSE CM MII full Security File `BidIntrvl` to INR;
 - `decode_angel_nse_cash_tick_paise`: Angel NSE cash `-EQ` `tick_size` to INR, cross-checked against the MII field;
 - `parse_raw_tick_decimal`: positive finite raw-number parser that assigns no unit.
 
-Official Market Feed specification:
-- https://nsearchives.nseindia.com/content/circulars/MSD60315.pdf (MII product dissemination)
-- https://nsearchives.nseindia.com/web/sites/default/files/inline-files/NSE_MasterData_Technical_Specifications.pdf (static master units and CM tick field)
+Official sources:
+- https://nsearchives.nseindia.com/web/sites/default/files/inline-files/Real%20time-CM-L1L2L3-V1.31_0.pdf (FAQ 6, printed page 50; BOD CT paise vs EOD incremental INR)
+- https://nsearchives.nseindia.com/content/circulars/MSD60315.pdf (daily MII product dissemination)
+- https://nsearchives.nseindia.com/web/sites/default/files/inline-files/NSE_MasterData_Technical_Specifications.pdf (static master CM units and Tick Size field)
 
-The BOD/EOD distinction is documented in NSE's CM market-feed specification. UTS does not reuse the daily MII decoder for incremental EOD packets or BOD market-feed packets.
+UTS does not reuse the daily MII decoder for incremental EOD packets or BOD market-feed packets.
 
 ## 4. Actual uploaded-file evidence
 
@@ -138,7 +139,7 @@ The conversion is restricted to NSE cash `-EQ` records. Do not use the Angel cas
 Updated:
 - `strategy/uts/cash_tick_decoder.py`: explicit NSE MII and Angel NSE cash paise-to-INR Decimal decoders, plus raw-only parser.
 - `strategy/uts/nse_cm_source_receipt.py`: receipt-bound NSE acquisition now parses `BidIntrvl` through the source-specific INR decoder.
-- `strategy/uts/angel_exchange_reconciliation.py`: dual-source reconciliation re-verifies both receipts and exact raw payloads, reparses both sources, checks raw symbol/token/lot/tick equality, checks the decoded INR ticks, and marks `tick_unit_mapping_crosschecked=True`.
+- `strategy/uts/angel_exchange_reconciliation.py`: dual-source reconciliation re-verifies both receipts and exact raw payloads, reparses both sources, checks raw symbol/token/lot/tick equality, checks the decoded INR ticks, and marks `tick_unit_mapping_crosschecked=True` (not production approval).
 - `tests/uts/test_cash_tick_decoder_and_nse_cm_parser.py`: six tick-ladder conversion values and malformed tick tests.
 - `tests/uts/test_nse_cm_source_receipt.py`: receipt-bound NSE MII parser expected INR value.
 - `tests/uts/test_angel_exchange_reconciliation.py`: dual-source conversion and negative mismatched-tick tests.
@@ -149,7 +150,7 @@ The returned result still has `production_catalog_approved=False`. The field `ti
 
 The uploaded files do not contain HTTP status, response headers, exact retrieval timestamp or proof of the selected NSE report edition. The UTS upload manifest records byte length and SHA-256 only, with origin status `UNVERIFIED_USER_UPLOAD`.
 
-A direct HTTPS acquisition attempt from the isolated execution environment for both the pinned Angel URL and the dated NSE archive URL failed at DNS resolution. No HTTP response was received. Accordingly:
+A fresh direct HTTPS acquisition attempt on 24-Dec-2026 from the isolated execution environment for both the pinned Angel URL and the dated NSE archive URL again failed at DNS resolution. No HTTP response, status, Content-Type, or retrieval timestamp was received. Accordingly:
 - no network receipt was fabricated;
 - both uploads remain unverified user uploads;
 - the required NSE-listed-only edition has not been independently attested;
