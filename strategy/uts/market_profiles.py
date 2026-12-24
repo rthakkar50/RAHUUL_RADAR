@@ -378,16 +378,42 @@ class UTSMarketProfileRegistry:
         if not isinstance(contract, InstrumentContractSpec):
             return False, ("A typed InstrumentContractSpec from an authoritative master is required.",)
 
+        if now_dt is not None and (
+            not isinstance(now_dt, datetime)
+            or now_dt.tzinfo is None
+            or now_dt.utcoffset() is None
+        ):
+            return False, ("now_dt must be a timezone-aware datetime.",)
+        current = now_dt or datetime.now(timezone.utc)
+
         reasons = []
-        if contract.market_id.strip().upper() != market.market_id:
+        string_fields = (
+            "symbol", "market_id", "exchange_segment", "instrument_type",
+            "instrument_token", "product", "source",
+        )
+        invalid_string_fields = {
+            name for name in string_fields
+            if not isinstance(getattr(contract, name), str)
+        }
+        for name in sorted(invalid_string_fields):
+            reasons.append(f"Contract {name} must be a string.")
+        if contract.expiry is not None and not isinstance(contract.expiry, str):
+            reasons.append("Contract expiry must be a string when supplied.")
+
+        def normalized(field: str) -> Optional[str]:
+            value = getattr(contract, field)
+            return value.strip().upper() if isinstance(value, str) else None
+
+        if "market_id" not in invalid_string_fields and normalized("market_id") != market.market_id:
             reasons.append("Contract market_id does not match the selected UTS market profile.")
-        if contract.exchange_segment.strip().upper() not in market.exchange_segments:
+        if "exchange_segment" not in invalid_string_fields and normalized("exchange_segment") not in market.exchange_segments:
             reasons.append("Contract exchange segment does not match the selected UTS market profile.")
-        if contract.instrument_type.strip().upper() not in market.instrument_types:
+        if "instrument_type" not in invalid_string_fields and normalized("instrument_type") not in market.instrument_types:
             reasons.append("Contract instrument type does not match the selected UTS market profile.")
-        if not contract.symbol.strip() or not contract.instrument_token.strip():
-            reasons.append("Contract symbol and instrument token are mandatory.")
-        if contract.source.strip().upper() not in cls.CONTRACT_METADATA_SOURCES:
+        if "symbol" not in invalid_string_fields and "instrument_token" not in invalid_string_fields:
+            if not normalized("symbol") or not normalized("instrument_token"):
+                reasons.append("Contract symbol and instrument token are mandatory.")
+        if "source" not in invalid_string_fields and normalized("source") not in cls.CONTRACT_METADATA_SOURCES:
             reasons.append("Contract metadata source is not an accepted broker/exchange instrument master.")
 
         integer_values = (contract.lot_size, contract.quantity_step)
@@ -400,11 +426,15 @@ class UTSMarketProfileRegistry:
             ("point_value_per_quantity_unit", contract.point_value_per_quantity_unit),
             ("tick_size", contract.tick_size),
         ):
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(float(value)) or float(value) <= 0:
+            try:
+                numeric_value = float(value) if not isinstance(value, bool) and isinstance(value, (int, float)) else None
+            except (OverflowError, TypeError, ValueError):
+                numeric_value = None
+            if numeric_value is None or not isfinite(numeric_value) or numeric_value <= 0:
                 reasons.append(f"{name} must be a finite positive value from the contract master.")
 
         if market.requires_expiry:
-            if not contract.expiry:
+            if not isinstance(contract.expiry, str) or not contract.expiry.strip():
                 reasons.append("Derivative contract expiry is mandatory.")
             else:
                 try:
@@ -412,18 +442,12 @@ class UTSMarketProfileRegistry:
                 except (TypeError, ValueError):
                     reasons.append("Derivative contract expiry must be an ISO date or datetime.")
                 else:
-                    current = now_dt or datetime.now(timezone.utc)
-                    if current.tzinfo is None:
-                        reasons.append("now_dt must be timezone-aware.")
-                    elif expiry_date < current.astimezone(timezone.utc).date():
+                    if expiry_date < current.astimezone(timezone.utc).date():
                         reasons.append("Derivative contract is expired.")
 
-        current = now_dt or datetime.now(timezone.utc)
-        if current.tzinfo is None:
-            reasons.append("now_dt must be timezone-aware.")
-        if not isinstance(contract.retrieved_at, datetime) or contract.retrieved_at.tzinfo is None:
+        if not isinstance(contract.retrieved_at, datetime) or contract.retrieved_at.tzinfo is None or contract.retrieved_at.utcoffset() is None:
             reasons.append("Contract retrieved_at must be a timezone-aware datetime.")
-        elif current.tzinfo is not None:
+        else:
             age = current.astimezone(timezone.utc) - contract.retrieved_at.astimezone(timezone.utc)
             if age < timedelta(seconds=0):
                 reasons.append("Contract metadata timestamp is in the future.")
@@ -431,7 +455,7 @@ class UTSMarketProfileRegistry:
                 reasons.append("Contract metadata is older than the 24-hour freshness limit.")
 
         if market.risk_gate_supported:
-            product = str(contract.product or "").strip().upper()
+            product = normalized("product") if "product" not in invalid_string_fields else None
             if product not in market.allowed_products:
                 reasons.append("Contract product is not supported by the current LiveRiskEngine/Paytm route (I/C).")
         return not reasons, tuple(reasons)
