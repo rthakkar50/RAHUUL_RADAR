@@ -2,7 +2,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
-from strategy.uts.market_profiles import InstrumentContractSpec
+from strategy.uts.market_profiles import InstrumentContractSpec\nfrom strategy.uts.market_data_adapter import UTSMarketDataResult
 from strategy.uts.market_readiness import UTSMarketReadinessEngine, UTSProfiledMarketReadinessEngine
 
 NOW = datetime(2026, 12, 24, 5, 0, tzinfo=timezone.utc)
@@ -85,6 +85,26 @@ class ProfiledReadinessTests(unittest.TestCase):
         self.assertIs(result, sentinel)
         self.assertEqual(parent.call_args.kwargs["entry_timeframe"], "1m")
         self.assertEqual(parent.call_args.kwargs["timeframe_requests"]["1m"].timestamp_type, "open")
+
+
+    def test_real_parent_blocks_wrong_provider_before_strategy(self):
+        # A manager may choose a different provider than the selected one.
+        # The actual inherited provenance validator must block it.
+        from strategy.uts.market_data_adapter import UTSMarketDataRequest
+        def fake_fetch(**kwargs):
+            tfs = kwargs["required_timeframes"]
+            candles = [{"timestamp": NOW, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 1}]
+            return UTSMarketDataResult(
+                status="READY", symbol="RELIANCE", required_timeframes=tfs,
+                timeframe_candles={tf: candles for tf in tfs},
+                provenance={tf: dict(provider="AngelOne", fallback_used=False,
+                    timestamp_type_used="open", closed_candle_count=1, raw_candle_count=1) for tf in tfs},
+                missing_timeframes=(), candle_counts={tf: 1 for tf in tfs}, reasons=())
+        self.adapter.fetch.side_effect = fake_fetch
+        result = self.call(contract=contract(), timestamp_contract_overrides={"1h": "open"})
+        self.assertEqual(result.status, "REJECTED")
+        self.assertFalse(result.execution_eligible)
+        self.readiness.evaluate.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()
