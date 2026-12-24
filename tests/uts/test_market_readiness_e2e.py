@@ -8,7 +8,8 @@ from market.data_provider import OHLCV
 from market.market_data_manager import MarketDataManager
 from market.paytm_provider import ProvenanceOHLCVList
 from strategy.uts.market_data_adapter import UTSMarketDataAdapter, UTSMarketDataRequest
-from strategy.uts.market_readiness import UTSMarketReadinessEngine
+from strategy.uts.market_readiness import UTSMarketReadinessEngine, UTSProfiledMarketReadinessEngine
+from strategy.uts.market_profiles import InstrumentContractSpec
 from strategy.uts.position_sizing_engine import PositionSizingEngine
 from strategy.uts.risk_gate import UTSRiskGate
 from strategy.uts.strategy_controller import StrategyController
@@ -89,6 +90,38 @@ class FakeLiveRiskEngine:
 
 
 class TestUTSMarketReadinessEndToEnd(unittest.TestCase):
+    def test_profiled_real_wiring_blocks_unverified_timestamp_before_market_and_risk(self):
+        now = datetime.now(timezone.utc)
+        paytm = MultiTimeframePaytmProvider({})
+        live_risk = FakeLiveRiskEngine()
+        strategy = StrategyController()
+        with patch.dict("os.environ", {"MARKET_PROVIDER": "paytm"}):
+            manager = MarketDataManager(
+                yahoo_provider=NeverCallYahoo(), paytm_provider=paytm,
+                config=SimpleNamespace(market_provider="paytm"))
+            engine = UTSProfiledMarketReadinessEngine(
+                market_data_adapter=UTSMarketDataAdapter(manager),
+                trade_readiness_engine=TradeReadinessEngine(
+                    strategy_controller=strategy,
+                    position_sizing_engine=PositionSizingEngine(),
+                    risk_gate=UTSRiskGate(live_risk)))
+            contract = InstrumentContractSpec(
+                symbol="TEST", market_id="NSE_CASH", exchange_segment="NSE",
+                instrument_type="EQUITY", instrument_token="TEST-TOKEN",
+                lot_size=1, quantity_step=1, point_value_per_quantity_unit=1.0,
+                tick_size=0.05, product="I", source="BROKER_INSTRUMENT_MASTER",
+                retrieved_at=now)
+            result = engine.evaluate_profiled(
+                market_id="NSE_CASH", trading_style="INTRADAY",
+                provider="PaytmMoney", contract=contract, symbol="TEST",
+                expected_account_id=ACCOUNT_ID, equity_snapshot=None,
+                sector="GENERAL", order_type="MARKET", now_dt=now)
+        self.assertEqual(result.status, "INCOMPLETE")
+        self.assertFalse(result.execution_eligible)
+        self.assertFalse(result.risk_approved)
+        self.assertEqual(paytm.calls, [])
+        self.assertEqual(live_risk.requests, [])
+
     def test_market_manager_to_strategy_position_sizing_and_risk_gate(self):
         now = datetime.now(timezone.utc)
         candles_by_interval = {
