@@ -422,3 +422,76 @@ class UTSMarketReadinessEngine:
             + tuple(readiness.reasons)
             + ("UTS market-data and trade-readiness checks passed; no order was dispatched or reserved.",),
         )
+
+
+class UTSProfiledMarketReadinessEngine(UTSMarketReadinessEngine):
+    """Fail-closed profile-aware entry point; no broker dispatch is enabled."""
+
+    def evaluate_profiled(
+        self, *, market_id: str, trading_style: str, provider: str,
+        contract: Any = None, timestamp_contract_overrides: Optional[Mapping[str, str]] = None,
+        **readiness_args: Any,
+    ) -> UTSMarketReadinessResult:
+        from strategy.uts.market_profiles import InstrumentContractSpec, UTSMarketProfileRegistry
+
+        symbol = str(readiness_args.get("symbol") or "").strip().upper()
+        if not symbol:
+            raise ValueError("symbol must be non-empty.")
+        now_dt = readiness_args.get("now_dt")
+        if now_dt is not None and (not isinstance(now_dt, datetime) or now_dt.tzinfo is None or now_dt.utcoffset() is None):
+            raise ValueError("now_dt must be a timezone-aware datetime.")
+        try:
+            style = UTSMarketProfileRegistry.get_timeframe_profile(trading_style)
+            market = UTSMarketProfileRegistry.get_market_profile(market_id)
+        except (KeyError, ValueError):
+            return self._blocked(status="REJECTED", symbol=symbol, entry_timeframe="unknown",
+                                 reason="Unsupported or invalid UTS market profile or trading style.")
+        entry = style.entry_timeframe
+        if contract is not None:
+            fields = ("symbol", "market_id", "exchange_segment", "instrument_type", "instrument_token", "product", "source")
+            if not isinstance(contract, InstrumentContractSpec) or any(not isinstance(getattr(contract, k), str) for k in fields):
+                return self._blocked(status="REJECTED", symbol=symbol, entry_timeframe=entry,
+                                     reason="A well-formed typed authoritative instrument contract is required.")
+            if contract.expiry is not None and not isinstance(contract.expiry, str):
+                return self._blocked(status="REJECTED", symbol=symbol, entry_timeframe=entry, reason="Malformed contract expiry.")
+            if contract.symbol.strip().upper() != symbol:
+                return self._blocked(status="REJECTED", symbol=symbol, entry_timeframe=entry, reason="Contract symbol mismatch.")
+        compatibility = UTSMarketProfileRegistry.assess_compatibility(
+            market_id=market.market_id, trading_style=style.style, provider=provider,
+            contract=contract, now_dt=now_dt,
+        )
+        if compatibility.status != "RISK_GATE_ELIGIBLE":
+            return self._blocked(status="INCOMPLETE" if compatibility.status == "INCOMPLETE" else "REJECTED",
+                symbol=symbol, entry_timeframe=entry, reason="Market profile blocked trade readiness.",
+                extra_reasons=compatibility.reasons)
+        assert isinstance(contract, InstrumentContractSpec)
+        for key, expected in (("point_value_per_quantity_unit", contract.point_value_per_quantity_unit),
+                              ("quantity_step", contract.quantity_step), ("product", contract.product.strip().upper())):
+            supplied = readiness_args.get(key, expected)
+            if key == "product":
+                valid = isinstance(supplied, str) and supplied.strip().upper() == expected
+            elif key == "quantity_step":
+                valid = type(supplied) is int and supplied == expected
+            else:
+                valid = not isinstance(supplied, bool) and isinstance(supplied, (int, float)) and supplied == expected
+            if not valid:
+                return self._blocked(status="REJECTED", symbol=symbol, entry_timeframe=entry,
+                                     reason=f"{key} does not match the verified instrument contract.")
+            readiness_args[key] = expected
+        try:
+            requests = UTSMarketProfileRegistry.build_timeframe_requests(
+                market_id=market.market_id, trading_style=style.style, provider=provider,
+                timestamp_contract_overrides=timestamp_contract_overrides)
+        except (KeyError, TypeError, ValueError) as exc:
+            return self._blocked(status="REJECTED", symbol=symbol, entry_timeframe=entry,
+                                 reason=f"Invalid timeframe configuration: {exc}")
+        protected = {"timeframe_requests", "required_timeframes", "entry_timeframe",
+                     "allowed_providers_by_timeframe", "allow_fallback", "require_single_provider"}
+        if protected.intersection(readiness_args):
+            return self._blocked(status="REJECTED", symbol=symbol, entry_timeframe=entry,
+                                 reason="Caller cannot override protected market-profile policy.")
+        return super().evaluate(
+            timeframe_requests=requests, required_timeframes=style.required_timeframes,
+            entry_timeframe=entry,
+            allowed_providers_by_timeframe={tf: (compatibility.provider,) for tf in style.required_timeframes},
+            allow_fallback=False, require_single_provider=True, **readiness_args)
