@@ -65,9 +65,9 @@ class ReconciliationTests(unittest.TestCase):
 
     def test_nse_mii_reference_requires_receipt_and_is_bound_to_raw_bytes(self):
         csv_text = (
-            "FinInstrmId,TckrSymb,SctySrs,ISIN,NewBrdLotQty,BidIntrvl,UpdDt,DelFlg,"
+            "FinInstrmId,TckrSymb,SctySrs,ISIN,NewBrdLotQty,BidIntrvl,TickSz,UpdDt,DelFlg,"
             "PrtdToTrad,SctyStsNrmlMkt,ElgbltyNrmlMkt\n"
-            "2885,RELIANCE,EQ,INE002A01018,1,10,1482517061,N,0,6,1\n"
+            "2885,RELIANCE,EQ,INE002A01018,1,10,,1482517061,N,0,6,1\n"
         )
         nse_payload = gzip.compress(csv_text.encode())
         nse_name = "NSE_CM_security_23122026.csv.gz"
