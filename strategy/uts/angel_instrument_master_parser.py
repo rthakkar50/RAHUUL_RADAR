@@ -40,7 +40,7 @@ def parse_angel_cash_master_raw(payload):
     for item in data:
         if not isinstance(item, dict):
             raise ValueError("Malformed master record")
-        if item.get("exch_seg") != "NSE":
+        if item.get("exch_seg") not in ("NSE", "nse_cm"):
             continue
         symbol = item.get("symbol")
         if not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol):
