@@ -160,4 +160,13 @@ A fresh direct HTTPS acquisition attempt on 24-Dec-2026 from the isolated execut
 
 No broker login, live quote subscription, live order, production catalogue publication, service restart or deployment occurred.
 
-**Decision:** The NSE CM cash tick unit is mapped and cross-checked for offline source reconciliation. Actual file provenance and edition evidence remain unverified. Production contract-catalog and live-order approval remain blocked.
+## 9. Latest CI ledger
+
+- Run 51608912287 (run 169), covering the initial source-specific decoder and six-value tick tests: **SUCCESS** (Python and Flutter).
+- Run 51609776552 (run 177), covering the latest receipt timestamp binding and raw tick mismatch negative test: in progress at the time of this report update. The final result must be confirmed before the stage is marked fully validated.
+
+## 10. Remaining approval
+
+**Decision:** The NSE CM cash tick unit mapping is cross-checked for the static daily MII cash security master and Angel NSE cash-equity source, using the official CM unit specification, current tick schedule, actual raw-field distributions, and exact 2,851-symbol data match. This is limited to offline cash-equity parsing and is not a universal feed-unit rule.
+
+Actual file provenance, HTTP receipts, and the required NSE Listed-only edition remain unverified. Production contract-catalog publication and live-order approval remain blocked.
