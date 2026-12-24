@@ -5,7 +5,11 @@ import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from strategy.uts.cash_tick_decoder import parse_raw_tick_decimal
+from strategy.uts.cash_tick_decoder import (
+    decode_angel_nse_cash_tick_paise,
+    decode_nse_mii_bid_interval_paise,
+    parse_raw_tick_decimal,
+)
 from strategy.uts.nse_cm_mii_master_parser import parse_nse_cm_mii_master
 
 
@@ -39,6 +43,28 @@ def row(token, symbol, *, series="EQ", isin="INE000A01000",
 
 
 class RawTickValidationTests(unittest.TestCase):
+    def test_official_cm_paise_mapping_to_inr(self):
+        expected = {
+            "1": Decimal("0.01"),
+            "5": Decimal("0.05"),
+            "10": Decimal("0.10"),
+            "50": Decimal("0.50"),
+            "100": Decimal("1.00"),
+            "500": Decimal("5.00"),
+        }
+        for raw, rupees in expected.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(decode_nse_mii_bid_interval_paise(raw), rupees)
+                self.assertEqual(decode_angel_nse_cash_tick_paise(raw), rupees)
+
+    def test_source_specific_decoders_reject_invalid_tick_values(self):
+        for raw in ("", "NaN", "Infinity", "0", "-1", "invalid"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    decode_nse_mii_bid_interval_paise(raw)
+                with self.assertRaises(ValueError):
+                    decode_angel_nse_cash_tick_paise(raw)
+
     def test_preserves_source_value_without_assigning_units(self):
         self.assertEqual(parse_raw_tick_decimal("5.000000"), Decimal("5"))
         self.assertEqual(parse_raw_tick_decimal("0.05"), Decimal("0.05"))
