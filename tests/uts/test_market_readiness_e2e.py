@@ -222,12 +222,18 @@ class TestUTSMarketReadinessEndToEnd(unittest.TestCase):
             cases = (
                 ("unknown market", {"market_id": "UNKNOWN"}, "Unsupported"),
                 ("unknown style", {"trading_style": "UNKNOWN"}, "Unsupported"),
+                ("missing contract", {"contract": None}, "Current authoritative"),
+                ("unsupported provider", {"provider": "UNKNOWN"}, "not configured"),
+                ("analysis-only index", {"market_id": "NSE_INDEX", "contract": None},
+                 "Signal analysis may run"),
                 ("symbol mismatch", {"symbol": "OTHER"}, "symbol mismatch"),
                 ("fallback override", {"allow_fallback": True}, "protected"),
                 ("mixed-provider override", {"require_single_provider": False}, "protected"),
                 ("provider allowlist override", {"allowed_providers_by_timeframe": {
                     "1h": ("YahooFinance",)}}, "protected"),
                 ("timeframe override", {"required_timeframes": ("5m",)}, "protected"),
+                ("request override", {"timeframe_requests": {}}, "protected"),
+                ("entry override", {"entry_timeframe": "5m"}, "protected"),
                 ("product mismatch", {"product": "C"}, "does not match"),
                 ("quantity mismatch", {"quantity_step": 2}, "does not match"),
                 ("point-value mismatch", {"point_value_per_quantity_unit": 2.0}, "does not match"),
@@ -239,7 +245,7 @@ class TestUTSMarketReadinessEndToEnd(unittest.TestCase):
             for label, changes, expected_reason in cases:
                 with self.subTest(label=label):
                     result = engine.evaluate_profiled(**{**base, **changes})
-                    self.assertEqual(result.status, "REJECTED")
+                    self.assertEqual(result.status, "INCOMPLETE" if label == "missing contract" else "REJECTED")
                     self.assertFalse(result.risk_approved)
                     self.assertFalse(result.execution_eligible)
                     self.assertIsNone(result.trade_readiness)
