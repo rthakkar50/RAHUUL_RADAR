@@ -40,6 +40,10 @@ class ManualNseRowEvidenceTests(unittest.TestCase):
             case = self._case(Path(directory))
             result = build_manual_nse_row_evidence(**case)
         self.assertEqual(result["nse_capture_sha256"], case["payload_sha256"])
+        self.assertEqual(
+            result["nse_receipt_sha256"],
+            sha256(case["nse_receipt"].read_bytes()).hexdigest(),
+        )
         self.assertEqual(result["evidence_mode"], "MANUAL_ROW_SNAPSHOT_NO_HAR")
         self.assertEqual(result["evidence_status"], "MANUAL_ROW_CAPTURE_CORROBORATION_READY_FOR_REVIEW")
         self.assertFalse(result["har_available"])

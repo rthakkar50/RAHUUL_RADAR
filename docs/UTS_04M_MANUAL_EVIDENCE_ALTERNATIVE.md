@@ -10,7 +10,8 @@ It combines:
 - The exact NSE payload bytes and existing receipt sidecar.
 - The exact report-row OuterHTML snapshot.
 - A screenshot of the selected NSE Listed securities row and report date.
-- SHA-256 digests for the capture, row HTML, and screenshot.
+- SHA-256 digests for the capture, its receipt sidecar, row HTML, and screenshot.
+- The signed reviewer statement also binds both Angel and NSE receipt-sidecar SHA-256 values.
 - A separate trusted reviewer signature that explicitly acknowledges the missing HAR.
 
 ## Assurance boundary
@@ -52,8 +53,8 @@ cd /Users/pr/RAHUUL_RADAR_UTS_04I
 PYTHONPATH="$PWD" ./.venv/bin/python scripts/uts_build_nse_manual_row_evidence.py \
   --nse-file "$PWD/uts-capture-20261225-review-01/NSE_CM_security_24122026.csv.gz" \
   --nse-receipt "$PWD/uts-capture-20261225-review-01/NSE_CM_security_24122026.csv.gz.receipt.json" \
-  --row-html "$PWD/uts-capture-20261225-review-01/nse-row.html" \
-  --screenshot "$PWD/uts-capture-20261225-review-01/nse-row.png" \
+  --row-html "$PWD/uts-capture-20261225-review-assets-01/nse-row.html" \
+  --screenshot "$PWD/uts-capture-20261225-review-assets-01/nse-row.png" \
   --out "$PWD/uts-capture-20261225-review-01/nse-manual-row-evidence.json"
 ~~~
 
@@ -71,7 +72,7 @@ A separate reviewer must use the exact Angel/NSE captures, their receipts, the H
 - har_unavailable_acknowledged: true
 - row_to_request_binding_claimed: false
 
-The signed statement binds the Angel SHA-256, NSE SHA-256, manual evidence JSON SHA-256, row HTML SHA-256, screenshot SHA-256, report date, and edition. The reviewer signs the exact JSON bytes using an independently held RSA private key of at least 3072 bits. Private keys must never be committed or uploaded.
+The signed statement binds the Angel payload and receipt SHA-256 values, NSE payload and receipt SHA-256 values, manual evidence JSON SHA-256, row HTML SHA-256, screenshot SHA-256, report date, and edition. The reviewer signs the exact JSON bytes using an independently held RSA private key of at least 3072 bits. Private keys must never be committed or uploaded.
 
 Verification is performed by scripts/uts_verify_manual_row_source_approval.py. The reviewer must already exist in config/uts/trusted_source_reviewers.json through the separate out-of-band identity and protected-review process. The registry remains empty until an administrator performs that process.
 

@@ -90,6 +90,8 @@ class ManualRowSourceApprovalTests(unittest.TestCase):
                 "row_to_request_binding_claimed": False,
                 "angel_sha256": angel_sha,
                 "nse_sha256": nse_sha,
+                "angel_receipt_sha256": sha256(angel_receipt.read_bytes()).hexdigest(),
+                "nse_receipt_sha256": sha256(case["nse_receipt"].read_bytes()).hexdigest(),
                 "nse_row_evidence_sha256": sha256(evidence_file.read_bytes()).hexdigest(),
                 "dom_row_html_sha256": manual["dom_row_html_sha256"],
                 "screenshot_sha256": manual["screenshot_sha256"],

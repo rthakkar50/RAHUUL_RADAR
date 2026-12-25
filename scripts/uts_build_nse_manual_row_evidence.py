@@ -131,6 +131,7 @@ def build_manual_nse_row_evidence(
         "nse_capture_retrieved_at": retrieved_at.isoformat(),
         "nse_capture_http_status": receipt.http_status,
         "nse_capture_sha256": receipt.payload_sha256,
+        "nse_receipt_sha256": sha256(Path(nse_receipt).read_bytes()).hexdigest(),
         "nse_capture_byte_length": receipt.byte_length,
         "dom_row_html_sha256": row_html_sha,
         "screenshot_sha256": screenshot_sha,
