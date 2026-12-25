@@ -142,3 +142,7 @@ PYTHONPATH="$PWD" ./.venv/bin/python scripts/uts_verify_independent_source_appro
 ```
 
 Passing this signature gate approves only the exact Angel/NSE source bytes and the NSE edition evidence covered by the signature. It **always** returns `production_catalog_approved=false` and `live_order_authorized=false`.
+
+## 7. Manual no-HAR alternative
+
+When Chrome does not retain the archive request in Network, do not create or submit an empty HAR. A separate lower-assurance workflow is documented in [UTS_04M_MANUAL_EVIDENCE_ALTERNATIVE.md](UTS_04M_MANUAL_EVIDENCE_ALTERNATIVE.md). It binds the exact capture receipt/payload digest, row HTML digest and screenshot digest, and requires a separately signed trusted human visual review. It explicitly leaves row-to-request and request-to-response binding false. The original HAR-based verifier remains unchanged and is the higher-assurance route.
