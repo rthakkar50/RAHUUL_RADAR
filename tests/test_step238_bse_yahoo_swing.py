@@ -385,9 +385,14 @@ class TestSectionCQuoteSnapshots(BaseBSEYahooTestCase):
 class TestSectionDCacheAndRateLimiting(BaseBSEYahooTestCase):
     """Section D: Tests validating caching TTLs, negative caching, stale fallbacks, and rate-limiting."""
 
-    @patch("yfinance.Ticker")
-    def test_d1_memory_cache_ttl_15_minutes(self, mock_ticker_cls):
-        """D.1 Positive cache is valid for 15 minutes (900s); subsequent call avoids network."""
+    @patch("market.yahoo_provider.yf")
+    def test_d1_memory_cache_ttl_15_minutes(self, mock_yfinance_module):
+        """D.1 Positive cache is valid for 15 minutes (900s); subsequent call avoids network.
+
+        Patch only the provider module's yfinance reference. A background DataManager
+        thread imports yfinance independently and must not share this test mock.
+        """
+        mock_ticker_cls = mock_yfinance_module.Ticker
         mock_df = create_synthetic_candle_df("RELIANCE.BO", days=30)
         mock_instance = MagicMock()
         mock_instance.history.return_value = mock_df
