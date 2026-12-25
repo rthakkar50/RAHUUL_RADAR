@@ -140,7 +140,9 @@ class ManualNseRowEvidenceTests(unittest.TestCase):
                 f'{EXPECTED_ROW_LABEL}<span>{FILENAME}</span></div>',
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ValueError, "Unverified NSE archive URL"):
+            with self.assertRaisesRegex(
+                ValueError, "^NSE receipt URL is outside the approved archive host$"
+            ):
                 build_manual_nse_row_evidence(**case)
 
     def test_rejects_non_image_screenshot(self):
