@@ -38,14 +38,10 @@ class ManualNseRowEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             case = self._case(Path(directory))
             result = build_manual_nse_row_evidence(**case)
-        self.assertEqual(
-            result["nse_capture_sha256"],
-            sha256(case["nse_file"].read_bytes()).hexdigest(),
-        )
-        self.assertEqual(
-            result["nse_receipt_sha256"],
-            sha256(case["nse_receipt"].read_bytes()).hexdigest(),
-        )
+            expected_capture_sha256 = sha256(case["nse_file"].read_bytes()).hexdigest()
+            expected_receipt_sha256 = sha256(case["nse_receipt"].read_bytes()).hexdigest()
+        self.assertEqual(result["nse_capture_sha256"], expected_capture_sha256)
+        self.assertEqual(result["nse_receipt_sha256"], expected_receipt_sha256)
         self.assertEqual(result["evidence_mode"], "MANUAL_ROW_SNAPSHOT_NO_HAR")
         self.assertEqual(result["evidence_status"], "MANUAL_ROW_CAPTURE_CORROBORATION_READY_FOR_REVIEW")
         self.assertFalse(result["har_available"])
