@@ -26,21 +26,39 @@ FILENAME_RE = re.compile(r"NSE_CM_security_(\d{2})(\d{2})(\d{4})\.csv\.gz")
 class _RowParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.hrefs = []
-        self.text = []
+        self.rows = []
+        self.current_row = None
+        self.invalid_structure = False
 
     def handle_starttag(self, tag, attrs):
-        if tag.lower() == "a":
+        tag = tag.lower()
+        if tag == "tr":
+            if self.current_row is not None:
+                self.invalid_structure = True
+            else:
+                self.current_row = {"text": [], "hrefs": []}
+            return
+        if self.current_row is not None and tag == "a":
             href = dict(attrs).get("href")
             if href:
-                self.hrefs.append(href)
+                self.current_row["hrefs"].append(href)
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "tr":
+            if self.current_row is None:
+                self.invalid_structure = True
+            else:
+                self.rows.append(self.current_row)
+                self.current_row = None
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
+        if tag.lower() == "tr":
+            self.handle_endtag(tag)
 
     def handle_data(self, data):
-        if data.strip():
-            self.text.append(data.strip())
+        if self.current_row is not None and data.strip():
+            self.current_row["text"].append(data.strip())
 
 
 def _parse_report_date(filename):
@@ -102,12 +120,15 @@ def build_manual_nse_row_evidence(
     row_html = Path(row_html_file).read_text(encoding="utf-8")
     parser = _RowParser()
     parser.feed(row_html)
-    row_text = " ".join(parser.text)
+    if parser.invalid_structure or parser.current_row is not None or len(parser.rows) != 1:
+        raise ValueError("DOM row snapshot must contain exactly one complete table row")
+    selected_row = parser.rows[0]
+    row_text = " ".join(selected_row["text"])
     if EXPECTED_ROW_LABEL not in row_text:
         raise ValueError("DOM row snapshot does not contain the exact NSE Listed securities report label")
     if receipt.file_name not in row_text:
         raise ValueError("DOM row snapshot does not contain the exact dated NSE archive filename")
-    if source_url not in parser.hrefs:
+    if source_url not in selected_row["hrefs"]:
         raise ValueError("Selected NSE report-row anchor href does not equal the capture receipt URL")
 
     row_html_sha = sha256(row_html.encode("utf-8")).hexdigest()
