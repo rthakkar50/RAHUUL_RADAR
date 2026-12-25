@@ -13,7 +13,7 @@ from scripts.uts_verify_independent_source_approval import (
     _find_active_reviewer, verify_independent_source_approval,
 )
 from strategy.uts.angel_master_receipt import ANGEL_MASTER_URL, AngelMasterReceipt
-from tests.uts.test_nse_row_evidence import NseRowEvidenceTests, NOW, _make_capture
+from tests.uts.test_nse_row_evidence import NseRowEvidenceTests, NOW
 
 
 class IndependentSourceApprovalTests(unittest.TestCase):
@@ -26,9 +26,10 @@ class IndependentSourceApprovalTests(unittest.TestCase):
     def test_full_trusted_rsa_approval_rechecks_all_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            nse_payload, nse_file, nse_receipt = _make_capture(root)
             helper = NseRowEvidenceTests()
             case = helper._case(root)
+            nse_file, nse_receipt = case["nse_file"], case["nse_receipt"]
+            nse_payload = nse_file.read_bytes()
             row_evidence = build_nse_row_evidence(
                 nse_file=nse_file, nse_receipt=nse_receipt,
                 har_file=case["har_file"], row_html_file=case["row_html_file"],
