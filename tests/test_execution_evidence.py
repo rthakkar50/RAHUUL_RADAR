@@ -747,8 +747,10 @@ class TestMultiDayPositionRecovery:
             assert fresh.open_positions["HCLTECH"]["qty"] == 30
             assert fresh.open_positions["HCLTECH"]["trade_date"] == "2026-11-15"
 
-    def test_daily_state_date_reset_semantics_preserved(self, tmp_db_path):
+    def test_daily_state_date_reset_semantics_preserved(self, tmp_db_path, monkeypatch):
         """Verifies daily_state remains strictly date-filtered for today's session."""
+        # Freeze the tracker's IST business date across all reconstructed instances.
+        monkeypatch.setattr(DailyRiskTracker, "_get_current_ist_date", lambda self: "2026-11-21")
         DailyRiskTracker._instance = None
         t = DailyRiskTracker(db_path=tmp_db_path)
         conn = t._get_connection()
@@ -770,7 +772,7 @@ class TestMultiDayPositionRecovery:
 
         # Now insert today's state
         conn = fresh_today._get_connection()
-        today_str = str(date.today())
+        today_str = fresh_today._today
         conn.execute("""
             INSERT OR REPLACE INTO daily_state (trade_date, realized_pnl, orders_count, consecutive_losses, kill_switch, auto_trading)
             VALUES (?, 2500.0, 4, 1, 0, 1)
