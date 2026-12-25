@@ -80,7 +80,10 @@ def verify_manual_row_source_approval(
         "nse_capture_http_status", "nse_capture_sha256", "nse_receipt_sha256", "nse_capture_byte_length",
         "dom_row_html_sha256", "screenshot_sha256", "screenshot_mime_type",
         "har_available", "har_sha256", "row_to_request_binding_verified",
-        "request_to_response_binding_verified",
+        "request_to_response_binding_verified", "manual_visual_review_required",
+        "manual_visual_review_confirmed", "independent_source_approval",
+        "nse_edition_independently_approved", "production_catalog_approved",
+        "live_order_authorized",
     )
     for field in fields:
         if evidence.get(field) != rebuilt.get(field):
