@@ -61,6 +61,80 @@ class _RowParser(HTMLParser):
             self.current_row["text"].append(data.strip())
 
 
+
+class _CardParser(HTMLParser):
+    """Parse exactly one NSE reportsDownload div, never a whole page."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []
+        self.text = []
+        self.root = None
+        self.invalid = False
+        self.closed = False
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if not self.stack:
+            if self.root is not None or self.closed or tag != "div":
+                self.invalid = True
+                return
+            self.root = dict(attrs)
+        self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if not self.stack or self.stack[-1] != tag:
+            self.invalid = True
+            return
+        self.stack.pop()
+        if not self.stack:
+            self.closed = True
+
+    def handle_startendtag(self, tag, attrs):
+        if not self.stack:
+            self.invalid = True
+
+    def handle_data(self, data):
+        if data.strip():
+            if not self.stack:
+                self.invalid = True
+            else:
+                self.text.append(data.strip())
+
+    def selected_card(self):
+        if self.invalid or self.stack or not self.closed or self.root is None:
+            raise ValueError("DOM snapshot must contain exactly one complete report card")
+        if "reportsDownload" not in self.root.get("class", "").split():
+            raise ValueError("DOM card is not an NSE reportsDownload card")
+        return " ".join(self.text), self.root.get("data-link", "")
+
+
+def _validate_dom_snapshot(row_html, filename, source_url):
+    card = _CardParser()
+    card.feed(row_html)
+    if card.root is not None:
+        row_text, card_url = card.selected_card()
+        if EXPECTED_ROW_LABEL not in row_text:
+            raise ValueError("DOM card does not contain the exact NSE Listed securities report label")
+        if filename not in row_text:
+            raise ValueError("DOM card does not contain the exact dated NSE archive filename")
+        if card_url != source_url:
+            raise ValueError("Selected NSE report-card data-link does not equal the capture receipt URL")
+        return
+    parser = _RowParser()
+    parser.feed(row_html)
+    if parser.invalid_structure or parser.current_row is not None or len(parser.rows) != 1:
+        raise ValueError("DOM row snapshot must contain exactly one complete table row")
+    selected_row = parser.rows[0]
+    row_text = " ".join(selected_row["text"])
+    if EXPECTED_ROW_LABEL not in row_text:
+        raise ValueError("DOM row snapshot does not contain the exact NSE Listed securities report label")
+    if filename not in row_text:
+        raise ValueError("DOM row snapshot does not contain the exact dated NSE archive filename")
+    if source_url not in selected_row["hrefs"]:
+        raise ValueError("Selected NSE report-row anchor href does not equal the capture receipt URL")
+
+
 def _parse_report_date(filename):
     match = FILENAME_RE.fullmatch(filename or "")
     if not match:
@@ -118,18 +192,7 @@ def build_manual_nse_row_evidence(
 
     report_date = _parse_report_date(receipt.file_name)
     row_html = Path(row_html_file).read_text(encoding="utf-8")
-    parser = _RowParser()
-    parser.feed(row_html)
-    if parser.invalid_structure or parser.current_row is not None or len(parser.rows) != 1:
-        raise ValueError("DOM row snapshot must contain exactly one complete table row")
-    selected_row = parser.rows[0]
-    row_text = " ".join(selected_row["text"])
-    if EXPECTED_ROW_LABEL not in row_text:
-        raise ValueError("DOM row snapshot does not contain the exact NSE Listed securities report label")
-    if receipt.file_name not in row_text:
-        raise ValueError("DOM row snapshot does not contain the exact dated NSE archive filename")
-    if source_url not in selected_row["hrefs"]:
-        raise ValueError("Selected NSE report-row anchor href does not equal the capture receipt URL")
+    _validate_dom_snapshot(row_html, receipt.file_name, source_url)
 
     row_html_sha = sha256(row_html.encode("utf-8")).hexdigest()
     screenshot_bytes = Path(screenshot_file).read_bytes()
