@@ -177,3 +177,37 @@ Exit code 0 means the diagnostic completed. It does not mean the production cata
 The captured payloads are internally consistent, fresh at inspection, and fully reconciled for the Angel-supported NSE cash EQ subset. The data supports a 2,865-record candidate subset only. It does not support a complete 4,115-record NSE universe catalogue, independent provenance approval, live eligibility, or order dispatch.
 
 No broker login, order placement, service restart, production publication, or deployment was performed.
+
+
+## 7. User-machine execution confirmation (25-Dec-2026)
+
+The user ran the committed diagnostic from the isolated Mac worktree at commit
+\`45c4ab9\` against the original capture files in \`uts-capture/\`. The command
+completed with exit code 0 and independently reproduced the following results:
+
+| Metric | Mac execution |
+|---|---:|
+| Angel full JSON records | 171,942 |
+| Angel NSE cash EQ | 2,865 |
+| NSE active EQ | 4,115 |
+| Common symbols | 2,865 |
+| Angel symbols missing from NSE | 0 |
+| NSE active EQ missing from Angel | 1,250 |
+| Full NSE active-EQ coverage | 69.6233% |
+| Token mismatches | 0 |
+| Lot-size mismatches | 0 |
+| Raw tick mismatches | 0 |
+| Matched rows with PrtdToTrad=1 and ElgbltyNrmlMkt=1 | 219 |
+| Matched rows with normal-market status 2 or 5 | 0 |
+
+The local run confirms:
+- \`receipt_inspection=STRUCTURAL_AND_FRESHNESS_CHECK_PASSED\`;
+- \`raw_reconciliation_pass=true\`;
+- NSE-only content markers are consistent with the claimed edition (zero active-EQ \`$\` symbol suffixes and zero \`PrtdToTrad=2\`);
+- \`row_to_download_request_binding_verified=false\`;
+- independent Angel approval, independent NSE approval and independent NSE-edition approval all remain false;
+- production-catalogue approval and live-order authorization remain false.
+
+This is a user-machine execution report and its output was supplied in the conversation. The repository CI validates the diagnostic implementation using synthetic fixtures; it does not have the user's capture payload as a CI test fixture. Do not describe CI as having ingested the user's production source files.
+
+**Final UTS-04K disposition:** Local structural/freshness and raw reconciliation diagnostic PASS. Full-NSE-universe coverage incomplete (1,250 missing from Angel); source/edition approval remains pending; production catalogue and live trading remain blocked.
