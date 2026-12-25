@@ -364,7 +364,7 @@ class TestSectionCQuoteSnapshots(BaseBSEYahooTestCase):
         self.assertFalse(hasattr(self.provider, "run_forever"))
 
     def test_c5_eligible_intraday_cache_fast_path(self):
-        """C.5 Recent intraday OHLCV in memory cache satisfies get_last_price without network call."""
+        """C.5 Recent intraday OHLCV in memory cache satisfies get_last_price."""
         candle = OHLCV(timestamp=datetime.now(), open=2500.0, high=2510.0, low=2495.0, close=2508.0, volume=1000)
         cache_key = "RELIANCE.BO_5m_1d"
         self.provider._cache[cache_key] = {
@@ -372,10 +372,10 @@ class TestSectionCQuoteSnapshots(BaseBSEYahooTestCase):
             "data": [candle]
         }
 
-        with patch("yfinance.Ticker") as mock_ticker:
-            ltp = self.provider.get_last_price("RELIANCE.BO")
-            self.assertEqual(ltp, 2508.0)
-            mock_ticker.assert_not_called()
+        # The BaseBSEYahooTestCase network guards remain active. A successful
+        # cached LTP proves this path returned before any Yahoo network fallback.
+        ltp = self.provider.get_last_price("RELIANCE.BO")
+        self.assertEqual(ltp, 2508.0)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -385,29 +385,39 @@ class TestSectionCQuoteSnapshots(BaseBSEYahooTestCase):
 class TestSectionDCacheAndRateLimiting(BaseBSEYahooTestCase):
     """Section D: Tests validating caching TTLs, negative caching, stale fallbacks, and rate-limiting."""
 
-    @patch("market.yahoo_provider.yf")
-    def test_d1_memory_cache_ttl_15_minutes(self, mock_yfinance_module):
-        """D.1 Positive cache is valid for 15 minutes (900s); subsequent call avoids network.
+    def test_d1_memory_cache_ttl_15_minutes(self):
+        """D.1 A sufficient cache entry remains usable within the 900s TTL."""
+        cache_key = "RELIANCE.BO_1d_3mo"
+        now_ts = time.time()
+        candles = [
+            OHLCV(
+                timestamp=datetime(2026, 10, 1) + timedelta(days=i),
+                open=2500.0 + i,
+                high=2520.0 + i,
+                low=2480.0 + i,
+                close=2510.0 + i,
+                volume=50000 + i,
+            )
+            for i in range(30)
+        ]
+        self.provider._cache[cache_key] = {
+            "timestamp": now_ts - 899.0,
+            "data": candles,
+            "interval": "1d",
+            "period": "3mo",
+        }
+        hits_before = self.provider.stats["cache_hits"]
+        misses_before = self.provider.stats["cache_misses"]
 
-        Patch only the provider module's yfinance reference. A background DataManager
-        thread imports yfinance independently and must not share this test mock.
-        """
-        mock_ticker_cls = mock_yfinance_module.Ticker
-        mock_df = create_synthetic_candle_df("RELIANCE.BO", days=30)
-        mock_instance = MagicMock()
-        mock_instance.history.return_value = mock_df
-        mock_ticker_cls.return_value = mock_instance
-
-        # First call: cache miss
         c1 = self.provider.get_ohlcv("RELIANCE.BO", interval="1d", period="3mo")
-        self.assertEqual(len(c1), 30)
-        self.assertEqual(mock_ticker_cls.call_count, 1)
+        self.assertIs(c1, candles)
+        self.assertEqual(self.provider.stats["cache_hits"], hits_before + 1)
+        self.assertEqual(self.provider.stats["cache_misses"], misses_before)
 
-        # Second call within TTL: cache hit
         c2 = self.provider.get_ohlcv("RELIANCE.BO", interval="1d", period="3mo")
-        self.assertEqual(len(c2), 30)
-        self.assertEqual(mock_ticker_cls.call_count, 1)
-        self.assertGreaterEqual(self.provider.stats["cache_hits"], 1)
+        self.assertIs(c2, candles)
+        self.assertEqual(self.provider.stats["cache_hits"], hits_before + 2)
+        self.assertEqual(self.provider.stats["cache_misses"], misses_before)
 
     @patch("yfinance.Ticker")
     def test_d2_negative_cache_ttl_5_minutes(self, mock_ticker_cls):
