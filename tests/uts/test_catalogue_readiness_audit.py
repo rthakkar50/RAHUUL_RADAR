@@ -91,7 +91,7 @@ class CatalogueReadinessAuditTests(unittest.TestCase):
             self.assertEqual(result["common_symbols"], 2)
             self.assertEqual(result["nse_active_eq_symbols_missing_from_angel"], 1)
             self.assertAlmostEqual(result["full_nse_universe_coverage_pct"], 66.6667)
-            self.assertTrue(result["nse_edition_markers"]["content_consistent_with_nse_only"])
+            self.assertTrue(result["nse_edition_markers"]["content_consistent_with_nse_only_edition"])
             self.assertFalse(result["nse_edition_markers"]["row_to_download_request_binding_verified"])
             self.assertFalse(result["source_approval"]["angel_independently_approved"])
             self.assertFalse(result["source_approval"]["nse_independently_approved"])
