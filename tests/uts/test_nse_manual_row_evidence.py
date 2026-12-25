@@ -114,6 +114,35 @@ class ManualNseRowEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exactly one complete report card"):
                 build_manual_nse_row_evidence(**case)
 
+    def test_rejects_observed_dot_in_card_url_against_dot_com_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case = self._case(Path(directory))
+            observed_url = URL.replace("nseindia.com", "nseindia.in")
+            case["row_html_file"].write_text(
+                f'<div class="reportsDownload" data-link="{observed_url}">'
+                f'{EXPECTED_ROW_LABEL}<span>{FILENAME}</span></div>',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "data-link"):
+                build_manual_nse_row_evidence(**case)
+
+    def test_rejects_unallowlisted_dot_in_capture_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case = self._case(Path(directory))
+            receipt_path = case["nse_receipt"]
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            observed_url = URL.replace("nseindia.com", "nseindia.in")
+            receipt["receipt"]["source_url"] = observed_url
+            receipt["receipt"]["final_url"] = observed_url
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            case["row_html_file"].write_text(
+                f'<div class="reportsDownload" data-link="{observed_url}">'
+                f'{EXPECTED_ROW_LABEL}<span>{FILENAME}</span></div>',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Unverified NSE archive URL"):
+                build_manual_nse_row_evidence(**case)
+
     def test_rejects_non_image_screenshot(self):
         with tempfile.TemporaryDirectory() as directory:
             case = self._case(Path(directory))
