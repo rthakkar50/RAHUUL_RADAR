@@ -87,6 +87,33 @@ class ManualNseRowEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exactly one complete table row"):
                 build_manual_nse_row_evidence(**case)
 
+
+    def test_accepts_exact_nse_report_card(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case = self._case(Path(directory))
+            case["row_html_file"].write_text(
+                f'<div class="col reportsDownload" data-link="{URL}">'
+                f'<div class="card"><label>{EXPECTED_ROW_LABEL}'
+                f'<input type="checkbox"><span>1.24 MB</span></label>'
+                f'<span>{FILENAME}</span><a aria-label="Download File"></a>'
+                f'</div></div>', encoding="utf-8",
+            )
+            result = build_manual_nse_row_evidence(**case)
+            self.assertEqual(result["archive_url"], URL)
+            self.assertFalse(result["independent_source_approval"])
+
+    def test_rejects_card_link_mismatch_and_extra_card(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case = self._case(Path(directory))
+            card = (f'<div class="reportsDownload" data-link="{URL}">'
+                    f'{EXPECTED_ROW_LABEL}<span>{FILENAME}</span></div>')
+            case["row_html_file"].write_text(card.replace(URL, URL + "?x=1"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "data-link"):
+                build_manual_nse_row_evidence(**case)
+            case["row_html_file"].write_text(card + card, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "exactly one complete report card"):
+                build_manual_nse_row_evidence(**case)
+
     def test_rejects_non_image_screenshot(self):
         with tempfile.TemporaryDirectory() as directory:
             case = self._case(Path(directory))
