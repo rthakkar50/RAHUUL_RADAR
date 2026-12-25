@@ -120,3 +120,23 @@ The CSV is written only if the path does not already exist.
 | Live order authorization | FALSE |
 
 No source approval is inferred from a checksum, a caller-supplied edition label, a screenshot, or a field-level match. No service restart, deployment, broker login, or order was performed.
+
+## 6. CI verification
+
+Latest dev commit containing the UTS-04L implementation and test-isolation fixes:
+54504e8b3bb8f271a5b423b3f07c418bc6674fd0.
+
+GitHub Actions run 51788283568: SUCCESS.
+- Python syntax/import integrity: PASS.
+- Backend endpoint verification: PASS.
+- Python test suite: 3,336 passed, 329 subtests passed.
+- Flutter static analysis: PASS.
+- Flutter tests: PASS.
+
+The CI suite validates parser/audit behavior with synthetic fixtures. It does not download or ingest the user's original capture files; those actual capture results are separately evidenced by the user's Mac execution and the uploaded ZIP audit.
+
+## 7. Final UTS-04L decision
+
+Coverage-gap classification diagnostic: PASS. The 1,250 unmatched rows all carry the NSE static field ElgbltyNrmlMkt=0 in this dated master, while all 2,863 rows carrying ElgbltyNrmlMkt=1 are present in the Angel NSE-EQ subset. The overall 4,115 active-EQ universe is therefore not represented by the Angel NSE-EQ segment, but the missing subset is not marked normal-market-eligible in this source snapshot.
+
+This does not approve a production catalogue. The PrtdToTrad field remains independent; current/live session status, broker account entitlements, surveillance flags, quantity/price limits and order checks must be evaluated separately. Angel/NSE source provenance and the exact NSE report-row-to-request binding remain pending independent approval. No live order is authorized.
