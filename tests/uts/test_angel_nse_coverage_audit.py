@@ -103,6 +103,8 @@ class CoverageGapAuditTests(unittest.TestCase):
             self.assertEqual(result["nse_active_eq_missing_by_normal_market_status"], {"1": 1, "3": 1})
             self.assertEqual(result["nse_active_eq_missing_by_permitted_to_trade"], {"0": 1, "1": 1})
             self.assertEqual(result["angel_bse_exact_symbol_candidates_among_missing"], 1)
+            self.assertEqual(result["missing_symbols_without_exact_symbol_in_angel_master_any_segment"], 1)
+            self.assertEqual(result["missing_symbols_without_exact_symbol_in_angel_bse_segment"], 1)
             self.assertEqual(result["angel_bse_candidates_both_lot_and_raw_tick_match"], 1)
             self.assertFalse(result["bse_candidates_identity_verified"])
             self.assertTrue(result["raw_reconciliation_pass"])
@@ -121,17 +123,24 @@ class CoverageGapAuditTests(unittest.TestCase):
                 rows = list(csv.DictReader(stream))
             self.assertEqual(len(rows), 2)
             self.assertEqual(rows[0]["bse_same_symbol_identity_verified"], "False")
+            self.assertIn("angel_exact_symbol_any_segment", rows[0])
             with self.assertRaises(FileExistsError):
                 write_missing_csv(csv_path, result["_missing_csv_rows"])
 
-    def test_rejects_unknown_nse_permission_or_eligibility_codes(self):
+    def test_rejects_unknown_nse_permission_code_after_receipt_rebinding(self):
         with tempfile.TemporaryDirectory() as directory:
             pair = make_capture_pair(Path(directory))
             payload = gzip.decompress(pair["nse_file"].read_bytes()).decode()
-            payload = payload.replace(",1,6,1", ",9,6,1", 1)
-            pair["nse_file"].write_bytes(gzip.compress(payload.encode()))
-            # Receipt binding must fail first because the payload was altered.
-            with self.assertRaises(ValueError):
+            payload = payload.replace(",N,1,6,1", ",N,9,6,1", 1)
+            altered = gzip.compress(payload.encode())
+            pair["nse_file"].write_bytes(altered)
+            receipt = json.loads(pair["nse_receipt"].read_text(encoding="utf-8"))
+            digest = sha256(altered).hexdigest()
+            receipt["receipt"]["byte_length"] = len(altered)
+            receipt["receipt"]["content_length_header"] = len(altered)
+            receipt["receipt"]["payload_sha256"] = digest
+            pair["nse_receipt"].write_text(json.dumps(receipt), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unknown NSE permitted-to-trade code"):
                 audit_coverage_gaps(**pair, now_dt=NOW)
 
 
