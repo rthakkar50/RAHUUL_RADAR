@@ -27,7 +27,6 @@ class ManualNseRowEvidenceTests(unittest.TestCase):
         screenshot = root / "nse-row.png"
         screenshot.write_bytes(PNG)
         return {
-            "payload_sha256": sha256(payload).hexdigest(),
             "nse_file": nse_file,
             "nse_receipt": receipt_file,
             "row_html_file": row_html,
@@ -39,7 +38,10 @@ class ManualNseRowEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             case = self._case(Path(directory))
             result = build_manual_nse_row_evidence(**case)
-        self.assertEqual(result["nse_capture_sha256"], case["payload_sha256"])
+        self.assertEqual(
+            result["nse_capture_sha256"],
+            sha256(case["nse_file"].read_bytes()).hexdigest(),
+        )
         self.assertEqual(
             result["nse_receipt_sha256"],
             sha256(case["nse_receipt"].read_bytes()).hexdigest(),
