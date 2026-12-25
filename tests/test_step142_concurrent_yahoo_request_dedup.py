@@ -59,6 +59,25 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
     def tearDown(self):
         self.provider.disconnect()
 
+    def _patch_provider_ticker(self, *, return_value=None, side_effect=None):
+        """Patch only this provider instance; isolate background DataManager sessions.
+
+        The application starts a background DataManager which also calls the
+        global yfinance.Ticker symbol. Return a harmless empty-history fixture
+        for every other requests.Session so those calls cannot contaminate or
+        block this test's per-provider concurrency assertions.
+        """
+        def isolated_ticker(symbol, *args, **kwargs):
+            if kwargs.get("session") is not self.provider._session:
+                background = MagicMock()
+                background.history.return_value = pd.DataFrame()
+                return background
+            if side_effect is not None:
+                return side_effect(symbol, *args, **kwargs)
+            return return_value
+
+        return patch("yfinance.Ticker", side_effect=isolated_ticker)
+
     def test_01_multiple_concurrent_missing_key_requests_single_network_call(self):
         """1. Multiple concurrent requests for the same missing key generate exactly one network request."""
         entered_network = threading.Event()
@@ -83,7 +102,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         def worker(idx):
             results[idx] = self.provider.get_ohlcv("UNKNOWN_SYM", interval="1d", period="3mo")
 
-        with patch("yfinance.Ticker", return_value=mock_ticker_inst):
+        with self._patch_provider_ticker(return_value=mock_ticker_inst):
             # Launch thread 0 (owner)
             t0 = threading.Thread(target=worker, args=(0,))
             t0.start()
@@ -141,7 +160,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         def worker(idx):
             results[idx] = self.provider.get_ohlcv("TCS", interval="1d", period="3mo")
 
-        with patch("yfinance.Ticker", return_value=mock_ticker_inst) as mock_cls:
+        with self._patch_provider_ticker(return_value=mock_ticker_inst):
             t0 = threading.Thread(target=worker, args=(0,))
             t0.start()
             threads.append(t0)
@@ -165,7 +184,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
             for t in threads:
                 t.join(timeout=3.0)
 
-            self.assertEqual(mock_cls.call_count, 1)
+            self.assertEqual(mock_ticker_inst.history.call_count, 1)
 
         # All 4 threads received identical candle lists
         for res in results:
@@ -360,7 +379,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
                 inst.history.side_effect = hist_B
             return inst
 
-        with patch("yfinance.Ticker", side_effect=make_ticker):
+        with self._patch_provider_ticker(side_effect=make_ticker):
             t_A = threading.Thread(target=self.provider.get_ohlcv, args=("RELIANCE", "1d", "3mo"))
             t_B = threading.Thread(target=self.provider.get_ohlcv, args=("HDFCBANK", "1d", "3mo"))
 
@@ -521,7 +540,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
             # Keep unrelated background provider activity away from this fixture.
             return mock_ticker_inst if symbol.startswith("EXPIRY_TEST") else MagicMock()
 
-        with patch("yfinance.Ticker", side_effect=ticker_for_expiry_test):
+        with self._patch_provider_ticker(side_effect=ticker_for_expiry_test):
             # 1. First call fails -> negative cache populated
             self.provider.get_ohlcv("EXPIRY_TEST", interval="1d", period="3mo")
             self.assertEqual(self.provider.stats["cache_misses"], misses_before + 1)
