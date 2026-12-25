@@ -1,0 +1,5 @@
+{
+  "schema": "RAHUUL_RADAR_UTS_TRUSTED_REVIEWERS_V1",
+  "policy": "Only repository administrators may add reviewer key fingerprints after out-of-band identity verification through protected branch review.",
+  "reviewers": []
+}
