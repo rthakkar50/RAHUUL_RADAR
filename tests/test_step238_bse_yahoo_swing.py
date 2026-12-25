@@ -401,7 +401,7 @@ class TestSectionDCacheAndRateLimiting(BaseBSEYahooTestCase):
             for i in range(30)
         ]
         self.provider._cache[cache_key] = {
-            "timestamp": now_ts - 899.0,
+            "timestamp": now_ts - 850.0,
             "data": candles,
             "interval": "1d",
             "period": "3mo",
