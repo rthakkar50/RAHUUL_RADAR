@@ -76,6 +76,17 @@ class ManualNseRowEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "anchor href"):
                 build_manual_nse_row_evidence(**case)
 
+    def test_rejects_label_and_download_link_split_across_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case = self._case(Path(directory))
+            case["row_html_file"].write_text(
+                f'<tr><td>{EXPECTED_ROW_LABEL}</td><td>{FILENAME}</td></tr>'
+                f'<tr><td><a href="{URL}">Download</a></td></tr>',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "exactly one complete table row"):
+                build_manual_nse_row_evidence(**case)
+
     def test_rejects_non_image_screenshot(self):
         with tempfile.TemporaryDirectory() as directory:
             case = self._case(Path(directory))
