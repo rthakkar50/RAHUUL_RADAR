@@ -115,3 +115,30 @@ Reviewer approval does not replace current exchange market-state checks, Angel b
 UTS-04M tooling is implemented. The user's capture does not yet include a Chrome HAR with the exact binary body, a row DOM snapshot, or a row screenshot bound to that request. The trusted reviewer registry is empty. Therefore row-to-request evidence and independent approval are pending; the tool does not self-approve.
 
 No broker login, live quote subscription, order placement, production publication, service restart or deployment was performed.
+## 6. Independent signature verifier
+
+New script: `scripts/uts_verify_independent_source_approval.py`. New trust registry: `config/uts/trusted_source_reviewers.json`.
+
+The trust registry starts empty by design. An administrator must add an independent reviewer's ID, role, active status and SHA-256 fingerprint of the RSA public-key PEM through a protected, reviewed change after checking identity out of band. A user/operator cannot self-enroll a key in an ordinary working tree and thereby gain approval.
+
+The verifier re-checks receipt freshness, reloads the exact capture bytes, re-runs the row/HAR/DOM/screenshot evidence builder, checks every signed evidence hash, enforces the trusted key fingerprint, requires an RSA public key of at least 3072 bits, and verifies the detached SHA-256 signature via OpenSSL.
+
+Example command after an independent reviewer has completed and signed the statement:
+
+```bash
+PYTHONPATH="$PWD" ./.venv/bin/python scripts/uts_verify_independent_source_approval.py \
+  --angel-file "$PWD/uts-capture/OpenAPIScripMaster.json" \
+  --angel-receipt "$PWD/uts-capture/OpenAPIScripMaster.json.receipt.json" \
+  --nse-file "$PWD/uts-capture/NSE_CM_security_24122026.csv.gz" \
+  --nse-receipt "$PWD/uts-capture/NSE_CM_security_24122026.csv.gz.receipt.json" \
+  --har "$PWD/uts-capture/nse-row.har" \
+  --row-html "$PWD/uts-capture/nse-row.html" \
+  --screenshot "$PWD/uts-capture/nse-row.png" \
+  --row-evidence "$PWD/uts-capture/nse-row-evidence.json" \
+  --approval "$PWD/uts-capture/source-approval.json" \
+  --signature "$PWD/uts-capture/source-approval.sig" \
+  --reviewer-public-key "/secure/reviewer-public.pem" \
+  --trusted-reviewers config/uts/trusted_source_reviewers.json
+```
+
+Passing this signature gate approves only the exact Angel/NSE source bytes and the NSE edition evidence covered by the signature. It **always** returns `production_catalog_approved=false` and `live_order_authorized=false`.
