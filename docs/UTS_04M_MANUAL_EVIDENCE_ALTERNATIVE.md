@@ -16,7 +16,7 @@ It combines:
 
 ## Assurance boundary
 
-The script verifies the receipt-to-payload hash/length, exact NSE-only edition string, dated filename, canonical report page, exact row label, filename and row anchor URL. It checks that the screenshot is a recognized image file and binds its bytes by SHA-256.
+The script verifies the receipt-to-payload hash/length, exact NSE-only edition string, dated filename, canonical report page, exact row label, filename and row anchor URL, or the actual NSE `div.reportsDownload` card's `data-link`. The DOM URL must match the receipt URL byte-for-byte; `.in` and `.com` archive hosts are not treated as interchangeable. It checks that the screenshot is a recognized image file and binds its bytes by SHA-256.
 
 It does NOT establish:
 - That the screenshot is genuine or unedited.
@@ -38,7 +38,7 @@ The original HAR-based UTS-04M builder and verifier remain unchanged and availab
 Place these existing files in the same capture directory:
 - NSE_CM_security_24122026.csv.gz
 - NSE_CM_security_24122026.csv.gz.receipt.json
-- nse-row.html — OuterHTML of the exact NSE Listed securities row.
+- nse-row.html — OuterHTML of exactly one NSE Listed securities report card (`div.reportsDownload`), or one legacy table row. Copy the full card, not only its download icon. The card's `data-link` must equal the receipt URL exactly.
 - nse-row.png — Screenshot showing the selected 24-Dec-2026 row/date.
 
 A Chrome HAR file is not required for this route.
