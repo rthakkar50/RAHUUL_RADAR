@@ -79,7 +79,8 @@ class _CardParser(HTMLParser):
                 self.invalid = True
                 return
             self.root = dict(attrs)
-        self.stack.append(tag)
+        if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
+            self.stack.append(tag)
 
     def handle_endtag(self, tag):
         tag = tag.lower()
