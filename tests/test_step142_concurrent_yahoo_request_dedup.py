@@ -213,7 +213,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         def worker(idx):
             results[idx] = self.provider.get_ohlcv("INFY", interval="1d", period="3mo")
 
-        with patch("yfinance.Ticker", return_value=mock_ticker_inst) as mock_cls:
+        with self._patch_provider_ticker(return_value=mock_ticker_inst):
             for i in range(3):
                 t = threading.Thread(target=worker, args=(i,))
                 threads.append(t)
@@ -236,7 +236,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
             for t in threads:
                 t.join(timeout=3.0)
 
-            self.assertEqual(mock_cls.call_count, 1)
+            self.assertEqual(mock_ticker_inst.history.call_count, 1)
 
         cache_key = "INFY.NS_1d_3mo"
         self.assertIn(cache_key, self.provider._cache)
@@ -261,7 +261,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         def worker(idx):
             results[idx] = self.provider.get_ohlcv("RATELIMITED", interval="1d", period="3mo")
 
-        with patch("yfinance.Ticker", return_value=mock_ticker_inst) as mock_cls:
+        with self._patch_provider_ticker(return_value=mock_ticker_inst):
             threads.append(threading.Thread(target=worker, args=(0,)))
             threads[0].start()
             self.assertTrue(entered_network.wait(timeout=3.0))
@@ -283,7 +283,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
             for t in threads:
                 t.join(timeout=3.0)
 
-            self.assertEqual(mock_cls.call_count, 1)
+            self.assertEqual(mock_ticker_inst.history.call_count, 1)
 
         cache_key = "RATELIMITED.NS_1d_3mo"
         self.assertIn(cache_key, self.provider._negative_cache)
@@ -321,7 +321,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         def worker(idx):
             results[idx] = self.provider.get_ohlcv("TATAMOTORS", interval="1d", period="3mo")
 
-        with patch("yfinance.Ticker", return_value=mock_ticker_inst) as mock_cls:
+        with self._patch_provider_ticker(return_value=mock_ticker_inst):
             threads.append(threading.Thread(target=worker, args=(0,)))
             threads[0].start()
             self.assertTrue(entered_network.wait(timeout=3.0))
@@ -343,7 +343,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
             for t in threads:
                 t.join(timeout=3.0)
 
-            self.assertEqual(mock_cls.call_count, 1)
+            self.assertEqual(mock_ticker_inst.history.call_count, 1)
 
         # All 4 threads received the stale data
         for res in results:
@@ -421,7 +421,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         mock_ticker_inst = MagicMock()
         mock_ticker_inst.history.side_effect = mock_history
 
-        with patch("yfinance.Ticker", return_value=mock_ticker_inst):
+        with self._patch_provider_ticker(return_value=mock_ticker_inst):
             t1 = threading.Thread(target=self.provider.get_ohlcv, args=("WIPRO", "5m", "1mo"))
             t2 = threading.Thread(target=self.provider.get_ohlcv, args=("WIPRO", "15m", "1mo"))
 
@@ -462,7 +462,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         mock_ticker_inst = MagicMock()
         mock_ticker_inst.history.side_effect = mock_history
 
-        with patch("yfinance.Ticker", return_value=mock_ticker_inst):
+        with self._patch_provider_ticker(return_value=mock_ticker_inst):
             t1 = threading.Thread(target=self.provider.get_ohlcv, args=("SBIN", "1d", "1mo"))
             t2 = threading.Thread(target=self.provider.get_ohlcv, args=("SBIN", "1d", "3mo"))
 
@@ -499,7 +499,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         def worker(idx):
             results[idx] = self.provider.get_ohlcv("CRASH_TEST", interval="1d", period="3mo")
 
-        with patch("yfinance.Ticker", return_value=mock_ticker_inst):
+        with self._patch_provider_ticker(return_value=mock_ticker_inst):
             threads.append(threading.Thread(target=worker, args=(0,)))
             threads[0].start()
 
@@ -604,7 +604,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         mock_ticker_inst = MagicMock()
         mock_ticker_inst.history.side_effect = mock_history
 
-        with patch("yfinance.Ticker", return_value=mock_ticker_inst):
+        with self._patch_provider_ticker(return_value=mock_ticker_inst):
             for iteration in range(10):
                 self.provider._cache.clear()
                 self.provider._negative_cache.clear()
@@ -634,7 +634,7 @@ class TestStep142ConcurrentYahooRequestDedup(unittest.TestCase):
         mock_ticker_inst = MagicMock()
         mock_ticker_inst.history.return_value = valid_df
 
-        with patch("yfinance.Ticker", return_value=mock_ticker_inst):
+        with self._patch_provider_ticker(return_value=mock_ticker_inst):
             self.provider.get_ohlcv("CLEAN_TEST", interval="1d", period="3mo")
 
         self.assertEqual(len(self.provider._in_flight), 0)
