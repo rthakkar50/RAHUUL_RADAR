@@ -55,6 +55,24 @@ def _openssl(openssl, *args):
     return result.stdout
 
 
+def _find_active_reviewer(trusted_registry, reviewer_id):
+    if trusted_registry.get("schema") != TRUST_SCHEMA:
+        raise ValueError("Unexpected trusted-reviewer registry schema")
+    reviewers = trusted_registry.get("reviewers")
+    if not isinstance(reviewers, list):
+        raise ValueError("Trusted reviewer list required")
+    active = [
+        item for item in reviewers
+        if isinstance(item, dict)
+        and item.get("reviewer_id") == reviewer_id
+        and item.get("role") == "INDEPENDENT_SOURCE_REVIEWER"
+        and item.get("status") == "ACTIVE"
+    ]
+    if len(active) != 1:
+        raise ValueError("Reviewer is not uniquely present as an active trusted independent reviewer")
+    return active[0]
+
+
 def verify_independent_source_approval(
     *, angel_file, angel_receipt, nse_file, nse_receipt,
     har_file, row_html_file, screenshot_file, row_evidence_file,
@@ -107,7 +125,6 @@ def verify_independent_source_approval(
         if row_evidence.get(field) != rebuilt.get(field):
             raise ValueError(f"NSE row evidence field changed or no longer verifies: {field}")
 
-    approval_bytes = Path(approval_file).read_bytes()
     approval = _read_json(approval_file, "independent source approval")
     if approval.get("schema") != APPROVAL_SCHEMA:
         raise ValueError("Unexpected independent approval schema")
@@ -146,24 +163,11 @@ def verify_independent_source_approval(
             raise ValueError(f"Reviewer approval does not bind current evidence: {key}")
 
     trusted = _read_json(trusted_reviewers_file, "trusted reviewer registry")
-    if trusted.get("schema") != TRUST_SCHEMA:
-        raise ValueError("Unexpected trusted-reviewer registry schema")
-    reviewers = trusted.get("reviewers")
-    if not isinstance(reviewers, list):
-        raise ValueError("Trusted reviewer list required")
-    active = [
-        item for item in reviewers
-        if isinstance(item, dict)
-        and item.get("reviewer_id") == reviewer_id
-        and item.get("role") == "INDEPENDENT_SOURCE_REVIEWER"
-        and item.get("status") == "ACTIVE"
-    ]
-    if len(active) != 1:
-        raise ValueError("Reviewer is not uniquely present as an active trusted independent reviewer")
+    active = _find_active_reviewer(trusted, reviewer_id)
 
     public_key_bytes = Path(reviewer_public_key).read_bytes()
     public_key_sha = sha256(public_key_bytes).hexdigest()
-    if active[0].get("public_key_sha256") != public_key_sha:
+    if active.get("public_key_sha256") != public_key_sha:
         raise ValueError("Reviewer public-key fingerprint does not match protected trust registry")
 
     openssl = shutil.which("openssl")
