@@ -42,6 +42,7 @@ MISSING_CSV_FIELDS = [
     "permitted_to_trade_raw", "permitted_to_trade_label",
     "normal_market_status_raw", "normal_market_status_label",
     "normal_market_eligible_raw", "normal_market_eligible_label",
+    "angel_exact_symbol_any_segment", "angel_exact_symbol_segments",
     "angel_exact_symbol_in_bse", "angel_bse_token",
     "angel_bse_lot_size", "angel_bse_raw_tick",
     "bse_lot_size_numeric_match", "bse_raw_tick_numeric_match",
@@ -56,17 +57,20 @@ def _read_angel_json(payload):
     return rows
 
 
-def _read_bse_exact_symbol_index(angel_rows):
-    """Index exact BSE symbol strings as leads only, not as ISIN identity."""
-    result = defaultdict(list)
+def _read_angel_symbol_indexes(angel_rows):
+    """Index exact all-segment and BSE symbols as leads, not ISIN identity."""
+    all_symbols = defaultdict(list)
+    bse_symbols = defaultdict(list)
     for row in angel_rows:
         if not isinstance(row, dict):
             raise ValueError("Malformed Angel instrument record")
         segment = str(row.get("exch_seg") or "").strip().lower()
         symbol = row.get("symbol")
-        if segment in {"bse", "bse_cm"} and isinstance(symbol, str) and symbol.strip():
-            result[symbol.strip()].append(row)
-    return result
+        if isinstance(symbol, str) and symbol.strip():
+            all_symbols[symbol.strip()].append(row)
+            if segment in {"bse", "bse_cm"}:
+                bse_symbols[symbol.strip()].append(row)
+    return all_symbols, bse_symbols
 
 
 def _decimal_equal(left, right):
@@ -116,7 +120,7 @@ def audit_coverage_gaps(
     angel_rows = _read_angel_json(angel_capture.payload)
     angel_eq = parse_angel_cash_master_raw(angel_capture.payload)
     angel_by_symbol = {record.symbol: record for record in angel_eq}
-    bse_by_symbol = _read_bse_exact_symbol_index(angel_rows)
+    all_angel_by_symbol, bse_by_symbol = _read_angel_symbol_indexes(angel_rows)
 
     nse_records, nse_by_symbol = _load_nse_rows(nse_capture)
     angel_symbols = set(angel_by_symbol)
@@ -167,10 +171,14 @@ def audit_coverage_gaps(
     bse_tick_match_count = 0
     bse_both_match_count = 0
     bse_not_found_count = 0
+    any_segment_not_found_count = 0
 
     for record in missing_records:
+        all_candidates = all_angel_by_symbol.get(record.symbol, [])
         candidates = bse_by_symbol.get(record.symbol, [])
         bse_candidate = candidates[0] if candidates else None
+        if not all_candidates:
+            any_segment_not_found_count += 1
         if bse_candidate:
             bse_candidate_count += 1
             lot_match = str(bse_candidate.get("lotsize", "")) == str(record.lot_size)
@@ -201,6 +209,8 @@ def audit_coverage_gaps(
             "normal_market_status_label": STATUS_LABELS[record.normal_market_status_raw],
             "normal_market_eligible_raw": record.normal_market_eligible_raw,
             "normal_market_eligible_label": ELIGIBILITY_LABELS[record.normal_market_eligible_raw],
+            "angel_exact_symbol_any_segment": bool(all_candidates),
+            "angel_exact_symbol_segments": ";".join(sorted({str(x.get("exch_seg") or "") for x in all_candidates})),
             "angel_exact_symbol_in_bse": bool(bse_candidate),
             "angel_bse_token": bse_token,
             "angel_bse_lot_size": bse_lot,
@@ -263,7 +273,8 @@ def audit_coverage_gaps(
         "angel_bse_candidates_lot_size_numeric_match": bse_lot_match_count,
         "angel_bse_candidates_raw_tick_numeric_match": bse_tick_match_count,
         "angel_bse_candidates_both_lot_and_raw_tick_match": bse_both_match_count,
-        "missing_symbols_without_exact_symbol_in_angel_master_any_segment": bse_not_found_count,
+        "missing_symbols_without_exact_symbol_in_angel_master_any_segment": any_segment_not_found_count,
+        "missing_symbols_without_exact_symbol_in_angel_bse_segment": bse_not_found_count,
         "bse_candidates_identity_verified": False,
         "token_mismatches": len(token_mismatches),
         "lot_size_mismatches": len(lot_mismatches),
