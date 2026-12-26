@@ -268,26 +268,36 @@ def verify_paytm_security_master_capture(
     file_name = validate_paytm_file_name(receipt.file_name)
     expected_url = PAYTM_SECURITY_MASTER_BASE_URL + quote(file_name, safe="._-")
     expected_path = "/data/v1/scrips/" + quote(file_name, safe="._-")
-    if receipt.source_url != expected_url or receipt.final_url != expected_url:
-        # A redirect is permitted only on the exact same host and path.
-        final = urlparse(receipt.final_url)
-        source = urlparse(receipt.source_url)
-        if (
-            source.scheme != "https"
-            or source.hostname != PAYTM_SECURITY_MASTER_HOST
-            or source.path != expected_path
-            or source.query
-            or final.scheme != "https"
-            or final.hostname != PAYTM_SECURITY_MASTER_HOST
-            or final.path != expected_path
-            or final.query
-        ):
-            raise ValueError("Unexpected Paytm receipt URL")
+    if receipt.source_url != expected_url:
+        raise ValueError("Unexpected Paytm source URL")
+    source_final = urlparse(receipt.final_url)
+    if (
+        source_final.scheme != "https"
+        or source_final.hostname != PAYTM_SECURITY_MASTER_HOST
+        or source_final.username
+        or source_final.password
+        or source_final.path != expected_path
+        or source_final.query
+        or source_final.fragment
+    ):
+        raise ValueError("Unexpected Paytm final URL")
     if not isinstance(receipt.redirect_chain, tuple) or len(receipt.redirect_chain) > MAX_REDIRECTS:
         raise ValueError("Invalid Paytm redirect chain")
+    if receipt.redirect_chain and receipt.final_url != receipt.redirect_chain[-1]:
+        raise ValueError("Paytm final URL does not match redirect chain")
+    if not receipt.redirect_chain and receipt.final_url != receipt.source_url:
+        raise ValueError("Paytm URL changed without redirect evidence")
     for redirect_url in receipt.redirect_chain:
         parsed = urlparse(redirect_url)
-        if parsed.scheme != "https" or parsed.hostname != PAYTM_SECURITY_MASTER_HOST or parsed.path != expected_path or parsed.query:
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != PAYTM_SECURITY_MASTER_HOST
+            or parsed.username
+            or parsed.password
+            or parsed.path != expected_path
+            or parsed.query
+            or parsed.fragment
+        ):
             raise ValueError("Untrusted Paytm redirect in receipt")
     if not isinstance(receipt.retrieved_at, datetime) or receipt.retrieved_at.tzinfo is None or receipt.retrieved_at.utcoffset() is None:
         raise ValueError("Aware Paytm retrieval timestamp required")
