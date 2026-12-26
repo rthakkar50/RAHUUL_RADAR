@@ -106,3 +106,53 @@ Relevant extracted lines: definition at line 134; restriction at line 162; page 
 **Why this matters:** Establishing that a hostname belongs to the NSE namespace is not the same as establishing permission for recurring automated retrieval or downstream reuse. This host-validation PR does not determine whether RAHUUL_RADAR's planned automated download/collection and use of the MII file is permitted under NSE's applicable terms, data licence, member access terms, or any separate written authorization. That question requires a separate compliance review before enabling recurring automated collection or distributing/reusing the data. Do not infer permission merely because a report card exposes a download link or because a browser can fetch the file.
 
 This note is a compliance caveat, not a change to code or the evidence trust model.
+
+
+## NSE Terms of Use and market-data permissions — separate mandatory gate
+
+The NSE Terms of Use page states **Updated on: 15/12/2026**. The definition of "Website" hyperlinks to \`https://www.nseindia.in/\` even though its visible link text remains \`www.nseindia.com\`.
+
+The relevant clauses must be read together:
+
+- **Clause 8:** NSE states that website/app information and content are its exclusive property (except third-party content) and restricts copying, reproduction, storage, dissemination, distribution, sale, licensing and similar uses without prior written permission. The clause then distinguishes information/content that is available for download from non-downloadable content, but separately says users must not use or make website/app data/content available for **gaming, virtual trading or simulation activities under any circumstances**.
+- **Clause 9:** prohibits systematic or automated data-collection activities, including scraping, data mining, extraction and harvesting, on or in relation to the NSE Website/Mobile Application.
+- Clause 2 says certain areas may have their own specific terms, which take precedence for that area in case of conflict. No specific All Reports / MII Security File terms granting automated collection or paper-trading use have been identified in this review.
+
+Primary source: https://www.nseindia.in/static/nse-terms-of-use  
+Relevant locations: Website definition around line 134; Clauses 8–9 around lines 158–162; update date around line 231.
+
+## NSE Data Sharing & Usage Policy
+
+NSE's Data Sharing & Usage Policy page identifies NSE Data & Analytics Limited (formerly DotEx International Limited) as the NSE subsidiary set up to provide data and info-vending products. The policy says:
+
+- Subscriber access requires contacting NSE Data and executing a **Relevant Agreement** that captures intended use and how the data is received, transmitted, handled, disseminated or otherwise dealt with.
+- Commercial market-data access is priced under the approved pricing process.
+- The defined "Market Data" includes data relating to securities/contracts, including **identifiers**, volume and trade-related information, and includes online, real-time, snapshot, delayed, EOD, historical and corporate data.
+- Permitted use and handling are specified in the relevant agreement; redistribution is not permitted except as agreed in that agreement.
+
+Policy page: https://www.nseindia.in/static/market-data/nse-data-policy  
+The page identifies its policy update date as **11/12/2025**.
+
+## Product and contact route
+
+- NSE's Paid Master Data page lists a **Master Data Technical Specification** and says it was updated **14/08/2026**: https://www.nseindia.in/static/market-data/paid-master-data . This page establishes that NSE Data & Analytics has a formal master-data product/specification, but this research does **not** establish that the publicly listed CM MII daily gzip file is identical to, included in, or priced under that particular product.
+- NSE Data & Analytics' Data & Info Vending page lists real-time, EOD/historical, corporate-data and data-subscription products, with domestic/international tariffs effective 1-Apr-2026: https://www.nseindia.in/static/nse-data-and-analytics/data-information-vending
+- NSE's published subscription contact is **marketdata@nse.co.in**, telephone **+91-22-26598385**: https://www.nseindia.in/static/nse-data-and-analytics/contact-us
+
+## RAHUUL_RADAR data-use decision — do not infer permission
+
+The RAHUUL_RADAR project has scanner, paper-trading/simulation and automated acquisition workflows. Those uses make the Terms of Use Clauses 8–9 materially relevant, beyond the separate question of whether \`nsearchives.nseindia.in\` is an NSE-controlled host.
+
+**Current compliance disposition: BLOCKED / WRITTEN CLARIFICATION REQUIRED.** Do not enable scheduled/systematic retrieval from NSE's All Reports page, ingest the downloaded NSE data into paper/virtual trading or simulation workflows, redistribute it, or expose it to other users unless NSE confirms in writing that the exact proposed use is permitted or an applicable separate agreement/licence explicitly authorizes it. The downloadable link alone must not be treated as permission for automated collection or simulation use.
+
+A written clarification request to NSE Data & Analytics should identify:
+1. Exact file: \`CM - MII - Security File (.gz) (NSE Listed securities)\`, filename pattern \`NSE_CM_security_DDMMYYYY.csv.gz\`.
+2. Internal use in RAHUUL_RADAR for instrument/reference-master normalization and scanner universe construction.
+3. Whether the file may be downloaded manually or automatically (daily/scheduled), locally cached, parsed and used in software.
+4. Whether any part may be used in paper trading / virtual trading / simulation, backtesting or live trading support.
+5. Whether the data may be exposed to multiple users, customers, cloud services, logs, APIs or redistributed, and what licence/fees/attribution/security conditions apply.
+6. Whether \`nsearchives.nseindia.in\` is the authorized archive host for this specific report and which documented download/API/SFTP route should be used.
+
+Until written clarification or a relevant agreement is obtained, the safe engineering posture is to keep NSE web collection and NSE-derived data flowing into simulation disabled, retain only unverified/manual evidence for review, and use an alternative source whose terms clearly permit the intended workflow.
+
+This compliance gate is independent of the host allowlist review. A trusted security reviewer approving the hostname does **not** authorize automated acquisition, virtual trading, redistribution, commercial use or production catalogue approval.
