@@ -91,3 +91,32 @@ No endpoint request is made in CI or from this GitHub research task. No API cred
 | Live order authorization | Unchanged / false in UTS gates |
 
 This note records a provider-source pivot only. It does not change production code, credentials, tokens, broker connection state, order routing behavior or deployment.
+
+
+## 7. Implemented capture boundary on this PR branch
+
+Added:
+- `strategy/uts/paytm_security_master_capture.py`
+- `scripts/uts_capture_paytm_master.py`
+- `tests/uts/test_paytm_security_master_capture.py`
+
+The capture CLI requires both `--file-name` and `--out-dir`; there is deliberately no default filename. It mirrors the public Paytm Python SDK's route behavior for this endpoint: HTTPS GET to `/data/v1/scrips/{file_name}`, the SDK's `Content-Type: application/json` and `openapi-client-src: sdk` headers, and no JWT header. The SDK's `security_master` route has an empty token-requirement set and returns response text. The utility does not load or transmit any configured credentials.
+
+The capture utility:
+- restricts the file name to one path segment and validates same-host HTTPS redirects;
+- verifies HTTP 200, final URL, content type, content length (when supplied), response-size bounds, and CSV UTF-8/structure;
+- retains the exact original bytes, retrieval time, SHA-256, response metadata, generic CSV header and data-row count;
+- stores a sidecar explicitly marked `PENDING_INDEPENDENT_REVIEW` and `TLS_TRANSPORT_OBSERVED_NOT_INDEPENDENTLY_APPROVED`;
+- refuses overwrites and verifies byte/sidecar consistency when reloading.
+
+It intentionally does **not** assign meaning to column names, convert tick units, assume a file contains all segments, approve source provenance, publish an execution catalogue, or change `PaytmMoneyProvider`. The exact supported `file_name` still must be selected from the Paytm developer portal before running the capture command. The portal page redirects to developer login in the current research session; a filename must not be guessed.
+
+Example (replace the placeholder with the exact file name from the Paytm developer portal):
+
+```bash
+PYTHONPATH="$PWD" ./.venv/bin/python scripts/uts_capture_paytm_master.py \
+  --file-name "<EXACT_PAYTM_DOCUMENTED_FILE_NAME>" \
+  --out-dir "$PWD/uts-capture/paytm-master"
+```
+
+CI uses synthetic response fixtures only; no Paytm endpoint is contacted by GitHub Actions. Live source acquisition and integration into Paytm's production/security-ID resolver remain separate gates.
