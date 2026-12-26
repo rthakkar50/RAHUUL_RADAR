@@ -79,3 +79,18 @@ Until that independent review and exact-host receipt validation are complete:
 - [ ] Reviewer inspects the report row HTML and screenshot and records limitations accurately.
 - [ ] Reviewer signs the exact source-approval statement with an identity/key already established through the independent trusted-reviewer process.
 - [ ] Only after explicit approval, a separate PR change proposes the one-host allowlist addition and reruns the complete CI suite.
+
+
+## Additional network-observation cross-check (9 Dec 2026 scan)
+
+A second public urlscan result for the official NSE website is useful because its summary records the effective URL and network domains together:
+
+- Submitted URL: `https://nseindia.com/`
+- Effective URL: `https://www.nseindia.in/`
+- The crawl records **3 requests to `nsearchives.nseindia.in`** and **30 requests to `nsearchives.nseindia.com`**, both listed as domains requested in the crawl.
+- The observed base-domain TLS certificate metadata is for `nseindia.in` (DigiCert, validity beginning 15-Oct-2026); the result also lists a separate `www.nseindia.com` certificate.
+- The NSE homepage response's Content-Security-Policy explicitly contains `https://nsearchives.nseindia.com` in `script-src`, and permits `*.nseindia.in` across several resource directives.
+
+Source: https://urlscan.io/result/01a25be1-0bda-761d-bd8b-2c1409d4ed65/
+
+**Interpretation limit:** urlscan is an independent third-party crawl, not an NSE attestation. The summary does not expose the exact three `.in` request paths or their response bodies in the accessible extraction, and the base-domain certificate metadata does not prove the SAN/chain for `nsearchives.nseindia.in`. It is corroboration that the official NSE `.in` site and the `.in` archive hostname are both present in the same observed crawl, not proof of the exact 24-Dec-2026 MII payload, byte equivalence, or trust approval. Direct certificate/DNS inspection and an exact fresh receipt are still required.
