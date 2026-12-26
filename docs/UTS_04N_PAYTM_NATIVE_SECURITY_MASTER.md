@@ -158,3 +158,27 @@ PYTHONPATH="$PWD" ./.venv/bin/python scripts/uts_capture_paytm_master.py \
 ```
 
 Use this only as a candidate when the authenticated Paytm portal does not show a different supported filename. The CLI prints at most five raw sample rows (adjust with `--preview-rows`, maximum 20) without converting values or assigning column meanings. A successful HTTP 200 and CSV response would confirm endpoint availability for that user-side capture, but would **not** by itself authenticate the schema or authorize it for live order routing. Keep the generated CSV and `.receipt.json` sidecar together; the sidecar will remain pending independent review. Upload both files for offline schema verification. Do not upload credentials, access tokens, or API secrets.
+
+
+## 9. User-side Paytm Security Master capture — first successful response
+
+On 26-Dec-2026, the user ran the capture CLI locally against the candidate filename `security_master.csv`. The terminal output reports:
+
+| Receipt field | Observed value |
+|---|---|
+| HTTP status | `200` |
+| Final URL | `https://developer.paytmmoney.com/data/v1/scrips/security_master.csv` |
+| Retrieval timestamp | `2026-12-26T16:42:13.984429+00:00` |
+| Byte length | `16387487` |
+| SHA-256 | `068a8d5470f6d8fea442139d983672fafeebd7331cf013f786cab0df82c5ef75` |
+| CSV data rows | `106899` |
+| CSV columns | `14` |
+
+Observed header order from the CLI:
+`security_id,symbol,name,series,tick_size,lot_size,instrument_type,segment,exchange,upper_limit,lower_limit,expiry_date,strike_price,freeze_quantity`
+
+The five preview records printed in the terminal are all BSE derivative/index-option examples. They are only the first five rows in the returned file and must **not** be treated as a representative summary of the full universe.
+
+This is a successful user-side HTTPS/API capture observation. The raw CSV and receipt sidecar have not yet been uploaded into the PR review environment, so the bytes, full row-level content, group coverage, duplicate behavior, and schema edge cases have not yet been independently inspected here. The CLI's receipt status remains `PENDING_INDEPENDENT_REVIEW`. The user-provided SHA-256 is recorded to bind the next offline inspection to the exact capture.
+
+**Next gate:** obtain the exact `security_master.csv` and `security_master.csv.receipt.json` from the local `uts-capture/paytm-master/` directory; verify the receipt and SHA-256; then profile exchange/segment/instrument coverage, row validation, duplicate keys, and field distributions before writing a Paytm parser. Do not add the 16 MB live capture to Git. No Paytm provider/order implementation is approved by this capture alone.
