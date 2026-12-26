@@ -142,8 +142,9 @@ An independent Paytm integration article dated 13-Jul-2023 uses the exact public
 
 `https://developer.paytmmoney.com/data/v1/scrips/security_master.csv`
 
-It reads the response as CSV and its explanation references `name`, `security_id`, and exchange filtering. This makes `security_master.csv` a concrete **candidate to test**, not a confirmed current filename or schema. The article is not Paytm documentation and may be stale:
+It reads the response as CSV. Its code refers to `symbol`, `exchange`, and `security_id`. A second 30-Jun-2023 article uses the same candidate file but references `name` and `security_id` for option records. This disagreement is a reason **not** to lock in a parser from tutorial snippets. The examples make `security_master.csv` a concrete **candidate to test**, not a confirmed current filename or schema. Neither article is Paytm documentation and both may be stale:
 - https://tutlogic.com/how-to-fetch-real-time-stock-data-from-paytm-money-in-python/
+- https://tutlogic.com/earn-money-with-option-trading-strategy-using-paytmmoney-websocket-python-api/
 
 The official Paytm SDK documentation still refers readers to the authenticated API-documentation page for supported filenames. That page currently redirects to the developer login. A direct request from the current research runtime also failed before HTTP because DNS could not resolve the host; this is an environment/network limitation, not evidence that the Paytm endpoint is down or that the filename is invalid.
 
@@ -152,7 +153,8 @@ For a controlled user-side read-only attempt, the capture CLI can now be run wit
 ```bash
 PYTHONPATH="$PWD" ./.venv/bin/python scripts/uts_capture_paytm_master.py \
   --file-name "security_master.csv" \
-  --out-dir "$PWD/uts-capture/paytm-master"
+  --out-dir "$PWD/uts-capture/paytm-master" \
+  --preview-rows 5
 ```
 
-Use this only as a candidate when the authenticated Paytm portal does not show a different supported filename. A successful HTTP 200 and CSV response would confirm endpoint availability for that user-side capture, but would **not** by itself authenticate the schema or authorize it for live order routing. Keep the generated CSV and `.receipt.json` sidecar together; the sidecar will remain pending independent review. Upload both files for offline schema verification. Do not upload credentials, access tokens, or API secrets.
+Use this only as a candidate when the authenticated Paytm portal does not show a different supported filename. The CLI prints at most five raw sample rows (adjust with `--preview-rows`, maximum 20) without converting values or assigning column meanings. A successful HTTP 200 and CSV response would confirm endpoint availability for that user-side capture, but would **not** by itself authenticate the schema or authorize it for live order routing. Keep the generated CSV and `.receipt.json` sidecar together; the sidecar will remain pending independent review. Upload both files for offline schema verification. Do not upload credentials, access tokens, or API secrets.
