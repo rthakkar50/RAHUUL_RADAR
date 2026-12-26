@@ -1,0 +1,136 @@
+# UTS-04N — Paytm-native security master pivot
+
+**Date:** 26-Dec-2026  
+**Branch:** `uts-04m-paytm-native-master`  
+**Decision:** Paytm Money remains the primary broker and primary broker-specific instrument/security-ID authority for Paytm execution paths. Angel One is not replacing Paytm. NSE public archive acquisition is not part of this path.
+
+## 1. Why this pivot
+
+The current Paytm market-data provider in `market/paytm_provider.py` resolves `symbol -> security_id` by delegating to `DhanProvider._load_instruments(self)`. That downloads Dhan's scrip master and populates the Paytm provider's symbol mapping with Dhan security IDs. This is not a Paytm-origin security master and can create a broker-ID provenance mismatch.
+
+The Paytm order route expects Paytm's own `security_id`. Therefore the Dhan-derived mapping must not be represented as Paytm-native contract identity.
+
+## 2. Verified Paytm-native capability
+
+Paytm Money's official Python SDK repository (`paytmmoney/pyPMClient`) documents:
+
+- `pm.security_master(file_name)` as the method to fetch a security master.
+- The response is returned as CSV text (also stated by Paytm's official Java SDK README).
+- The official Python SDK route map identifies the endpoint as `GET https://developer.paytmmoney.com/data/v1/scrips/{file_name}`.
+- The official SDK's route configuration lists no JWT-token requirement for the `security_master` route; the exact current access/auth behavior should still be confirmed in the connected Paytm developer app before production use.
+
+Primary references:
+- Official Paytm Money Python SDK: https://github.com/paytmmoney/pyPMClient
+- SDK method: https://github.com/paytmmoney/pyPMClient/blob/master/pmClient/pmClient.py
+- SDK route mapping: https://github.com/paytmmoney/pyPMClient/blob/master/pmClient/constants.py
+- SDK response handling: https://github.com/paytmmoney/pyPMClient/blob/master/pmClient/apiService.py
+- Official Paytm Money Java SDK, which explicitly says the security-master response is CSV: https://github.com/paytmmoney/javaPMClient
+- Paytm Money product/API overview: https://www.paytmmoney.com/products
+
+The official SDK points to a separate developer documentation page for the supported `file_name` values. That page redirects to the Paytm developer login in this research session. **No filename is guessed here.** Supported file names must be copied from the developer portal/API documentation for the active app.
+
+An independent cross-check in Paytm's official Java SDK confirms the same behavior:
+- `README.MD` documents `pmClient.getSecurityMaster("fileName")` and explicitly describes a CSV-format response.
+- `ApiConstants.SECURITY_MASTER_ENDPOINT` is `API_HOST + "/data/v1/scrips/"`.
+- `AccountServiceImpl.getSecurityMaster(fileName)` makes a GET and returns the response body as `String` without passing a `SessionManager` or JWT.
+- The Java SDK's `ApiUtils.getHttpEntity()` sends the `openapi-client-src` header and `application/octet-stream` content type, without an `x-jwt-token` header.
+
+Primary Java SDK source:
+- https://github.com/paytmmoney/javaPMClient/blob/master/README.MD
+- https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/constant/ApiConstants.java
+- https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/service/impl/AccountServiceImpl.java
+- https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/util/ApiUtils.java
+
+Both official SDKs therefore configure the Security Master call without a JWT header. This proves how the published SDKs make the request; it does not guarantee that every account/network has endpoint entitlement or that no server-side access control exists. The authenticated developer portal is still the only authoritative source for the supported filenames and any account-specific access conditions.
+
+## 3. Target RAHUUL_RADAR architecture
+
+1. **Paytm-native master** supplies Paytm's own exchange/segment/symbol/security-ID contract keys for Paytm quotes, WebSocket subscriptions and Paytm order routing.
+2. **Paytm live quote / WebSocket / order APIs** remain the broker routes already used by the project.
+3. `MarketDataManager` remains the single gateway. Its existing Paytm-first routing is preserved.
+4. Yahoo Finance remains a separate historical-data fallback where current routing already specifies it; Yahoo symbols/prices are never used as Paytm order security IDs.
+5. Dhan's own master remains scoped to Dhan only. Do not pass Dhan security IDs into Paytm requests.
+6. Angel One may be retained as an optional independent reference/audit source in a separate adapter, but it is not the primary provider and is not required for this Paytm path.
+
+## 4. Evidence and ingestion gates before provider code is changed
+
+The exact Paytm file names and CSV schema are not yet independently captured. Before wiring the result to `PaytmMoneyProvider._load_instruments()`, obtain a controlled Paytm-native capture:
+
+- Exact supported `file_name` value(s) from the authenticated Paytm developer docs.
+- Exact HTTP status, final URL, Content-Type, Content-Length, retrieval timestamp, raw bytes and SHA-256.
+- Original CSV header and a small, redacted sample of representative NSE equity, NSE index and (where needed) NSE derivative rows. Do not include tokens or credentials.
+- Confirm exchange, segment, instrument, symbol, security_id, expiry, strike, option type, lot-size and tick-size columns that actually exist in the returned file.
+- Confirm numeric units and meaning from Paytm's own docs; do not infer tick units, lot multipliers or expiry interpretation from column names alone.
+- Verify symbol and exchange uniqueness, duplicate keys, invalid IDs, blank rows and exact CSV encoding/dialect.
+- Bind the normalized mapping to the exact captured bytes/receipt; a hash alone is not source authentication.
+- Confirm the supported `file_name` covers each required segment. Do not assume one filename contains all exchanges/instruments.
+
+No endpoint request is made in CI or from this GitHub research task. No API credentials or tokens are placed in the repository.
+
+## 5. Implementation plan — one module at a time
+
+**Step A — Paytm master capture and parser (offline-first):**
+- Add a Paytm-specific source adapter using the documented Paytm Security Master endpoint and configured, documented `file_name`.
+- Capture raw CSV bytes and receipt before parsing.
+- Add a strict parser only after the actual header/schema is known.
+- Keep raw Paytm security IDs as strings; preserve exchange/segment as first-class key dimensions.
+- Reject duplicate symbol/exchange/segment keys, duplicate security IDs where disallowed, missing identifiers and malformed rows.
+- Do not invent lot-size or tick-size defaults.
+
+**Step B — Paytm provider mapping:**
+- Replace only the Dhan delegation inside `PaytmMoneyProvider._load_instruments()` with the validated Paytm-native mapping.
+- Preserve Paytm API authentication, quote, WebSocket and order methods unchanged.
+- Keep DhanProvider untouched.
+- Unknown symbols must produce an explicit unresolved/unavailable result and must not be sent as a raw symbol string to a Paytm `security_id` field.
+- Remove any silent Dhan fallback from the Paytm security-ID path.
+
+**Step C — validation:**
+- Unit tests against redacted real-schema samples plus synthetic negative fixtures.
+- Verify exchange/segment-aware symbol resolution, Paytm security_id identity, duplicate rejection and cache freshness.
+- Test a Paytm market-data quote lookup for a known symbol using a controlled read-only request once local authorized credentials are available.
+- Test order-payload construction without submitting orders.
+- Keep live order dispatch disabled throughout.
+
+## 6. Current status and non-goals
+
+| Area | Current state |
+|---|---|
+| Primary broker | **Paytm Money — retained** |
+| Paytm order / market-data route | Existing code preserved |
+| Paytm symbol-to-security-ID master | **Currently Dhan-derived — must be replaced** |
+| Paytm official Security Master API | Verified to exist in official SDK; exact filename/schema pending |
+| NSE archive ingestion | Not used in this Paytm path |
+| Angel One | Optional only; not a replacement |
+| Production catalogue approval | Not granted by this research note |
+| Live order authorization | Unchanged / false in UTS gates |
+
+This note records a provider-source pivot only. It does not change production code, credentials, tokens, broker connection state, order routing behavior or deployment.
+
+
+## 7. Implemented capture boundary on this PR branch
+
+Added:
+- `strategy/uts/paytm_security_master_capture.py`
+- `scripts/uts_capture_paytm_master.py`
+- `tests/uts/test_paytm_security_master_capture.py`
+
+The capture CLI requires both `--file-name` and `--out-dir`; there is deliberately no default filename. It mirrors the public Paytm Python SDK's route behavior for this endpoint: HTTPS GET to `/data/v1/scrips/{file_name}`, the SDK's `Content-Type: application/json` and `openapi-client-src: sdk` headers, and no JWT header. The SDK's `security_master` route has an empty token-requirement set and returns response text. The utility does not load or transmit any configured credentials.
+
+The capture utility:
+- restricts the file name to one path segment and validates same-host HTTPS redirects;
+- verifies HTTP 200, final URL, content type, content length (when supplied), response-size bounds, and CSV UTF-8/structure;
+- retains the exact original bytes, retrieval time, SHA-256, response metadata, generic CSV header and data-row count;
+- stores a sidecar explicitly marked `PENDING_INDEPENDENT_REVIEW` and `TLS_TRANSPORT_OBSERVED_NOT_INDEPENDENTLY_APPROVED`;
+- refuses overwrites and verifies byte/sidecar consistency when reloading.
+
+It intentionally does **not** assign meaning to column names, convert tick units, assume a file contains all segments, approve source provenance, publish an execution catalogue, or change `PaytmMoneyProvider`. The exact supported `file_name` still must be selected from the Paytm developer portal before running the capture command. The portal page redirects to developer login in the current research session; a filename must not be guessed.
+
+Example (replace the placeholder with the exact file name from the Paytm developer portal):
+
+```bash
+PYTHONPATH="$PWD" ./.venv/bin/python scripts/uts_capture_paytm_master.py \
+  --file-name "<EXACT_PAYTM_DOCUMENTED_FILE_NAME>" \
+  --out-dir "$PWD/uts-capture/paytm-master"
+```
+
+CI uses synthetic response fixtures only; no Paytm endpoint is contacted by GitHub Actions. Live source acquisition and integration into Paytm's production/security-ID resolver remain separate gates.
