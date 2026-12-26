@@ -7,6 +7,7 @@ a read-only HTTPS GET, saves raw CSV bytes plus a receipt, and never calls an
 order endpoint or uses broker credentials.
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -65,7 +66,7 @@ def main(argv=None):
     print(f"PAYTM_CSV_COLUMNS={len(receipt.csv_headers)}")
     print(f"PAYTM_CSV_ROWS={receipt.csv_row_count}")
     print(f"PAYTM_CSV_HEADERS={','.join(receipt.csv_headers)}")
-    print("PAYTM_SAMPLE_ROWS_JSON=" + __import__("json").dumps(preview, ensure_ascii=False))
+    print("PAYTM_SAMPLE_ROWS_JSON=" + json.dumps(preview, ensure_ascii=False))
     print("PAYTM_SOURCE_APPROVAL=PENDING_INDEPENDENT_REVIEW")
     print("PRODUCTION_CATALOG_APPROVED=false")
     print("LIVE_ORDER_AUTHORIZED=false")
