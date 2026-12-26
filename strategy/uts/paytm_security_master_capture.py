@@ -188,7 +188,12 @@ def capture_paytm_security_master(
         ):
             raise PaytmSecurityMasterCaptureError("Unexpected Paytm Security Master final URL")
 
-        content_type = (response.headers.get("Content-Type") or "").strip()
+        content_type_values = response.headers.get_all("Content-Type", [])
+        if len(content_type_values) != 1:
+            raise PaytmSecurityMasterCaptureError(
+                "Paytm response must contain exactly one Content-Type header"
+            )
+        content_type = (content_type_values[0] or "").strip()
         media_type = content_type.split(";", 1)[0].strip().lower()
         if not content_type or media_type in {
             "text/html",
@@ -200,7 +205,12 @@ def capture_paytm_security_master(
                 "Paytm response Content-Type is not a CSV-compatible text/binary type"
             )
 
-        raw_length = response.headers.get("Content-Length")
+        content_length_values = response.headers.get_all("Content-Length", [])
+        if len(content_length_values) > 1:
+            raise PaytmSecurityMasterCaptureError(
+                "Paytm response contains duplicate Content-Length headers"
+            )
+        raw_length = content_length_values[0] if content_length_values else None
         content_length_header = None
         if raw_length is not None:
             try:
