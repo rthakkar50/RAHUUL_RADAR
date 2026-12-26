@@ -15,6 +15,7 @@ from strategy.uts.paytm_security_master_capture import (
     _PaytmRedirectHandler,
     capture_paytm_security_master,
     inspect_paytm_csv,
+    preview_paytm_csv,
     load_paytm_security_master_capture,
     save_paytm_security_master_capture,
     verify_paytm_security_master_capture,
@@ -87,6 +88,20 @@ class PaytmCsvStructureTests(unittest.TestCase):
         headers, row_count = inspect_paytm_csv(CSV_BYTES)
         self.assertEqual(headers, ("exchange", "segment", "symbol", "security_id"))
         self.assertEqual(row_count, 2)
+
+    def test_preview_preserves_original_header_names_and_raw_cell_strings(self):
+        payload = b"security_id,exchange,symbol\n00123,NSE,RELIANCE\n00456,BSE,SBIN\n"
+        preview = preview_paytm_csv(payload, limit=1)
+        self.assertEqual(
+            preview,
+            ({"security_id": "00123", "exchange": "NSE", "symbol": "RELIANCE"},),
+        )
+        self.assertEqual(preview_paytm_csv(payload, limit=0), ())
+
+    def test_preview_limit_is_bounded(self):
+        for value in (-1, 21, True, 1.5):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                preview_paytm_csv(CSV_BYTES, limit=value)
 
     def test_rejects_invalid_csv_shapes(self):
         invalid_payloads = [
