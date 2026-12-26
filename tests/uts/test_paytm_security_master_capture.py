@@ -240,6 +240,27 @@ class PaytmSecurityMasterCaptureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_paytm_security_master_capture(CSV_BYTES, bad_receipt)
 
+    def test_receipt_verifier_rejects_json_content_type_claim(self):
+        response = fake_response()
+        with patch(
+            "strategy.uts.paytm_security_master_capture.build_opener",
+            return_value=FakeOpener(response),
+        ):
+            captured = capture_paytm_security_master(FILE_NAME)
+        altered = PaytmSecurityMasterReceipt(
+            **{**captured.receipt.__dict__, "content_type": "application/json"}
+        )
+        with self.assertRaises(ValueError):
+            verify_paytm_security_master_capture(captured.payload, altered)
+
+    def test_redirect_handler_rejects_nonstandard_tls_port(self):
+        handler = _PaytmRedirectHandler("/data/v1/scrips/" + FILE_NAME)
+        with self.assertRaises(PaytmSecurityMasterCaptureError):
+            handler.redirect_request(
+                None, None, 302, "Found", {},
+                "https://developer.paytmmoney.com:8443/data/v1/scrips/" + FILE_NAME,
+            )
+
     def test_save_and_reload_capture_preserves_pending_review_state(self):
         response = fake_response()
         with patch(
