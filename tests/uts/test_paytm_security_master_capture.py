@@ -164,7 +164,17 @@ class PaytmSecurityMasterCaptureTests(unittest.TestCase):
 
     def test_rejects_content_length_mismatch(self):
         response = fake_response()
-        response.headers["Content-Length"] = str(len(CSV_BYTES) + 1)
+        response.headers.replace_header("Content-Length", str(len(CSV_BYTES) + 1))
+        with patch(
+            "strategy.uts.paytm_security_master_capture.build_opener",
+            return_value=FakeOpener(response),
+        ):
+            with self.assertRaises(PaytmSecurityMasterCaptureError):
+                capture_paytm_security_master(FILE_NAME)
+
+    def test_rejects_duplicate_content_length_headers(self):
+        response = fake_response()
+        response.headers.add_header("Content-Length", str(len(CSV_BYTES)))
         with patch(
             "strategy.uts.paytm_security_master_capture.build_opener",
             return_value=FakeOpener(response),
