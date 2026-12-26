@@ -94,3 +94,15 @@ A second public urlscan result for the official NSE website is useful because it
 Source: https://urlscan.io/result/01a25be1-0bda-761d-bd8b-2c1409d4ed65/
 
 **Interpretation limit:** urlscan is an independent third-party crawl, not an NSE attestation. The summary does not expose the exact three `.in` request paths or their response bodies in the accessible extraction, and the base-domain certificate metadata does not prove the SAN/chain for `nsearchives.nseindia.in`. It is corroboration that the official NSE `.in` site and the `.in` archive hostname are both present in the same observed crawl, not proof of the exact 24-Dec-2026 MII payload, byte equivalence, or trust approval. Direct certificate/DNS inspection and an exact fresh receipt are still required.
+
+
+## NSE Terms of Use — separate automated-access / data-use constraint
+
+The current NSE Terms of Use page states it was updated on **15-Dec-2026**. It defines “Website” through a hyperlink whose target is `https://www.nseindia.in/` (the visible link text is still `www.nseindia.com`). Clause 9 states that users are prohibited from “systematic or automated data collection activities (including scraping, data mining, data extraction and data harvesting)” on or in relation to the Website/Mobile Application.
+
+Primary source: https://www.nseindia.in/static/nse-terms-of-use  
+Relevant extracted lines: definition at line 134; restriction at line 162; page updated date at line 231.
+
+**Why this matters:** Establishing that a hostname belongs to the NSE namespace is not the same as establishing permission for recurring automated retrieval or downstream reuse. This host-validation PR does not determine whether RAHUUL_RADAR's planned automated download/collection and use of the MII file is permitted under NSE's applicable terms, data licence, member access terms, or any separate written authorization. That question requires a separate compliance review before enabling recurring automated collection or distributing/reusing the data. Do not infer permission merely because a report card exposes a download link or because a browser can fetch the file.
+
+This note is a compliance caveat, not a change to code or the evidence trust model.
