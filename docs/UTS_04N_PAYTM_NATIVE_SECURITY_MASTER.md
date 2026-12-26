@@ -134,3 +134,25 @@ PYTHONPATH="$PWD" ./.venv/bin/python scripts/uts_capture_paytm_master.py \
 ```
 
 CI uses synthetic response fixtures only; no Paytm endpoint is contacted by GitHub Actions. Live source acquisition and integration into Paytm's production/security-ID resolver remain separate gates.
+
+
+## 8. Candidate filename discovered from an independent example (not official confirmation)
+
+An independent Paytm integration article dated 13-Jul-2023 uses the exact public URL:
+
+`https://developer.paytmmoney.com/data/v1/scrips/security_master.csv`
+
+It reads the response as CSV and its explanation references `name`, `security_id`, and exchange filtering. This makes `security_master.csv` a concrete **candidate to test**, not a confirmed current filename or schema. The article is not Paytm documentation and may be stale:
+- https://tutlogic.com/how-to-fetch-real-time-stock-data-from-paytm-money-in-python/
+
+The official Paytm SDK documentation still refers readers to the authenticated API-documentation page for supported filenames. That page currently redirects to the developer login. A direct request from the current research runtime also failed before HTTP because DNS could not resolve the host; this is an environment/network limitation, not evidence that the Paytm endpoint is down or that the filename is invalid.
+
+For a controlled user-side read-only attempt, the capture CLI can now be run with the candidate explicitly (there is still no hard-coded default):
+
+```bash
+PYTHONPATH="$PWD" ./.venv/bin/python scripts/uts_capture_paytm_master.py \
+  --file-name "security_master.csv" \
+  --out-dir "$PWD/uts-capture/paytm-master"
+```
+
+Use this only as a candidate when the authenticated Paytm portal does not show a different supported filename. A successful HTTP 200 and CSV response would confirm endpoint availability for that user-side capture, but would **not** by itself authenticate the schema or authorize it for live order routing. Keep the generated CSV and `.receipt.json` sidecar together; the sidecar will remain pending independent review. Upload both files for offline schema verification. Do not upload credentials, access tokens, or API secrets.
