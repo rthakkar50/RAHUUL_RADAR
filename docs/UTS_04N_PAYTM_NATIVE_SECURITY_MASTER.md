@@ -29,6 +29,20 @@ Primary references:
 
 The official SDK points to a separate developer documentation page for the supported `file_name` values. That page redirects to the Paytm developer login in this research session. **No filename is guessed here.** Supported file names must be copied from the developer portal/API documentation for the active app.
 
+An independent cross-check in Paytm's official Java SDK confirms the same behavior:
+- `README.MD` documents `pmClient.getSecurityMaster("fileName")` and explicitly describes a CSV-format response.
+- `ApiConstants.SECURITY_MASTER_ENDPOINT` is `API_HOST + "/data/v1/scrips/"`.
+- `AccountServiceImpl.getSecurityMaster(fileName)` makes a GET and returns the response body as `String` without passing a `SessionManager` or JWT.
+- The Java SDK's `ApiUtils.getHttpEntity()` sends the `openapi-client-src` header and `application/octet-stream` content type, without an `x-jwt-token` header.
+
+Primary Java SDK source:
+- https://github.com/paytmmoney/javaPMClient/blob/master/README.MD
+- https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/constant/ApiConstants.java
+- https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/service/impl/AccountServiceImpl.java
+- https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/util/ApiUtils.java
+
+Both official SDKs therefore configure the Security Master call without a JWT header. This proves how the published SDKs make the request; it does not guarantee that every account/network has endpoint entitlement or that no server-side access control exists. The authenticated developer portal is still the only authoritative source for the supported filenames and any account-specific access conditions.
+
 ## 3. Target RAHUUL_RADAR architecture
 
 1. **Paytm-native master** supplies Paytm's own exchange/segment/symbol/security-ID contract keys for Paytm quotes, WebSocket subscriptions and Paytm order routing.
