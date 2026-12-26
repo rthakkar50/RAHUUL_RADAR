@@ -101,6 +101,25 @@ def inspect_paytm_csv(payload: bytes) -> tuple[tuple[str, ...], int]:
     return headers, data_rows
 
 
+def preview_paytm_csv(payload: bytes, *, limit: int = 5) -> tuple[dict[str, str], ...]:
+    """Return a small raw-string CSV preview without interpreting field names."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 0 <= limit <= 20:
+        raise ValueError("Preview row limit must be an integer from 0 to 20")
+    headers, _ = inspect_paytm_csv(payload)
+    if limit == 0:
+        return ()
+    reader = csv.reader(io.StringIO(payload.decode("utf-8-sig"), newline=""), strict=True)
+    next(reader, None)  # already validated header
+    samples = []
+    for row in reader:
+        if not row or all(not value.strip() for value in row):
+            continue
+        samples.append(dict(zip(headers, row)))
+        if len(samples) >= limit:
+            break
+    return tuple(samples)
+
+
 class _PaytmRedirectHandler(HTTPRedirectHandler):
     """Allow HTTPS redirects only to the exact Paytm host and requested path."""
 
@@ -114,6 +133,7 @@ class _PaytmRedirectHandler(HTTPRedirectHandler):
         if (
             parsed.scheme != "https"
             or parsed.hostname != PAYTM_SECURITY_MASTER_HOST
+            or parsed.port not in (None, 443)
             or parsed.username
             or parsed.password
             or parsed.fragment
@@ -180,6 +200,7 @@ def capture_paytm_security_master(
         if (
             parsed_final.scheme != "https"
             or parsed_final.hostname != PAYTM_SECURITY_MASTER_HOST
+            or parsed_final.port not in (None, 443)
             or parsed_final.username
             or parsed_final.password
             or parsed_final.fragment
@@ -284,6 +305,7 @@ def verify_paytm_security_master_capture(
     if (
         source_final.scheme != "https"
         or source_final.hostname != PAYTM_SECURITY_MASTER_HOST
+        or source_final.port not in (None, 443)
         or source_final.username
         or source_final.password
         or source_final.path != expected_path
@@ -322,6 +344,9 @@ def verify_paytm_security_master_capture(
         raise ValueError("Paytm Content-Length mismatch")
     if not isinstance(receipt.content_type, str) or not receipt.content_type.strip():
         raise ValueError("Paytm Content-Type is required")
+    media_type = receipt.content_type.split(";", 1)[0].strip().lower()
+    if media_type in {"text/html", "application/xhtml+xml", "application/json", "application/problem+json"}:
+        raise ValueError("Paytm Content-Type is not a CSV-compatible response")
     digest = sha256(payload).hexdigest()
     if not isinstance(receipt.payload_sha256, str) or not compare_digest(receipt.payload_sha256, digest):
         raise ValueError("Paytm payload SHA-256 mismatch")
