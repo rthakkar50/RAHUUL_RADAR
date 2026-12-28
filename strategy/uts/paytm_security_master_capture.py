@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import re
 import ssl
 from dataclasses import asdict, dataclass
@@ -18,6 +19,7 @@ from hashlib import sha256
 from hmac import compare_digest
 from pathlib import Path
 from urllib.parse import quote, urlparse
+from uuid import uuid4
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
 PAYTM_SECURITY_MASTER_BASE_URL = "https://developer.paytmmoney.com/data/v1/scrips/"
@@ -360,7 +362,13 @@ def save_paytm_security_master_capture(
     output_dir: str | Path,
     capture: PaytmSecurityMasterCapture,
 ) -> tuple[Path, Path]:
-    """Write original bytes and a pending-review sidecar without overwriting."""
+    """Write raw bytes and a pending-review sidecar without overwriting.
+
+    Temporary files are unique to this call. Finalization uses atomic hard-link
+    creation, which fails if a destination already exists. On a partial
+    finalization error, only this call's temporary files are removed; final
+    paths are never unlinked because they may belong to another process.
+    """
     if not isinstance(capture, PaytmSecurityMasterCapture):
         raise TypeError("Paytm Security Master capture required")
     verify_paytm_security_master_capture(capture.payload, capture.receipt)
@@ -383,24 +391,31 @@ def save_paytm_security_master_capture(
     document["receipt"]["redirect_chain"] = list(capture.receipt.redirect_chain)
     document["receipt"]["csv_headers"] = list(capture.receipt.csv_headers)
 
-    payload_tmp = payload_path.with_name(payload_path.name + ".part")
-    receipt_tmp = receipt_path.with_name(receipt_path.name + ".part")
+    token = uuid4().hex
+    payload_tmp = output_dir / f".{file_name}.{token}.payload.part"
+    receipt_tmp = output_dir / f".{file_name}.{token}.receipt.part"
     try:
         with payload_tmp.open("xb") as stream:
             stream.write(capture.payload)
             stream.flush()
         with receipt_tmp.open("x", encoding="utf-8") as stream:
             json.dump(document, stream, indent=2, sort_keys=True)
-            stream.write("\n")
+            stream.write("\\n")
             stream.flush()
-        payload_tmp.replace(payload_path)
-        receipt_tmp.replace(receipt_path)
+
+        # os.link is atomic and never replaces an existing destination. Both
+        # temporary files are in output_dir, so source and destination share
+        # the same filesystem. Unsupported hard-link filesystems fail closed.
+        os.link(payload_tmp, payload_path)
+        os.link(receipt_tmp, receipt_path)
     except Exception:
+        # Never remove final paths here: a concurrent process may own them.
         payload_tmp.unlink(missing_ok=True)
         receipt_tmp.unlink(missing_ok=True)
-        payload_path.unlink(missing_ok=True)
-        receipt_path.unlink(missing_ok=True)
         raise
+
+    payload_tmp.unlink(missing_ok=True)
+    receipt_tmp.unlink(missing_ok=True)
     return payload_path, receipt_path
 
 
