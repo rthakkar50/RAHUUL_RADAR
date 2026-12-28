@@ -400,7 +400,7 @@ def save_paytm_security_master_capture(
             stream.flush()
         with receipt_tmp.open("x", encoding="utf-8") as stream:
             json.dump(document, stream, indent=2, sort_keys=True)
-            stream.write("\\n")
+            stream.write("\n")
             stream.flush()
 
         # os.link is atomic and never replaces an existing destination. Both
