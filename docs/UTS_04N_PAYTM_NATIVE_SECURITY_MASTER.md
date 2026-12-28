@@ -234,7 +234,7 @@ Parser behavior:
 
 Validation boundary:
 - The parser test module defines twenty-two focused synthetic scenarios, including all seven observed instrument types, cross-exchange/segment lookup, exact-name index-reference lookup, duplicate routing-token rejection, exchange/segment allowlists, unique symbol resolution, receipt-state assertions, and segment-scoped identity. All twenty-two passed in run `52300254351`: Python **3,389 passed, 1,243 warnings, 358 subtests passed**; Flutter static analysis and tests also passed.
-- The capture suite now defines nineteen scenarios, including two new concurrent no-overwrite race tests. Those two latest capture tests are still awaiting full CI completion in run `52300893534`.
+- The capture suite defines nineteen scenarios, including two concurrent no-overwrite race tests. All nineteen passed in run `52301205974`: Python **3,391 passed, 1,243 warnings, 358 subtests passed**; Flutter static analysis and tests also passed.
 - The actual 16 MB capture and receipt have not been uploaded to the review environment, so the parser has not yet been run against the complete original CSV here.
 - Paytm's authenticated Security Master API documentation remains login-gated in this research session. The official SDK confirms the `security_master(file_name)` call and documents a CSV response, but the supported filename/field semantics must still be confirmed in the developer portal. See the official [Python SDK](https://github.com/paytmmoney/pyPMClient) and [Java SDK](https://github.com/paytmmoney/javaPMClient). The API-doc link in the Java README redirects to login in this session.
 
