@@ -86,9 +86,14 @@ class PaytmSecurityMasterRecord:
     freeze_quantity: str
 
     @property
-    def identity_key(self) -> tuple[str, str, str]:
-        """Snapshot-unique candidate key observed in the captured file."""
-        return (_norm(self.exchange), _norm(self.instrument_type), self.security_id)
+    def identity_key(self) -> tuple[str, str, str, str]:
+        """Exact provider identity: exchange + segment + type + security ID."""
+        return (
+            _norm(self.exchange),
+            _norm(self.segment),
+            _norm(self.instrument_type),
+            self.security_id,
+        )
 
     @property
     def record_kind(self) -> str:
@@ -118,7 +123,7 @@ class PaytmSecurityMasterCatalogue:
     source_file_name: Optional[str]
     approval_status: str
     source_authentication: str
-    _by_identity: Mapping[tuple[str, str, str], PaytmSecurityMasterRecord] = field(
+    _by_identity: Mapping[tuple[str, str, str, str], PaytmSecurityMasterRecord] = field(
         repr=False, compare=False
     )
     _by_symbol: Mapping[tuple[str, str, str], tuple[PaytmSecurityMasterRecord, ...]] = field(
@@ -129,11 +134,21 @@ class PaytmSecurityMasterCatalogue:
     )
 
     def find_by_identity(
-        self, *, exchange: str, instrument_type: str, security_id: str
+        self,
+        *,
+        exchange: str,
+        segment: str,
+        instrument_type: str,
+        security_id: str,
     ) -> Optional[PaytmSecurityMasterRecord]:
-        """Find by the complete candidate identity, never by security_id alone."""
+        """Find by exact exchange/segment/type/security ID, never by ID alone."""
         return self._by_identity.get(
-            (_norm(exchange), _norm(instrument_type), str(security_id).strip())
+            (
+                _norm(exchange),
+                _norm(segment),
+                _norm(instrument_type),
+                str(security_id).strip(),
+            )
         )
 
     def find_by_symbol(
@@ -247,7 +262,7 @@ def parse_paytm_security_master_csv(
             strict=True,
         )
         records = []
-        identity_index: dict[tuple[str, str, str], PaytmSecurityMasterRecord] = {}
+        identity_index: dict[tuple[str, str, str, str], PaytmSecurityMasterRecord] = {}
         segment_security_index: dict[
             tuple[str, str, str], PaytmSecurityMasterRecord
         ] = {}
