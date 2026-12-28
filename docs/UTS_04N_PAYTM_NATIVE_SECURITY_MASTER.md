@@ -230,7 +230,7 @@ Parser behavior:
 - Can bind a parse to a `PaytmSecurityMasterCapture`; the original bytes and receipt are verified before parsing.
 
 Validation boundary:
-- Eleven focused synthetic parser scenarios were executed in an isolated temporary harness and passed. The harness used a minimal stand-in for the existing capture receipt verifier; this is **not** the full repository test suite and is **not** a GitHub Actions CI result.
+- The parser test module defines eleven focused synthetic scenarios. They have **not yet been independently executed to completion** in this review environment. GitHub Actions run `52294176075` was still running its Python test-suite step at the time of this update. Do not count these test cases as PASS until the workflow reports success.
 - The actual 16 MB capture and receipt have not been uploaded to the review environment, so the parser has not yet been run against the complete original CSV here.
 - Paytm's authenticated Security Master API documentation remains login-gated in this research session. The official SDK confirms the `security_master(file_name)` call and documents a CSV response, but the supported filename/field semantics must still be confirmed in the developer portal. See the official [Python SDK](https://github.com/paytmmoney/pyPMClient) and [Java SDK](https://github.com/paytmmoney/javaPMClient). The API-doc link in the Java README redirects to login in this session.
 
