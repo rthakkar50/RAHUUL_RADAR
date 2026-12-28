@@ -262,6 +262,25 @@ class PaytmSecurityMasterCaptureTests(unittest.TestCase):
                 "https://developer.paytmmoney.com:8443/data/v1/scrips/" + FILE_NAME,
             )
 
+    def test_receipt_verifier_rejects_intermediate_redirect_on_nonstandard_tls_port(self):
+        response = fake_response()
+        with patch(
+            "strategy.uts.paytm_security_master_capture.build_opener",
+            return_value=FakeOpener(response),
+        ):
+            captured = capture_paytm_security_master(FILE_NAME)
+        altered = PaytmSecurityMasterReceipt(
+            **{
+                **captured.receipt.__dict__,
+                "redirect_chain": (
+                    "https://developer.paytmmoney.com:8443/data/v1/scrips/" + FILE_NAME,
+                    SOURCE_URL,
+                ),
+            }
+        )
+        with self.assertRaises(ValueError):
+            verify_paytm_security_master_capture(captured.payload, altered)
+
     def test_save_and_reload_capture_preserves_pending_review_state(self):
         response = fake_response()
         with patch(
