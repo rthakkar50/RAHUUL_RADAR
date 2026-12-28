@@ -103,13 +103,13 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
         self.assertEqual(len(catalogue.records), 2)
         self.assertEqual(
             catalogue.find_by_identity(
-                exchange="NSE", instrument_type="ES", security_id="13"
+                exchange="NSE", segment="E", instrument_type="ES", security_id="13"
             ).symbol,
             "ABB",
         )
         self.assertEqual(
             catalogue.find_by_identity(
-                exchange="NSE", instrument_type="I", security_id="13"
+                exchange="NSE", segment="", instrument_type="I", security_id="13"
             ).name,
             "NIFTY",
         )
@@ -270,13 +270,13 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
         self.assertEqual(len(catalogue.records), 2)
         self.assertEqual(
             catalogue.find_by_identity(
-                exchange="NSE", instrument_type="ES", security_id="79"
+                exchange="NSE", segment="E", instrument_type="ES", security_id="79"
             ).symbol,
             "ALEMBICLTD",
         )
         self.assertEqual(
             catalogue.find_by_identity(
-                exchange="BSE", instrument_type="ES", security_id="79"
+                exchange="BSE", segment="E", instrument_type="ES", security_id="79"
             ).symbol,
             "ALEMBIC",
         )
@@ -444,6 +444,45 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
             strike_price="24400.0",
         )
         self.assertEqual(resolved.security_id, "43957")
+
+
+    def test_identity_key_includes_segment(self):
+        cash = base_row(
+            security_id="900",
+            symbol="ALPHA-CASH",
+            name="Alpha Cash",
+            instrument_type="ES",
+            segment="E",
+        )
+        derivative = base_row(
+            security_id="900",
+            symbol="ALPHA-FUT",
+            name="Alpha Future",
+            instrument_type="FUTSTK",
+            segment="D",
+            expiry_date="2027-01-28 14:00:00",
+            lot_size="1",
+        )
+        catalogue = parse_paytm_security_master_csv(make_csv([cash, derivative]))
+
+        self.assertEqual(
+            catalogue.find_by_identity(
+                exchange="NSE",
+                segment="E",
+                instrument_type="ES",
+                security_id="900",
+            ).symbol,
+            "ALPHA-CASH",
+        )
+        self.assertEqual(
+            catalogue.find_by_identity(
+                exchange="NSE",
+                segment="D",
+                instrument_type="FUTSTK",
+                security_id="900",
+            ).symbol,
+            "ALPHA-FUT",
+        )
 
 
 if __name__ == "__main__":
