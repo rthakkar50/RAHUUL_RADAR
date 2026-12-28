@@ -305,5 +305,25 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
         )
 
 
+    def test_index_reference_lookup_uses_exact_name_without_inventing_symbol(self):
+        nifty = base_row(
+            security_id="13",
+            symbol="",
+            name="NIFTY",
+            series="",
+            tick_size="",
+            lot_size="",
+            instrument_type="I",
+            segment="",
+        )
+        catalogue = parse_paytm_security_master_csv(make_csv([nifty]))
+
+        matches = catalogue.find_index_by_name(" nifty ")
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0].security_id, "13")
+        self.assertEqual(matches[0].symbol, "")
+        self.assertEqual(matches[0].record_kind, "INDEX_REFERENCE")
+
+
 if __name__ == "__main__":
     unittest.main()
