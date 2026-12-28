@@ -47,6 +47,11 @@ PAYTM_OBSERVED_INSTRUMENT_TYPES = frozenset(
     {"ES", "ETF", "FUTIDX", "FUTSTK", "I", "OPTIDX", "OPTSTK"}
 )
 PAYTM_INDEX_INSTRUMENT_TYPE = "I"
+PAYTM_SOURCE_APPROVAL_PENDING = "PENDING_INDEPENDENT_REVIEW"
+PAYTM_SOURCE_AUTH_UNVERIFIED = "SOURCE_NOT_AUTHENTICATED"
+PAYTM_SOURCE_AUTH_TLS_OBSERVED = (
+    "TLS_TRANSPORT_OBSERVED_NOT_INDEPENDENTLY_APPROVED"
+)
 
 
 class PaytmSecurityMasterParseError(ValueError):
@@ -111,6 +116,8 @@ class PaytmSecurityMasterCatalogue:
     records: tuple[PaytmSecurityMasterRecord, ...]
     source_sha256: str
     source_file_name: Optional[str]
+    approval_status: str
+    source_authentication: str
     _by_identity: Mapping[tuple[str, str, str], PaytmSecurityMasterRecord] = field(
         repr=False, compare=False
     )
@@ -359,6 +366,11 @@ def parse_paytm_security_master_csv(
         records=tuple(records),
         source_sha256=sha256(payload).hexdigest(),
         source_file_name=source_file_name,
+        approval_status=PAYTM_SOURCE_APPROVAL_PENDING,
+        source_authentication=(
+            PAYTM_SOURCE_AUTH_TLS_OBSERVED
+            if receipt is not None else PAYTM_SOURCE_AUTH_UNVERIFIED
+        ),
         _by_identity=MappingProxyType(identity_index),
         _by_symbol=MappingProxyType(immutable_symbol_index),
         _by_index_name=MappingProxyType(immutable_index_name_index),
