@@ -253,3 +253,23 @@ The public Paytm Money Position API documentation independently describes:
 Reference: [Paytm Money — GET Position API](https://developer.paytmmoney.com/docs/api/position-api).
 
 This is useful supporting documentation for the vocabulary, but it is **not** the Security Master endpoint's authoritative CSV schema/filename list. It does not explain the observed `I` rows with blank segments, does not confirm tick-size numeric scale or expiry timestamp timezone, and does not establish whether `(exchange, instrument_type, security_id)` is a contractual identity across snapshots. Those remain unapproved assumptions. The authenticated [Security Master API documentation](https://developer.paytmmoney.com/docs/api/security-master/) redirects to the developer login in this research session.
+
+## 13. Provider migration acceptance boundary — read-only code audit
+
+The existing Paytm provider has three concrete migration hazards:
+- `PaytmMoneyProvider._load_instruments()` calls `DhanProvider._load_instruments(self)`, so the Paytm symbol map is populated from Dhan's instrument master rather than the Paytm CSV.
+- `_get_security_id()` returns the normalized input symbol when no mapping is found. A missing ID therefore does not fail closed at this helper boundary.
+- The current live-price preference builder prefixes IDs with `NSE:` and selects only `INDEX` or `EQUITY`; the historical path similarly uses `exchange: NSE` and `instType: INDEX/ES`. That is not an exchange/segment-aware route for the full NSE/BSE/derivative Security Master.
+
+Code references: [Dhan-derived load and unresolved-symbol fallback](https://github.com/rthakkar50/RAHUUL_RADAR/blob/uts-04m-paytm-native-master/market/paytm_provider.py#L342-L367), [live-price preference construction](https://github.com/rthakkar50/RAHUUL_RADAR/blob/uts-04m-paytm-native-master/market/paytm_provider.py#L625-L632), [historical request contract](https://github.com/rthakkar50/RAHUUL_RADAR/blob/uts-04m-paytm-native-master/market/paytm_provider.py#L857-L868).
+
+Provider migration must not be enabled until these acceptance conditions are met:
+1. Independently reproduce the supplied raw CSV/receipt and parse every row with the parser.
+2. Confirm the Security Master filename and field semantics in Paytm's authenticated developer portal.
+3. Confirm instrument-type/segment combinations, tick-size scale, lot-size semantics, expiry timezone/format, and option-type representation.
+4. Resolve only exact `exchange + segment + instrument_type + symbol` records; derivatives additionally require exact expiry/strike (and option type once its field mapping is confirmed). Ambiguous or missing candidates must stop before REST or WebSocket requests.
+5. Carry the resolved exchange and segment through the Paytm quote/history/subscription path; do not silently force BSE or derivatives into the current `NSE:EQUITY` preference.
+6. Keep index-reference `I` rows non-executable; do not authorize orders from parser output or an unsigned receipt.
+7. Preserve existing tests and add regression coverage for NSE cash, BSE cash, index references, each derivative family, unresolved symbols, duplicate IDs, and cross-segment collisions.
+
+**Current state:** this section is an audit/acceptance contract only. No provider code or order path has been modified.
