@@ -20,7 +20,10 @@ def make_csv(rows, *, fields=PAYTM_SECURITY_MASTER_FIELDS):
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=fields, lineterminator="\n")
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows(
+        {name: row.get(name, "") for name in fields}
+        for row in rows
+    )
     return output.getvalue().encode("utf-8")
 
 
