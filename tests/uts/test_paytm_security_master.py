@@ -225,5 +225,85 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
             )
 
 
+    def test_accepts_all_instrument_types_observed_in_the_capture_profile(self):
+        rows = [
+            base_row(security_id="1", symbol="CASH", instrument_type="ES", segment="E"),
+            base_row(security_id="2", symbol="FUND", instrument_type="ETF", segment="E"),
+            base_row(security_id="3", symbol="BANK-FUT", instrument_type="FUTIDX", segment="D"),
+            base_row(security_id="4", symbol="STOCK-FUT", instrument_type="FUTSTK", segment="D"),
+            base_row(
+                security_id="5", symbol="", name="NIFTY", series="",
+                tick_size="", lot_size="", instrument_type="I", segment="",
+            ),
+            base_row(
+                security_id="6", symbol="BANK-OPT", instrument_type="OPTIDX",
+                segment="D", expiry_date="2027-01-05 14:00:00",
+                strike_price="50000.0", lot_size="15",
+            ),
+            base_row(
+                security_id="7", symbol="STOCK-OPT", instrument_type="OPTSTK",
+                segment="D", expiry_date="2027-01-05 14:00:00",
+                strike_price="1000.0", lot_size="100",
+            ),
+        ]
+        catalogue = parse_paytm_security_master_csv(make_csv(rows))
+
+        self.assertEqual(len(catalogue.records), 7)
+        self.assertEqual(
+            {record.instrument_type for record in catalogue.records},
+            {"ES", "ETF", "FUTIDX", "FUTSTK", "I", "OPTIDX", "OPTSTK"},
+        )
+
+    def test_same_security_id_in_different_exchanges_has_distinct_identity(self):
+        nse = base_row(security_id="79", symbol="ALEMBICLTD", exchange="NSE")
+        bse = base_row(security_id="79", symbol="ALEMBIC", exchange="BSE")
+        catalogue = parse_paytm_security_master_csv(make_csv([nse, bse]))
+
+        self.assertEqual(len(catalogue.records), 2)
+        self.assertEqual(
+            catalogue.find_by_identity(
+                exchange="NSE", instrument_type="ES", security_id="79"
+            ).symbol,
+            "ALEMBICLTD",
+        )
+        self.assertEqual(
+            catalogue.find_by_identity(
+                exchange="BSE", instrument_type="ES", security_id="79"
+            ).symbol,
+            "ALEMBIC",
+        )
+
+    def test_symbol_lookup_is_scoped_to_exchange_and_segment(self):
+        nse_equity = base_row(
+            security_id="100", symbol="SAME", exchange="NSE",
+            segment="E", instrument_type="ES",
+        )
+        bse_equity = base_row(
+            security_id="101", symbol="SAME", exchange="BSE",
+            segment="E", instrument_type="ES",
+        )
+        nse_derivative = base_row(
+            security_id="102", symbol="SAME", exchange="NSE",
+            segment="D", instrument_type="OPTIDX",
+            expiry_date="2027-01-05 14:00:00", strike_price="100.0",
+            lot_size="25",
+        )
+        catalogue = parse_paytm_security_master_csv(
+            make_csv([nse_equity, bse_equity, nse_derivative])
+        )
+
+        self.assertEqual(
+            len(catalogue.find_by_symbol("SAME", exchange="NSE", segment="E")), 1
+        )
+        self.assertEqual(
+            catalogue.find_by_symbol("SAME", exchange="BSE", segment="E")[0].security_id,
+            "101",
+        )
+        self.assertEqual(
+            catalogue.find_by_symbol("SAME", exchange="NSE", segment="D")[0].security_id,
+            "102",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
