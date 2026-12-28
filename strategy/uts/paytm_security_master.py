@@ -111,6 +111,9 @@ class PaytmSecurityMasterCatalogue:
     _by_symbol: Mapping[tuple[str, str, str], tuple[PaytmSecurityMasterRecord, ...]] = field(
         repr=False, compare=False
     )
+    _by_index_name: Mapping[str, tuple[PaytmSecurityMasterRecord, ...]] = field(
+        repr=False, compare=False
+    )
 
     def find_by_identity(
         self, *, exchange: str, instrument_type: str, security_id: str
@@ -145,6 +148,17 @@ class PaytmSecurityMasterCatalogue:
             matches = tuple(row for row in matches if row.strike_price == str(strike_price).strip())
         if series is not None:
             matches = tuple(row for row in matches if _norm(row.series) == _norm(series))
+        return tuple(matches)
+
+    def find_index_by_name(
+        self, name: str, *, exchange: Optional[str] = None
+    ) -> tuple[PaytmSecurityMasterRecord, ...]:
+        """Find observed index-reference rows by exact case-insensitive Paytm name."""
+        matches = self._by_index_name.get(_norm(name), ())
+        if exchange is not None:
+            matches = tuple(
+                row for row in matches if _norm(row.exchange) == _norm(exchange)
+            )
         return tuple(matches)
 
 
@@ -193,6 +207,7 @@ def parse_paytm_security_master_csv(
         symbol_groups: dict[
             tuple[str, str, str], list[PaytmSecurityMasterRecord]
         ] = defaultdict(list)
+        index_name_groups: dict[str, list[PaytmSecurityMasterRecord]] = defaultdict(list)
 
         for line_number, row in enumerate(reader, start=2):
             if row is None:
@@ -250,6 +265,8 @@ def parse_paytm_security_master_csv(
             symbol_key = record.symbol_key
             if symbol_key is not None:
                 symbol_groups[symbol_key].append(record)
+            if record.record_kind == "INDEX_REFERENCE" and record.name:
+                index_name_groups[_norm(record.name)].append(record)
 
     except csv.Error as exc:
         raise PaytmSecurityMasterParseError("Malformed Paytm Security Master CSV") from exc
@@ -262,12 +279,16 @@ def parse_paytm_security_master_csv(
     immutable_symbol_index = {
         key: tuple(group) for key, group in symbol_groups.items()
     }
+    immutable_index_name_index = {
+        key: tuple(group) for key, group in index_name_groups.items()
+    }
     return PaytmSecurityMasterCatalogue(
         records=tuple(records),
         source_sha256=sha256(payload).hexdigest(),
         source_file_name=source_file_name,
         _by_identity=MappingProxyType(identity_index),
         _by_symbol=MappingProxyType(immutable_symbol_index),
+        _by_index_name=MappingProxyType(immutable_index_name_index),
     )
 
 
