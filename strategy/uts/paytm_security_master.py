@@ -53,6 +53,10 @@ class PaytmSecurityMasterParseError(ValueError):
     """The captured Paytm Security Master does not match the reviewed schema."""
 
 
+class PaytmSecurityMasterResolutionError(LookupError):
+    """A Paytm instrument symbol is missing or resolves to multiple candidates."""
+
+
 def _norm(value: Optional[str]) -> str:
     return str(value or "").strip().upper()
 
@@ -162,6 +166,37 @@ class PaytmSecurityMasterCatalogue:
                 row for row in matches if _norm(row.exchange) == _norm(exchange)
             )
         return tuple(matches)
+
+    def resolve_unique_by_symbol(
+        self,
+        symbol: str,
+        *,
+        exchange: str,
+        segment: str,
+        instrument_type: Optional[str] = None,
+        expiry_date: Optional[str] = None,
+        strike_price: Optional[str] = None,
+        series: Optional[str] = None,
+    ) -> PaytmSecurityMasterRecord:
+        """Resolve only a single exact candidate; never pick first/nearest expiry."""
+        matches = self.find_by_symbol(
+            symbol,
+            exchange=exchange,
+            segment=segment,
+            instrument_type=instrument_type,
+            expiry_date=expiry_date,
+            strike_price=strike_price,
+            series=series,
+        )
+        if not matches:
+            raise PaytmSecurityMasterResolutionError(
+                "Paytm instrument symbol did not resolve in the requested scope"
+            )
+        if len(matches) != 1:
+            raise PaytmSecurityMasterResolutionError(
+                f"Paytm instrument symbol is ambiguous ({len(matches)} candidates)"
+            )
+        return matches[0]
 
 
 def parse_paytm_security_master_csv(
