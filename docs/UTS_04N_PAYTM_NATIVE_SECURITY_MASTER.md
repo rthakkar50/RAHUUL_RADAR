@@ -182,3 +182,33 @@ The five preview records printed in the terminal are all BSE derivative/index-op
 This is a successful user-side HTTPS/API capture observation. The raw CSV and receipt sidecar have not yet been uploaded into the PR review environment, so the bytes, full row-level content, group coverage, duplicate behavior, and schema edge cases have not yet been independently inspected here. The CLI's receipt status remains `PENDING_INDEPENDENT_REVIEW`. The user-provided SHA-256 is recorded to bind the next offline inspection to the exact capture.
 
 **Next gate:** obtain the exact `security_master.csv` and `security_master.csv.receipt.json` from the local `uts-capture/paytm-master/` directory; verify the receipt and SHA-256; then profile exchange/segment/instrument coverage, row validation, duplicate keys, and field distributions before writing a Paytm parser. Do not add the 16 MB live capture to Git. No Paytm provider/order implementation is approved by this capture alone.
+
+## 10. User-side offline profile of the captured CSV — 28-Dec-2026
+
+The user executed a read-only Python profiling pass against the local captured CSV and shared its terminal output in this conversation. The raw CSV and receipt sidecar were **not** uploaded to this GitHub review environment. Accordingly, the following are recorded as user-side observations from that local file, not as an independently reproducible review of the raw bytes here.
+
+Observed coverage:
+- Total data rows: **106,899**.
+- Exchange counts: NSE **94,692**; BSE **12,207**.
+- Segment counts: D **97,948**; E **8,878**; blank **73**.
+- Instrument types: OPTSTK **77,245**; OPTIDX **20,004**; ES **8,219**; FUTSTK **669**; ETF **659**; FUTIDX **30**; I **73**.
+
+Observed blank-field pattern:
+- Exactly **73** rows have all four of `symbol`, `segment`, `tick_size`, and `lot_size` blank.
+- All 73 are labelled `instrument_type = I` and have `exchange = NSE`; sample names include NIFTY, BANKNIFTY and NIFTY index-family names.
+- These records must not be rejected by a generic parser merely because tradable-contract fields are blank. They should remain a distinct index-record class until Paytm's field semantics and intended use are confirmed. This observation does not authorize treating those rows as tradable instruments.
+
+Identity / duplicate observations:
+- Eight duplicate `security_id` groups were reported. The displayed samples show the same raw ID reused across different `instrument_type` values (for example `ES` equity versus `I` index records), and in one sample across different exchanges. Therefore, `security_id` alone is not a safe global identity key.
+- The candidate tuple `(exchange, instrument_type, security_id)` was complete for **all 106,899** rows and had **zero duplicate groups** in this captured snapshot. This is the strongest observed data-level candidate so far, not proof of Paytm's contractual uniqueness semantics across future master versions.
+- The narrower tuple `(exchange, segment, security_id)` had 73 incomplete rows because the index records have blank segment. It must not be used as the only identity key for the entire file.
+- **1,530** repeated `(exchange, segment, symbol)` groups were reported. Sample NIFTY option rows share a symbol string but have different `expiry_date` values. Therefore, symbol plus exchange/segment is not unique for derivatives.
+- An exploratory, wider tuple `(exchange, segment, instrument_type, symbol, name, expiry_date, strike_price, series)` showed zero duplicates, but it includes descriptive fields such as `name`; it is not accepted as the canonical key.
+
+Interpretation and remaining controls:
+- Preserve all source identifiers and numeric/date cells as raw strings at ingestion; do not coerce IDs to integers or silently normalize blanks to defaults.
+- Keep index-type rows distinct from executable equity/derivative contracts.
+- Do not derive option type, tick-size units, lot multipliers, expiry normalization, or execution eligibility from names/column labels alone.
+- The full raw row set and receipt still need to be made available for independent reproduction before the capture status can advance beyond pending review.
+- Before changing `PaytmMoneyProvider`, confirm Paytm's supported-file and field semantics in the authenticated developer documentation, then implement and test one isolated Paytm parser module against redacted representative rows plus malformed/duplicate fixtures.
+- No parser, provider mapping, order path, production catalogue, broker configuration, or deployment was changed by this profiling pass. Live order authorization remains false.
