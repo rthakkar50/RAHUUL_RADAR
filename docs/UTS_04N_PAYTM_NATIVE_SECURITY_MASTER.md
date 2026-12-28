@@ -235,7 +235,7 @@ Parser behavior:
 Validation boundary:
 - The parser test module defines twenty-two focused synthetic scenarios, including all seven observed instrument types, cross-exchange/segment lookup, exact-name index-reference lookup, duplicate routing-token rejection, exchange/segment allowlists, unique symbol resolution, receipt-state assertions, and segment-scoped identity. All twenty-two passed in run `52300254351`: Python **3,389 passed, 1,243 warnings, 358 subtests passed**; Flutter static analysis and tests also passed.
 - The capture suite defines nineteen scenarios, including two concurrent no-overwrite race tests. All nineteen passed in run `52301205974`: Python **3,391 passed, 1,243 warnings, 358 subtests passed**; Flutter static analysis and tests also passed.
-- The actual 16 MB capture and receipt have not been uploaded to the review environment, so the parser has not yet been run against the complete original CSV here.
+- The original CSV and receipt were subsequently retrieved from the user's Library and independently checked for byte/hash/receipt integrity and full row-level structure. The exact repository parser has still not been executed against those bytes in the container because the raw GitHub host did not resolve. CI tests use synthetic fixtures; see §15 for the independent data audit.
 - Paytm's authenticated Security Master API documentation remains login-gated in this research session. The official SDK confirms the `security_master(file_name)` call and documents a CSV response, but the supported filename/field semantics must still be confirmed in the developer portal. See the official [Python SDK](https://github.com/paytmmoney/pyPMClient) and [Java SDK](https://github.com/paytmmoney/javaPMClient). The API-doc link in the Java README redirects to login in this session.
 
 **No provider integration in this step:** `PaytmMoneyProvider._load_instruments()` still uses the existing Dhan-derived mapping. No quote, WebSocket, authentication, order, production catalogue or deployment behavior was changed. The PR remains Draft; do not treat this parser as production-approved.
@@ -289,3 +289,24 @@ The saver now:
 A race after the payload link but before receipt-link completion can leave a payload-only orphan. This is deliberate fail-safe behavior: it preserves all competing files and never labels a partial capture as complete. The caller receives the original error and must inspect/reconcile the orphan before retrying.
 
 Two regression tests now simulate another process creating the receipt or payload between the preflight check and finalization. Both assert that the competing file is preserved and only this invocation's temporary files are removed.
+
+## 15. Independent full-capture data audit — 28-Dec-2026
+
+The original CSV and sidecar were retrieved from the user's Library (not added to Git). The offline audit read the exact bytes and checked SHA-256, byte length, Content-Length, row count, header order, row shape, required fields, instrument/segment combinations and duplicate identities. The receipt matches all 16,387,487 bytes, 106,899 rows and 14 columns; SHA-256 is `068a8d5470f6d8fea442139d983672fafeebd7331cf013f786cab0df82c5ef75`. Receipt status remains `PENDING_INDEPENDENT_REVIEW`; its source-authentication field remains `TLS_TRANSPORT_OBSERVED_NOT_INDEPENDENTLY_APPROVED`.
+
+| Check | Observed |
+|---|---:|
+| Unique (exchange, segment, instrument_type, security_id) | 106,899 |
+| Unique segment-bound (exchange, segment, security_id) | 106,826 |
+| Index references | 73 |
+| Repeated (exchange, segment, symbol) groups | 1,530 |
+| Invalid positive tick/lot values | 0 |
+| Invalid nonblank expiry/strike syntax | 0 |
+| Option rows missing strike | 0 |
+| Futures rows with nonblank strike | 0 |
+
+All repeated symbol groups are OPTIDX: NSE D 880 and BSE D 650. Each group has distinct expiry timestamps; maximum group size is four. The wider snapshot key (exchange, segment, symbol, instrument_type, expiry_date, strike_price, series) had zero collisions among segment-bound records. This is a snapshot observation, not a Paytm contractual uniqueness guarantee. Index references comprise NSE 35 and BSE 38; one raw security ID occurs across the two exchanges.
+
+Derivative expiry timestamps have two observed time values: 14:00:00 and 00:00:00. Their timezone and contractual meaning remain unconfirmed; retain raw strings and do not silently normalize them. Numeric syntax checks do not establish tick-size scale or lot-size semantics.
+
+Full CI run [52317701170](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52317701170) passed both Python and Flutter jobs at head 442fccf. This includes the intermediate redirect nonstandard TLS-port rejection regression. The workflow produced no downloadable artifacts. The independent data audit is not an execution of the repository parser on the full CSV: exact-commit raw source retrieval from the container failed at DNS. Production catalogue approval, source authenticity, supported filename/field semantics and provider migration remain pending.
