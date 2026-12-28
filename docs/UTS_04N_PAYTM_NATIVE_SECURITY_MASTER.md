@@ -230,6 +230,7 @@ Parser behavior:
 - Exposes exact case-insensitive lookup of observed index-reference rows by their `name` field, with optional exchange scoping. It does not invent aliases for blank `symbol` values.
 - Adds `resolve_unique_by_symbol()`: it raises for zero or multiple candidates and returns a row only when the supplied exchange/segment/type/expiry/strike/series filters yield exactly one match. It never chooses the first match or nearest expiry.
 - Can bind a parse to a `PaytmSecurityMasterCapture`; the original bytes and receipt are verified before parsing.
+- Every parsed catalogue explicitly remains `PENDING_INDEPENDENT_REVIEW`. Parsing raw bytes without a receipt sets source authentication to `SOURCE_NOT_AUTHENTICATED`; even a verified capture receipt remains `TLS_TRANSPORT_OBSERVED_NOT_INDEPENDENTLY_APPROVED`.
 
 Validation boundary:
 - The parser test module now defines twenty focused synthetic scenarios, including all seven observed instrument types, cross-exchange/segment lookup, exact-name lookup for index-reference rows, duplicate routing-token rejection, fail-closed exchange/segment validation, and unique symbol resolution. They have **not yet been independently executed to completion** in this review environment. GitHub Actions run `52294176075` was still running its Python test-suite step at the time of this update. Do not count these test cases as PASS until the workflow reports success.
