@@ -325,5 +325,21 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
         self.assertEqual(matches[0].record_kind, "INDEX_REFERENCE")
 
 
+    def test_rejects_duplicate_exchange_segment_security_id_across_types(self):
+        equity = base_row(
+            security_id="700", symbol="CASH-ONE",
+            instrument_type="ES", segment="E",
+        )
+        etf = base_row(
+            security_id="700", symbol="ETF-ONE",
+            instrument_type="ETF", segment="E",
+        )
+        with self.assertRaisesRegex(
+            PaytmSecurityMasterParseError,
+            "Duplicate Paytm exchange/segment/security_id",
+        ):
+            parse_paytm_security_master_csv(make_csv([equity, etf]))
+
+
 if __name__ == "__main__":
     unittest.main()
