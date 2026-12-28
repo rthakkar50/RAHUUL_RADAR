@@ -225,13 +225,13 @@ Parser behavior:
 - Requires `security_id`, `exchange` and `instrument_type` for every row.
 - Allows the observed `instrument_type = I` index-reference rows to have blank `symbol`, `segment`, `tick_size` and `lot_size`; these rows are classified as `INDEX_REFERENCE`, not as execution-approved contracts.
 - Requires `symbol`, `segment`, `tick_size` and `lot_size` for the other instrument types observed in this capture.
-- Rejects unreviewed instrument types and duplicate `(exchange, instrument_type, security_id)` identities.
+- Rejects unreviewed instrument types and duplicate `(exchange, instrument_type, security_id)` identities. It also rejects duplicate `(exchange, segment, security_id)` routing tokens whenever `segment` is present; blank-segment index-reference rows remain separate and non-executable.
 - Exposes exact exchange/segment/symbol lookup as a tuple of candidates. Repeated derivative symbols are retained as multiple candidates; optional expiry, strike, series and type filters narrow the result. The parser never chooses the first match silently.
 - Exposes exact case-insensitive lookup of observed index-reference rows by their `name` field, with optional exchange scoping. It does not invent aliases for blank `symbol` values.
 - Can bind a parse to a `PaytmSecurityMasterCapture`; the original bytes and receipt are verified before parsing.
 
 Validation boundary:
-- The parser test module now defines fifteen focused synthetic scenarios, including all seven observed instrument types, cross-exchange/segment lookup, and exact-name lookup for index-reference rows. They have **not yet been independently executed to completion** in this review environment. GitHub Actions run `52294176075` was still running its Python test-suite step at the time of this update. Do not count these test cases as PASS until the workflow reports success.
+- The parser test module now defines sixteen focused synthetic scenarios, including all seven observed instrument types, cross-exchange/segment lookup, exact-name lookup for index-reference rows, and rejection of duplicate segment-bound security tokens. They have **not yet been independently executed to completion** in this review environment. GitHub Actions run `52294176075` was still running its Python test-suite step at the time of this update. Do not count these test cases as PASS until the workflow reports success.
 - The actual 16 MB capture and receipt have not been uploaded to the review environment, so the parser has not yet been run against the complete original CSV here.
 - Paytm's authenticated Security Master API documentation remains login-gated in this research session. The official SDK confirms the `security_master(file_name)` call and documents a CSV response, but the supported filename/field semantics must still be confirmed in the developer portal. See the official [Python SDK](https://github.com/paytmmoney/pyPMClient) and [Java SDK](https://github.com/paytmmoney/javaPMClient). The API-doc link in the Java README redirects to login in this session.
 
