@@ -273,3 +273,18 @@ Provider migration must not be enabled until these acceptance conditions are met
 7. Preserve existing tests and add regression coverage for NSE cash, BSE cash, index references, each derivative family, unresolved symbols, duplicate IDs, and cross-segment collisions.
 
 **Current state:** this section is an audit/acceptance contract only. No provider code or order path has been modified.
+
+## 14. Capture file-write race hardening
+
+A read-only code audit found that the original capture saver used a preflight `exists()` check followed by `Path.replace()`. That sequence could overwrite a file created by another process after the check; the exception cleanup could also unlink final paths it did not own.
+
+The saver now:
+- creates a unique pair of temporary files for each invocation;
+- atomically creates final paths using `os.link()`, which fails if a target already exists;
+- removes only its own uniquely named temporary files on error;
+- never unlinks final payload/receipt paths from an exception handler;
+- fails closed on filesystems that do not support hard links rather than falling back to overwrite-capable replacement.
+
+A race after the payload link but before receipt-link completion can leave a payload-only orphan. This is deliberate fail-safe behavior: it preserves all competing files and never labels a partial capture as complete. The caller receives the original error and must inspect/reconcile the orphan before retrying.
+
+Two regression tests now simulate another process creating the receipt or payload between the preflight check and finalization. Both assert that the competing file is preserved and only this invocation's temporary files are removed.
