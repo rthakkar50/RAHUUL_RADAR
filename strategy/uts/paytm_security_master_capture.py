@@ -326,6 +326,7 @@ def verify_paytm_security_master_capture(
         if (
             parsed.scheme != "https"
             or parsed.hostname != PAYTM_SECURITY_MASTER_HOST
+            or parsed.port not in (None, 443)
             or parsed.username
             or parsed.password
             or parsed.path != expected_path
