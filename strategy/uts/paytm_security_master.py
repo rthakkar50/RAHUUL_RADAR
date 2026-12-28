@@ -41,6 +41,8 @@ PAYTM_SECURITY_MASTER_FIELDS = (
 
 # Observed in the user's 26-Dec-2026 capture profile. New values fail closed
 # until their meaning and handling are reviewed.
+PAYTM_OBSERVED_EXCHANGES = frozenset({"NSE", "BSE"})
+PAYTM_OBSERVED_SEGMENTS = frozenset({"D", "E"})
 PAYTM_OBSERVED_INSTRUMENT_TYPES = frozenset(
     {"ES", "ETF", "FUTIDX", "FUTSTK", "I", "OPTIDX", "OPTSTK"}
 )
@@ -236,11 +238,29 @@ def parse_paytm_security_master_csv(
                     + ", ".join(missing_identity)
                 )
 
+            exchange = _norm(values["exchange"])
+            if exchange not in PAYTM_OBSERVED_EXCHANGES:
+                raise PaytmSecurityMasterParseError(
+                    f"CSV row {line_number} has unreviewed exchange {values['exchange']!r}"
+                )
+
             instrument_type = _norm(values["instrument_type"])
             if instrument_type not in PAYTM_OBSERVED_INSTRUMENT_TYPES:
                 raise PaytmSecurityMasterParseError(
                     f"CSV row {line_number} has unreviewed instrument_type "
                     f"{values['instrument_type']!r}"
+                )
+
+            segment = _norm(values["segment"])
+            if instrument_type == PAYTM_INDEX_INSTRUMENT_TYPE:
+                if segment:
+                    raise PaytmSecurityMasterParseError(
+                        f"CSV row {line_number} has an unreviewed segment "
+                        f"for index-reference type I: {values['segment']!r}"
+                    )
+            elif segment not in PAYTM_OBSERVED_SEGMENTS:
+                raise PaytmSecurityMasterParseError(
+                    f"CSV row {line_number} has unreviewed segment {values['segment']!r}"
                 )
 
             # The captured profile showed all 73 I/index rows without these
