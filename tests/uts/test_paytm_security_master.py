@@ -208,7 +208,7 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
         self.assertEqual(catalogue.approval_status, "PENDING_INDEPENDENT_REVIEW")
         self.assertEqual(
             catalogue.source_authentication,
-            "TLS_TRANSPORT_OBSERVED_NOT_INDEPENDENTLY_APPROVED",
+            "RECEIPT_INTEGRITY_VERIFIED_NOT_SOURCE_AUTHENTICATED",
         )
 
     def test_rejects_receipt_that_does_not_match_exact_payload(self):
