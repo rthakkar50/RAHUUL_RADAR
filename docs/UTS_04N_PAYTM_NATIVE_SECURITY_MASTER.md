@@ -235,3 +235,18 @@ Validation boundary:
 - Paytm's authenticated Security Master API documentation remains login-gated in this research session. The official SDK confirms the `security_master(file_name)` call and documents a CSV response, but the supported filename/field semantics must still be confirmed in the developer portal. See the official [Python SDK](https://github.com/paytmmoney/pyPMClient) and [Java SDK](https://github.com/paytmmoney/javaPMClient). The API-doc link in the Java README redirects to login in this session.
 
 **No provider integration in this step:** `PaytmMoneyProvider._load_instruments()` still uses the existing Dhan-derived mapping. No quote, WebSocket, authentication, order, production catalogue or deployment behavior was changed. The PR remains Draft; do not treat this parser as production-approved.
+
+## 12. Public Paytm field-semantics cross-check
+
+The public Paytm Money Position API documentation independently describes:
+- `exchange` values as NSE/BSE;
+- `segment` values `E` (Equity Cash) and `D` (Equity Derivative);
+- `security_id` as the scrip identifier for NSE/BSE;
+- `tick_size` as the minimum price increment;
+- `lot_size` as the number of contracts in a derivative;
+- `expiry_date`, `strike_price`, and `opt_type` as derivative contract fields;
+- `instrument_type` examples `ES`, `ETF`, `FUTIDX`, `FUTSTK`, `OPTIDX`, and `OPTSTK`.
+
+Reference: [Paytm Money — GET Position API](https://developer.paytmmoney.com/docs/api/position-api).
+
+This is useful supporting documentation for the vocabulary, but it is **not** the Security Master endpoint's authoritative CSV schema/filename list. It does not explain the observed `I` rows with blank segments, does not confirm tick-size numeric scale or expiry timestamp timezone, and does not establish whether `(exchange, instrument_type, security_id)` is a contractual identity across snapshots. Those remain unapproved assumptions. The authenticated [Security Master API documentation](https://developer.paytmmoney.com/docs/api/security-master/) redirects to the developer login in this research session.
