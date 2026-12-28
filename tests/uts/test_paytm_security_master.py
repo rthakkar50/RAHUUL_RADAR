@@ -1,0 +1,226 @@
+import csv
+import io
+import unittest
+from datetime import datetime, timezone
+from hashlib import sha256
+
+from strategy.uts.paytm_security_master_capture import (
+    PaytmSecurityMasterCapture,
+    PaytmSecurityMasterReceipt,
+)
+from strategy.uts.paytm_security_master import (
+    PAYTM_SECURITY_MASTER_FIELDS,
+    PaytmSecurityMasterParseError,
+    parse_paytm_security_master_capture,
+    parse_paytm_security_master_csv,
+)
+
+
+def make_csv(rows, *, fields=PAYTM_SECURITY_MASTER_FIELDS):
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=fields, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return output.getvalue().encode("utf-8")
+
+
+def base_row(**updates):
+    row = {name: "" for name in PAYTM_SECURITY_MASTER_FIELDS}
+    row.update(
+        {
+            "security_id": "12345",
+            "symbol": "RELIANCE",
+            "name": "Reliance Industries",
+            "series": "EQ",
+            "tick_size": "5.0000",
+            "lot_size": "1",
+            "instrument_type": "ES",
+            "segment": "E",
+            "exchange": "NSE",
+            "upper_limit": "",
+            "lower_limit": "",
+            "expiry_date": "",
+            "strike_price": "",
+            "freeze_quantity": "",
+        }
+    )
+    row.update(updates)
+    return row
+
+
+class PaytmSecurityMasterParserTests(unittest.TestCase):
+    def test_parses_observed_schema_and_preserves_values_as_strings(self):
+        payload = make_csv([base_row(security_id="00123")])
+        catalogue = parse_paytm_security_master_csv(payload)
+
+        self.assertEqual(len(catalogue.records), 1)
+        record = catalogue.records[0]
+        self.assertEqual(record.security_id, "00123")
+        self.assertIsInstance(record.security_id, str)
+        self.assertEqual(record.tick_size, "5.0000")
+        self.assertEqual(record.lot_size, "1")
+        self.assertEqual(record.record_kind, "CONTRACT_CANDIDATE")
+        self.assertEqual(catalogue.source_sha256, sha256(payload).hexdigest())
+        self.assertIsNone(catalogue.source_file_name)
+
+    def test_allows_observed_index_reference_rows_with_blank_contract_fields(self):
+        index_row = base_row(
+            security_id="13",
+            symbol="",
+            name="NIFTY",
+            series="",
+            tick_size="",
+            lot_size="",
+            instrument_type="I",
+            segment="",
+        )
+        catalogue = parse_paytm_security_master_csv(make_csv([index_row]))
+
+        self.assertEqual(catalogue.records[0].record_kind, "INDEX_REFERENCE")
+        self.assertEqual(catalogue.records[0].segment, "")
+        self.assertEqual(catalogue.records[0].symbol, "")
+
+    def test_security_id_is_not_a_global_identity_without_exchange_and_type(self):
+        equity = base_row(security_id="13", symbol="ABB")
+        index_row = base_row(
+            security_id="13",
+            symbol="",
+            name="NIFTY",
+            series="",
+            tick_size="",
+            lot_size="",
+            instrument_type="I",
+            segment="",
+        )
+        catalogue = parse_paytm_security_master_csv(make_csv([equity, index_row]))
+
+        self.assertEqual(len(catalogue.records), 2)
+        self.assertEqual(
+            catalogue.find_by_identity(
+                exchange="NSE", instrument_type="ES", security_id="13"
+            ).symbol,
+            "ABB",
+        )
+        self.assertEqual(
+            catalogue.find_by_identity(
+                exchange="NSE", instrument_type="I", security_id="13"
+            ).name,
+            "NIFTY",
+        )
+
+    def test_repeated_derivative_symbol_is_preserved_as_ambiguous_candidates(self):
+        symbol = "NIFTY-Jan2027-24400-CE"
+        first = base_row(
+            security_id="59869",
+            symbol=symbol,
+            name="NIFTY 25 JAN 24400 CALL",
+            instrument_type="OPTIDX",
+            segment="D",
+            expiry_date="2027-01-25 14:00:00",
+            strike_price="24400.0",
+            lot_size="65",
+        )
+        second = base_row(
+            security_id="43957",
+            symbol=symbol,
+            name="NIFTY 05 JAN 24400 CALL",
+            instrument_type="OPTIDX",
+            segment="D",
+            expiry_date="2027-01-05 14:00:00",
+            strike_price="24400.0",
+            lot_size="65",
+        )
+        catalogue = parse_paytm_security_master_csv(make_csv([first, second]))
+
+        matches = catalogue.find_by_symbol(
+            symbol, exchange="NSE", segment="D", instrument_type="OPTIDX"
+        )
+        self.assertEqual(len(matches), 2)
+        self.assertEqual(
+            len(
+                catalogue.find_by_symbol(
+                    symbol,
+                    exchange="NSE",
+                    segment="D",
+                    instrument_type="OPTIDX",
+                    expiry_date="2027-01-05 14:00:00",
+                )
+            ),
+            1,
+        )
+
+    def test_rejects_duplicate_composite_identity(self):
+        first = base_row(security_id="100")
+        second = base_row(security_id="100", symbol="TCS", name="TCS")
+        with self.assertRaisesRegex(PaytmSecurityMasterParseError, "Duplicate Paytm identity"):
+            parse_paytm_security_master_csv(make_csv([first, second]))
+
+    def test_rejects_missing_identity_fields(self):
+        with self.assertRaisesRegex(PaytmSecurityMasterParseError, "identity fields"):
+            parse_paytm_security_master_csv(
+                make_csv([base_row(security_id="", symbol="RELIANCE")])
+            )
+
+    def test_rejects_missing_contract_fields_but_not_index_reference_blanks(self):
+        with self.assertRaisesRegex(PaytmSecurityMasterParseError, "contract fields"):
+            parse_paytm_security_master_csv(
+                make_csv([base_row(tick_size="", lot_size="")])
+            )
+
+    def test_rejects_unreviewed_instrument_type(self):
+        with self.assertRaisesRegex(PaytmSecurityMasterParseError, "unreviewed instrument_type"):
+            parse_paytm_security_master_csv(
+                make_csv([base_row(instrument_type="NEWTYPE")])
+            )
+
+    def test_rejects_header_set_drift(self):
+        fields = tuple(name for name in PAYTM_SECURITY_MASTER_FIELDS if name != "freeze_quantity")
+        with self.assertRaisesRegex(PaytmSecurityMasterParseError, "header set"):
+            parse_paytm_security_master_csv(make_csv([base_row()], fields=fields))
+
+    def test_binds_parsing_to_exact_capture_receipt_when_supplied(self):
+        payload = make_csv([base_row()])
+        receipt = PaytmSecurityMasterReceipt(
+            file_name="security_master.csv",
+            source_url="https://developer.paytmmoney.com/data/v1/scrips/security_master.csv",
+            retrieved_at=datetime(2026, 12, 26, tzinfo=timezone.utc),
+            http_status=200,
+            content_type="text/csv",
+            byte_length=len(payload),
+            payload_sha256=sha256(payload).hexdigest(),
+            final_url="https://developer.paytmmoney.com/data/v1/scrips/security_master.csv",
+            redirect_chain=(),
+            content_length_header=len(payload),
+            csv_headers=PAYTM_SECURITY_MASTER_FIELDS,
+            csv_row_count=1,
+        )
+        catalogue = parse_paytm_security_master_capture(
+            PaytmSecurityMasterCapture(payload=payload, receipt=receipt)
+        )
+        self.assertEqual(catalogue.source_file_name, "security_master.csv")
+        self.assertEqual(catalogue.source_sha256, receipt.payload_sha256)
+
+    def test_rejects_receipt_that_does_not_match_exact_payload(self):
+        payload = make_csv([base_row()])
+        receipt = PaytmSecurityMasterReceipt(
+            file_name="security_master.csv",
+            source_url="https://developer.paytmmoney.com/data/v1/scrips/security_master.csv",
+            retrieved_at=datetime(2026, 12, 26, tzinfo=timezone.utc),
+            http_status=200,
+            content_type="text/csv",
+            byte_length=len(payload),
+            payload_sha256="0" * 64,
+            final_url="https://developer.paytmmoney.com/data/v1/scrips/security_master.csv",
+            redirect_chain=(),
+            content_length_header=len(payload),
+            csv_headers=PAYTM_SECURITY_MASTER_FIELDS,
+            csv_row_count=1,
+        )
+        with self.assertRaisesRegex(PaytmSecurityMasterParseError, "receipt does not verify"):
+            parse_paytm_security_master_capture(
+                PaytmSecurityMasterCapture(payload=payload, receipt=receipt)
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
