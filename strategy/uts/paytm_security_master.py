@@ -204,6 +204,9 @@ def parse_paytm_security_master_csv(
         )
         records = []
         identity_index: dict[tuple[str, str, str], PaytmSecurityMasterRecord] = {}
+        segment_security_index: dict[
+            tuple[str, str, str], PaytmSecurityMasterRecord
+        ] = {}
         symbol_groups: dict[
             tuple[str, str, str], list[PaytmSecurityMasterRecord]
         ] = defaultdict(list)
@@ -259,6 +262,21 @@ def parse_paytm_security_master_csv(
                 raise PaytmSecurityMasterParseError(
                     f"Duplicate Paytm identity at CSV row {line_number}: {identity!r}"
                 )
+
+            # Paytm quote/order routing includes exchange + segment + security_id.
+            # Enforce that routing-token uniqueness for segment-bound rows while
+            # keeping blank-segment index reference rows in their own namespace.
+            if record.segment:
+                segment_token = (
+                    _norm(record.exchange), _norm(record.segment), record.security_id
+                )
+                if segment_token in segment_security_index:
+                    raise PaytmSecurityMasterParseError(
+                        "Duplicate Paytm exchange/segment/security_id at "
+                        f"CSV row {line_number}: {segment_token!r}"
+                    )
+                segment_security_index[segment_token] = record
+
             identity_index[identity] = record
             records.append(record)
 
