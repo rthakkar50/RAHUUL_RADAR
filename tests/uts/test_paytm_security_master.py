@@ -341,5 +341,31 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
             parse_paytm_security_master_csv(make_csv([equity, etf]))
 
 
+    def test_rejects_unreviewed_exchange(self):
+        with self.assertRaisesRegex(PaytmSecurityMasterParseError, "unreviewed exchange"):
+            parse_paytm_security_master_csv(
+                make_csv([base_row(exchange="MCX")])
+            )
+
+    def test_rejects_unreviewed_segments_and_segmented_index_rows(self):
+        with self.assertRaisesRegex(PaytmSecurityMasterParseError, "unreviewed segment"):
+            parse_paytm_security_master_csv(
+                make_csv([base_row(segment="X")])
+            )
+
+        index_row = base_row(
+            security_id="13",
+            symbol="",
+            name="NIFTY",
+            series="",
+            tick_size="",
+            lot_size="",
+            instrument_type="I",
+            segment="E",
+        )
+        with self.assertRaisesRegex(PaytmSecurityMasterParseError, "unreviewed segment"):
+            parse_paytm_security_master_csv(make_csv([index_row]))
+
+
 if __name__ == "__main__":
     unittest.main()
