@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -289,6 +290,62 @@ class PaytmSecurityMasterCaptureTests(unittest.TestCase):
             payload_path.write_bytes(CSV_BYTES + b"x")
             with self.assertRaises(PaytmSecurityMasterCaptureError):
                 load_paytm_security_master_capture(payload_path, receipt_path)
+
+    def test_atomic_save_never_overwrites_or_deletes_racing_receipt(self):
+        response = fake_response()
+        with patch(
+            "strategy.uts.paytm_security_master_capture.build_opener",
+            return_value=FakeOpener(response),
+        ):
+            captured = capture_paytm_security_master(FILE_NAME)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            payload_path = Path(temp_dir) / FILE_NAME
+            receipt_path = Path(temp_dir) / (FILE_NAME + ".receipt.json")
+            real_link = os.link
+
+            def race_receipt(src, dst):
+                if Path(dst) == receipt_path and not receipt_path.exists():
+                    receipt_path.write_text("concurrent-owner", encoding="utf-8")
+                return real_link(src, dst)
+
+            with patch(
+                "strategy.uts.paytm_security_master_capture.os.link",
+                side_effect=race_receipt,
+            ), self.assertRaises(FileExistsError):
+                save_paytm_security_master_capture(temp_dir, captured)
+
+            self.assertEqual(receipt_path.read_text(encoding="utf-8"), "concurrent-owner")
+            self.assertEqual(payload_path.read_bytes(), CSV_BYTES)
+            self.assertEqual(list(Path(temp_dir).glob(".*.part")), [])
+
+    def test_atomic_save_never_overwrites_or_deletes_racing_payload(self):
+        response = fake_response()
+        with patch(
+            "strategy.uts.paytm_security_master_capture.build_opener",
+            return_value=FakeOpener(response),
+        ):
+            captured = capture_paytm_security_master(FILE_NAME)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            payload_path = Path(temp_dir) / FILE_NAME
+            receipt_path = Path(temp_dir) / (FILE_NAME + ".receipt.json")
+            real_link = os.link
+
+            def race_payload(src, dst):
+                if Path(dst) == payload_path and not payload_path.exists():
+                    payload_path.write_bytes(b"concurrent-owner")
+                return real_link(src, dst)
+
+            with patch(
+                "strategy.uts.paytm_security_master_capture.os.link",
+                side_effect=race_payload,
+            ), self.assertRaises(FileExistsError):
+                save_paytm_security_master_capture(temp_dir, captured)
+
+            self.assertEqual(payload_path.read_bytes(), b"concurrent-owner")
+            self.assertFalse(receipt_path.exists())
+            self.assertEqual(list(Path(temp_dir).glob(".*.part")), [])
 
     def test_load_rejects_sidecar_whose_review_flag_was_changed(self):
         response = fake_response()
