@@ -11,6 +11,7 @@ from strategy.uts.paytm_security_master_capture import (
 from strategy.uts.paytm_security_master import (
     PAYTM_SECURITY_MASTER_FIELDS,
     PaytmSecurityMasterParseError,
+    PaytmSecurityMasterRecord,
     PaytmSecurityMasterResolutionError,
     parse_paytm_security_master_capture,
     parse_paytm_security_master_csv,
@@ -483,6 +484,25 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
             ).symbol,
             "ALPHA-FUT",
         )
+
+
+    def test_identity_tuple_changes_when_only_segment_changes(self):
+        equity_fields = base_row(
+            security_id="990",
+            symbol="SEGMENT-TEST",
+            instrument_type="ES",
+            segment="E",
+        )
+        derivative_fields = dict(equity_fields)
+        derivative_fields["segment"] = "D"
+
+        equity_record = PaytmSecurityMasterRecord(**equity_fields)
+        derivative_record = PaytmSecurityMasterRecord(**derivative_fields)
+
+        self.assertEqual(equity_record.exchange, derivative_record.exchange)
+        self.assertEqual(equity_record.instrument_type, derivative_record.instrument_type)
+        self.assertEqual(equity_record.security_id, derivative_record.security_id)
+        self.assertNotEqual(equity_record.identity_key, derivative_record.identity_key)
 
 
 if __name__ == "__main__":
