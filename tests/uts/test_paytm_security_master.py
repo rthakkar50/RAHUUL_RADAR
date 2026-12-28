@@ -66,6 +66,8 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
         self.assertEqual(record.record_kind, "CONTRACT_CANDIDATE")
         self.assertEqual(catalogue.source_sha256, sha256(payload).hexdigest())
         self.assertIsNone(catalogue.source_file_name)
+        self.assertEqual(catalogue.approval_status, "PENDING_INDEPENDENT_REVIEW")
+        self.assertEqual(catalogue.source_authentication, "SOURCE_NOT_AUTHENTICATED")
 
     def test_allows_observed_index_reference_rows_with_blank_contract_fields(self):
         index_row = base_row(
@@ -203,6 +205,11 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
         )
         self.assertEqual(catalogue.source_file_name, "security_master.csv")
         self.assertEqual(catalogue.source_sha256, receipt.payload_sha256)
+        self.assertEqual(catalogue.approval_status, "PENDING_INDEPENDENT_REVIEW")
+        self.assertEqual(
+            catalogue.source_authentication,
+            "TLS_TRANSPORT_OBSERVED_NOT_INDEPENDENTLY_APPROVED",
+        )
 
     def test_rejects_receipt_that_does_not_match_exact_payload(self):
         payload = make_csv([base_row()])
