@@ -212,3 +212,26 @@ Interpretation and remaining controls:
 - The full raw row set and receipt still need to be made available for independent reproduction before the capture status can advance beyond pending review.
 - Before changing `PaytmMoneyProvider`, confirm Paytm's supported-file and field semantics in the authenticated developer documentation, then implement and test one isolated Paytm parser module against redacted representative rows plus malformed/duplicate fixtures.
 - No parser, provider mapping, order path, production catalogue, broker configuration, or deployment was changed by this profiling pass. Live order authorization remains false.
+
+## 11. Offline-first parser boundary — 28-Dec-2026
+
+Added a separate parser module and focused tests:
+- `strategy/uts/paytm_security_master.py`
+- `tests/uts/test_paytm_security_master.py`
+
+Parser behavior:
+- Requires the observed 14-column header set; missing or additional schema columns fail closed.
+- Keeps all field values, including `security_id`, `tick_size`, `lot_size`, `expiry_date` and `strike_price`, as strings. It does not convert units or supply defaults.
+- Requires `security_id`, `exchange` and `instrument_type` for every row.
+- Allows the observed `instrument_type = I` index-reference rows to have blank `symbol`, `segment`, `tick_size` and `lot_size`; these rows are classified as `INDEX_REFERENCE`, not as execution-approved contracts.
+- Requires `symbol`, `segment`, `tick_size` and `lot_size` for the other instrument types observed in this capture.
+- Rejects unreviewed instrument types and duplicate `(exchange, instrument_type, security_id)` identities.
+- Exposes exact exchange/segment/symbol lookup as a tuple of candidates. Repeated derivative symbols are retained as multiple candidates; optional expiry, strike, series and type filters narrow the result. The parser never chooses the first match silently.
+- Can bind a parse to a `PaytmSecurityMasterCapture`; the original bytes and receipt are verified before parsing.
+
+Validation boundary:
+- Eleven focused synthetic parser scenarios were executed in an isolated temporary harness and passed. The harness used a minimal stand-in for the existing capture receipt verifier; this is **not** the full repository test suite and is **not** a GitHub Actions CI result.
+- The actual 16 MB capture and receipt have not been uploaded to the review environment, so the parser has not yet been run against the complete original CSV here.
+- Paytm's authenticated Security Master API documentation remains login-gated in this research session. The official SDK confirms the `security_master(file_name)` call and documents a CSV response, but the supported filename/field semantics must still be confirmed in the developer portal. See the official [Python SDK](https://github.com/paytmmoney/pyPMClient) and [Java SDK](https://github.com/paytmmoney/javaPMClient). The API-doc link in the Java README redirects to login in this session.
+
+**No provider integration in this step:** `PaytmMoneyProvider._load_instruments()` still uses the existing Dhan-derived mapping. No quote, WebSocket, authentication, order, production catalogue or deployment behavior was changed. The PR remains Draft; do not treat this parser as production-approved.
