@@ -54,7 +54,7 @@ Both official SDKs therefore configure the Security Master call without a JWT he
 
 ## 4. Evidence and ingestion gates before provider code is changed
 
-The exact Paytm file names and CSV schema are not yet independently captured. Before wiring the result to `PaytmMoneyProvider._load_instruments()`, obtain a controlled Paytm-native capture:
+At the time this plan was first written, the exact Paytm file names and CSV schema had not been captured. A user-side candidate capture and an initial offline profile are now documented in §§9–10. The original CSV and receipt still need independent review before wiring anything to `PaytmMoneyProvider._load_instruments()`. The remaining ingestion gates are:
 
 - Exact supported `file_name` value(s) from the authenticated Paytm developer docs.
 - Exact HTTP status, final URL, Content-Type, Content-Length, retrieval timestamp, raw bytes and SHA-256.
@@ -98,7 +98,7 @@ No endpoint request is made in CI or from this GitHub research task. No API cred
 | Primary broker | **Paytm Money — retained** |
 | Paytm order / market-data route | Existing code preserved |
 | Paytm symbol-to-security-ID master | **Currently Dhan-derived — must be replaced** |
-| Paytm official Security Master API | Verified to exist in official SDK; exact filename/schema pending |
+| Paytm official Security Master API | Official SDK capability verified; user-side candidate `security_master.csv` fetch succeeded; authenticated supported filename list and some field semantics remain pending |
 | NSE archive ingestion | Not used in this Paytm path |
 | Angel One | Optional only; not a replacement |
 | Production catalogue approval | Not granted by this research note |
@@ -181,7 +181,7 @@ The five preview records printed in the terminal are all BSE derivative/index-op
 
 This is a successful user-side HTTPS/API capture observation. The raw CSV and receipt sidecar have not yet been uploaded into the PR review environment, so the bytes, full row-level content, group coverage, duplicate behavior, and schema edge cases have not yet been independently inspected here. The CLI's receipt status remains `PENDING_INDEPENDENT_REVIEW`. The user-provided SHA-256 is recorded to bind the next offline inspection to the exact capture.
 
-**Next gate:** obtain the exact `security_master.csv` and `security_master.csv.receipt.json` from the local `uts-capture/paytm-master/` directory; verify the receipt and SHA-256; then profile exchange/segment/instrument coverage, row validation, duplicate keys, and field distributions before writing a Paytm parser. Do not add the 16 MB live capture to Git. No Paytm provider/order implementation is approved by this capture alone.
+**Next gate:** the exchange/segment/instrument profile has since been completed from user-shared terminal output, and a strict offline parser prototype has been added in §11. Upload the exact `security_master.csv` and `security_master.csv.receipt.json` for independent reproduction, then run the parser against those exact bytes and reconcile any edge cases. Only after that, and after confirming Paytm's supported filename/field semantics, consider the isolated provider-mapping change. Do not add the 16 MB live capture to Git. No provider/order implementation is approved by the capture or the user-side profile alone.
 
 ## 10. User-side offline profile of the captured CSV — 28-Dec-2026
 
