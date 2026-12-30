@@ -416,3 +416,16 @@ References:
 - [Official Python SDK WebSocket client](https://github.com/paytmmoney/pyPMClient/blob/master/pmClient/WebSocketClient.py)
 - [Official Paytm Security Master file-name documentation deep link](https://developer.paytmmoney.com/docs/api/security-master/)
 - [Official Paytm Open API landing page and developer support contact](https://developer.paytmmoney.com/)
+
+
+## 21. Binary tick packet-kind loss at the WebSocket cache boundary — 30-Dec-2026
+
+A read-only audit traced the official binary LTP frame through the current WebSocket decoder and cache:
+
+- `parse_binary_packets()` distinguishes packet byte `61` (equity-style LTP) from `64` (index LTP). It uses that distinction to choose `last_trade_time` versus `last_update_time`, but does not retain the packet kind or a normalized `scrip_type` in the decoded tick dictionary.
+- `_on_message()` receives those decoded dictionaries, extracts only `security_id`, and indexes `tick_cache`, `vol_cache` and `tick_metadata_cache` by the bare ID string. The metadata record carries `security_id`, price, source and timestamps, but not exchange, segment or scrip type.
+- Thus the decoder observes an equity/index distinction and then discards it before the shared cache. For a duplicate ID such as `13` or `25`, two distinct typed streams cannot be reliably represented in the existing single-key cache. The same ID can be subscribed only once because `subscribed_instruments` is also a bare-ID set.
+
+The future WebSocket adapter must preserve enough identity from both directions: typed outgoing preferences, reconnect state, packet-kind/type normalization, and a composite cache key. It must also confirm with Paytm whether every broadcast packet family provides enough information to map a tick back to the requested exchange/segment when the payload itself contains only `security_id` and packet-kind context. If a packet cannot be uniquely mapped to the active typed subscription registry, drop/quarantine it rather than writing it to a symbol cache. Add synthetic binary-frame regression tests for an equity packet and an index packet sharing ID `13`, and for `ADANIENT`/`BANKNIFTY` sharing ID `25`; verify that both typed observations remain distinct and do not overwrite one another. Do not assume that the binary packet's current byte code fully identifies the `scripType` of every ETF/FUTURE/OPTION stream; validate those mappings with Paytm before enabling them.
+
+This is a code-audit finding and acceptance requirement only. No WebSocket decoder, subscription or cache code was modified.
