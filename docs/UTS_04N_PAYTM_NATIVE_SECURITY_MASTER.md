@@ -309,7 +309,9 @@ All repeated symbol groups are OPTIDX: NSE D 880 and BSE D 650. Each group has d
 
 Derivative expiry timestamps have two observed time values: 14:00:00 and 00:00:00. Their timezone and contractual meaning remain unconfirmed; retain raw strings and do not silently normalize them. Numeric syntax checks do not establish tick-size scale or lot-size semantics.
 
-Full CI run [52317701170](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52317701170) passed both Python and Flutter jobs at head 442fccf. This includes the intermediate redirect nonstandard TLS-port rejection regression. The workflow produced no downloadable artifacts. The independent data audit is not an execution of the repository parser on the full CSV: exact-commit raw source retrieval from the container failed at DNS. Production catalogue approval, source authenticity, supported filename/field semantics and provider migration remain pending.
+The exact parser and capture source files were fetched from PR head `8fdf7322366cd572643d682c2e325793db3b3c5e`; local Git blob hashes matched the GitHub file SHAs (`dfd9c9b9be3085c53fff85e57f835ef64cb8fa03` for the parser and `814595414235c72059d69c13c61edd345d5b213f` for capture). The exact `load_paytm_security_master_capture()` and `parse_paytm_security_master_capture()` functions were then executed together against the original CSV and receipt sidecar. Full-capture parser execution passed: 106,899 records; 106,899 identity-index entries; 103,452 symbol groups; 1,530 repeated symbol groups; 73 index-reference rows. Every repeated symbol group in this snapshot is OPTIDX. All 97,948 derivative rows have expiry values; all 97,249 option rows have strike values; the fully scoped derivative key including exact expiry and strike has zero collisions. A representative option resolves only with exact expiry/strike; missing scope is rejected, and `I` index references are rejected by the contract resolver.
+
+The exact parser path closes the full-snapshot parser-execution gate for this captured file. It does not establish Paytm source authenticity or contractual schema semantics: catalogue approval remains `PENDING_INDEPENDENT_REVIEW`; `RECEIPT_INTEGRITY_VERIFIED_NOT_SOURCE_AUTHENTICATED` is only a byte/receipt integrity result. Supported filename/field semantics, expiry timezone meaning, tick-size scale, lot-size semantics and provider migration remain pending.
 
 
 ## 16. Strict unique-resolution gate — 30-Dec-2026
@@ -333,3 +335,12 @@ Validation on PR head `afde0706814ff0f02c409954b8b695a0db1c9ec8`:
 - Python syntax/import and backend endpoint verification passed.
 
 These tests validate the parser and resolver code; they do not approve the source or execution catalogue. The captured CSV/receipt remains `PENDING_INDEPENDENT_REVIEW`; the authenticated Paytm Security Master filename/field semantics are still an external gate. No `PaytmMoneyProvider` mapping, quote/WebSocket/order path, production configuration or deployment is changed by this resolver fix.
+
+
+## 17. Malformed receipt metadata rejection — 30-Dec-2026
+
+A follow-up audit found that a corrupted receipt sidecar could contain a non-string `final_url` or a non-string member in `redirect_chain`. Passing those values directly to `urlparse()` could leak a raw `TypeError` instead of a controlled receipt-validation failure.
+
+The capture verifier now rejects a missing/empty/non-string `final_url` before parsing and rejects every missing/empty/non-string redirect entry before walking the chain. The sidecar loader wraps those validation failures as `PaytmSecurityMasterCaptureError`.
+
+Two regression tests cover the direct verifier path and sidecar loading with malformed redirect/final URL values. Local tests against the exact fetched capture source also confirmed that a valid receipt still loads and that both malformed cases fail closed. This is capture metadata hardening only; it does not modify the parser's approval state, Paytm provider integration, or any order/production path.
