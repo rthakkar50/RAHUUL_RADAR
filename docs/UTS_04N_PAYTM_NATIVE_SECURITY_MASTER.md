@@ -257,20 +257,22 @@ This is useful supporting documentation for the vocabulary, but it is **not** th
 
 ## 13. Provider migration acceptance boundary — read-only code audit
 
-The existing Paytm provider has three concrete migration hazards:
+The existing Paytm provider has several concrete migration hazards:
 - `PaytmMoneyProvider._load_instruments()` calls `DhanProvider._load_instruments(self)`, so the Paytm symbol map is populated from Dhan's instrument master rather than the Paytm CSV.
-- `_get_security_id()` returns the normalized input symbol when no mapping is found. A missing ID therefore does not fail closed at this helper boundary.
-- The current live-price preference builder prefixes IDs with `NSE:` and selects only `INDEX` or `EQUITY`; the historical path similarly uses `exchange: NSE` and `instType: INDEX/ES`. That is not an exchange/segment-aware route for the full NSE/BSE/derivative Security Master.
+- `_get_security_id()` accepts numeric strings without catalogue validation, returns a hard-coded `_INDEX_SECURITY_IDS` value for selected index aliases, looks up the Dhan-derived class map, and returns the normalized input symbol when no mapping is found. A missing Paytm ID therefore does not fail closed at this helper boundary.
+- The single-symbol live quote and volume paths build preferences as `NSE:{security_id}:INDEX` or `NSE:{security_id}:EQUITY`.
+- `pre_cache()` derives a bare list of IDs from the same helper, passes that list to the WebSocket cache's `subscribe()`, and separately creates NSE-only `INDEX/EQUITY` REST preferences. This call boundary does not carry the full Security Master identity tuple.
+- The historical path calculates an ID only to classify a small set of index aliases, then sends a payload with hard-coded `exchange: NSE`, `instType: INDEX/ES` and the input trading symbol. It does not use the resolved Security Master record as a fully typed request descriptor.
 
-Code references: [Dhan-derived load and unresolved-symbol fallback](https://github.com/rthakkar50/RAHUUL_RADAR/blob/uts-04m-paytm-native-master/market/paytm_provider.py#L342-L367), [live-price preference construction](https://github.com/rthakkar50/RAHUUL_RADAR/blob/uts-04m-paytm-native-master/market/paytm_provider.py#L625-L632), [historical request contract](https://github.com/rthakkar50/RAHUUL_RADAR/blob/uts-04m-paytm-native-master/market/paytm_provider.py#L857-L868).
+Code references: [Dhan-derived load and permissive ID resolver](https://github.com/rthakkar50/RAHUUL_RADAR/blob/uts-04m-paytm-native-master/market/paytm_provider.py#L342-L367), [single-symbol live quote preferences](https://github.com/rthakkar50/RAHUUL_RADAR/blob/uts-04m-paytm-native-master/market/paytm_provider.py#L625-L632), [historical request construction](https://github.com/rthakkar50/RAHUUL_RADAR/blob/uts-04m-paytm-native-master/market/paytm_provider.py#L857-L872), [bulk REST and WebSocket pre-cache routing](https://github.com/rthakkar50/RAHUUL_RADAR/blob/uts-04m-paytm-native-master/market/paytm_provider.py#L1009-L1032), and [volume preference construction](https://github.com/rthakkar50/RAHUUL_RADAR/blob/uts-04m-paytm-native-master/market/paytm_provider.py#L1075-L1088).
 
 Provider migration must not be enabled until these acceptance conditions are met:
-1. Independently reproduce the supplied raw CSV/receipt and parse every row with the parser.
-2. Confirm the Security Master filename and field semantics in Paytm's authenticated developer portal.
-3. Confirm instrument-type/segment combinations, tick-size scale, lot-size semantics, expiry timezone/format, and option-type representation.
-4. Resolve only exact `exchange + segment + instrument_type + symbol` records; derivatives additionally require exact expiry/strike (and option type once its field mapping is confirmed). Ambiguous or missing candidates must stop before REST or WebSocket requests.
-5. Carry the resolved exchange and segment through the Paytm quote/history/subscription path; do not silently force BSE or derivatives into the current `NSE:EQUITY` preference.
-6. Keep index-reference `I` rows non-executable; do not authorize orders from parser output or an unsigned receipt.
+1. Independently reproduce the supplied raw CSV/receipt and parse every row with the repository parser.
+2. Confirm the Security Master filename and field semantics with Paytm's authenticated developer documentation/support.
+3. Confirm instrument-type/segment combinations, tick-size scale, lot-size semantics, expiry timezone/format, and option-right representation.
+4. Resolve only exact `exchange + segment + instrument_type + symbol` records; derivatives additionally require exact expiry/strike (and option right once its field mapping is confirmed). Ambiguous, missing, or wrong-segment candidates must stop before REST or WebSocket requests.
+5. Pass a typed resolved record (or equivalent immutable descriptor) carrying the exact exchange, segment, instrument type and security ID through quote, history and subscription boundaries; do not collapse the tuple to a bare ID and silently force BSE or derivatives into the current `NSE:EQUITY` preference.
+6. Remove numeric-ID passthrough, static index-ID bypasses and raw-symbol fallbacks from executable routing; index-reference `I` rows remain non-executable.
 7. Preserve existing tests and add regression coverage for NSE cash, BSE cash, index references, each derivative family, unresolved symbols, duplicate IDs, and cross-segment collisions.
 
 **Current state:** this section is an audit/acceptance contract only. No provider code or order path has been modified.
@@ -362,6 +364,7 @@ References:
 - [Official Python SDK route and request/response handling](https://github.com/paytmmoney/pyPMClient/blob/master/pmClient/constants.py)
 - [Official Python SDK HTTP behavior](https://github.com/paytmmoney/pyPMClient/blob/master/pmClient/apiService.py)
 - [Official Java SDK endpoint constants](https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/constant/ApiConstants.java)
-- [Official Java SDK Security Master method and headers](https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/service/impl/AccountServiceImpl.java)
+- [Official Java SDK Security Master method](https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/service/impl/AccountServiceImpl.java)
+- [Official Java SDK request headers](https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/util/ApiUtils.java)
 - [Official API landing page](https://developer.paytmmoney.com/)
 - [Third-party historical example (not authoritative)](https://tutlogic.com/how-to-fetch-real-time-stock-data-from-paytm-money-in-python/)
