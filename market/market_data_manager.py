@@ -505,6 +505,109 @@ class MarketDataManager(MarketDataProvider):
                 resolved.append(sec_id)
         return resolved
 
+    @staticmethod
+    def _resolve_paytm_candidate_identity(
+        catalogue: Any,
+        *,
+        exchange: str,
+        segment: Optional[str],
+        instrument_type: str,
+        symbol: Optional[str] = None,
+        index_name: Optional[str] = None,
+        expiry_date: Optional[str] = None,
+        strike_price: Optional[str] = None,
+        series: Optional[str] = None,
+    ):
+        """Resolve one exact Security Master candidate into a typed identity.
+
+        This additive helper is deliberately dormant: no current subscribe,
+        quote, cache, provider, or order path calls it. It accepts only the
+        strict parsed catalogue and never falls back to numeric IDs, raw
+        symbols, Dhan mappings, or first/nearest candidates.
+
+        Index-reference rows (instrument_type="I") are resolved by exact name;
+        contract rows are resolved by the full symbol/exchange/segment/type
+        scope, including exact derivative expiry/strike requirements. The
+        returned identity is a market-data candidate descriptor only; it does
+        not prove vendor approval, WebSocket scripType mapping, or order
+        eligibility.
+        """
+        from market.paytm_identity import PaytmSecurityIdentity
+        from strategy.uts.paytm_security_master import (
+            PAYTM_INDEX_INSTRUMENT_TYPE,
+            PaytmSecurityMasterCatalogue,
+            PaytmSecurityMasterResolutionError,
+        )
+
+        if not isinstance(catalogue, PaytmSecurityMasterCatalogue):
+            raise TypeError("catalogue must be a PaytmSecurityMasterCatalogue")
+
+        resolved_exchange = str(exchange or "").strip().upper()
+        resolved_type = str(instrument_type or "").strip().upper()
+        if not resolved_exchange:
+            raise PaytmSecurityMasterResolutionError(
+                "Paytm exchange is required for candidate identity resolution"
+            )
+        if not resolved_type:
+            raise PaytmSecurityMasterResolutionError(
+                "Paytm instrument_type is required for candidate identity resolution"
+            )
+
+        if resolved_type == PAYTM_INDEX_INSTRUMENT_TYPE:
+            if segment not in (None, ""):
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm index-reference candidate must have a blank segment"
+                )
+            if symbol is not None:
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm index-reference candidate must be resolved by index_name, not symbol"
+                )
+            if not isinstance(index_name, str) or not index_name.strip():
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm index-reference candidate requires an exact index_name"
+                )
+            matches = catalogue.find_index_by_name(
+                index_name.strip(), exchange=resolved_exchange
+            )
+            if not matches:
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm index name did not resolve in the requested exchange"
+                )
+            if len(matches) != 1:
+                raise PaytmSecurityMasterResolutionError(
+                    f"Paytm index name is ambiguous ({len(matches)} candidates)"
+                )
+            record = matches[0]
+        else:
+            if not isinstance(segment, str) or not segment.strip():
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm contract candidate requires an exact segment"
+                )
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm contract candidate requires an exact symbol"
+                )
+            if index_name is not None:
+                raise PaytmSecurityMasterResolutionError(
+                    "index_name is valid only for Paytm index-reference candidates"
+                )
+            record = catalogue.resolve_unique_by_symbol(
+                symbol.strip(),
+                exchange=resolved_exchange,
+                segment=segment.strip(),
+                instrument_type=resolved_type,
+                expiry_date=expiry_date,
+                strike_price=strike_price,
+                series=series,
+            )
+
+        return PaytmSecurityIdentity(
+            exchange=record.exchange,
+            segment=record.segment,
+            instrument_type=record.instrument_type,
+            security_id=record.security_id,
+        )
+
     def subscribe(self, symbols: List[str]) -> bool:
         non_bse = [s for s in symbols if not str(s or "").strip().upper().endswith(".BO")]
         if not non_bse:
