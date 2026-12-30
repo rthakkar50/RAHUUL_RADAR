@@ -1,4 +1,5 @@
 import os
+from contextlib import closing
 import sys
 import json
 import time
@@ -48,8 +49,9 @@ class TelegramService:
         self.ws_reconnect_count = 0
         self._ws_seen_keys: set = set()
 
-        self.last_heartbeat_status = {"api": False, "db": False, "scanner": False, "paper": False, "ts": ""}
-        self._last_subsystem_states = {"api": True, "db": True, "scanner": True, "paper": True}
+        self.last_heartbeat_status = {"api": None, "db": None, "scanner": None, "paper": None, "ts": ""}
+        self._last_subsystem_states = {name: None for name in ("api", "db", "scanner", "paper")}
+        self._heartbeat_failures = {name: 0 for name in self._last_subsystem_states}
 
         self.notification_settings = {
             "scanner_alerts": True,
@@ -620,48 +622,89 @@ class TelegramService:
         except Exception as e:
             self.error_logger.error(f"Error processing retry queue: {e}")
 
+    HEARTBEAT_FAILURE_THRESHOLD = 3
+
+    @staticmethod
+    def _heartbeat_component_state(value):
+        # UNKNOWN/STALE and unrecognized states are not proof of an outage.
+        if value is True or (isinstance(value, str) and value.upper() in ("ONLINE", "HEALTHY", "SCANNING")):
+            return True
+        if value is False or (isinstance(value, str) and value.upper() in ("OFFLINE", "UNHEALTHY", "FAILED", "ERROR", "DOWN")):
+            return False
+        return None
+
     def run_heartbeat_check(self, token: str = None) -> dict:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        status = {"api": False, "db": False, "scanner": False, "paper": False, "ts": ts}
-
+        observed = {name: None for name in ("api", "db", "scanner", "paper")}
+        reasons = {}
+        started = time.monotonic()
         try:
             from core.backend_url_resolver import BackendUrlResolver
             res = BackendUrlResolver.get_instance().fetch_api_with_retry("/api/v1/health")
-            if res and res.get("status") == "online":
-                status["api"] = True
-        except Exception:
-            status["api"] = False
+            if not isinstance(res, dict):
+                observed["api"] = False
+                reasons["api"] = "invalid health response"
+            else:
+                observed["api"] = self._heartbeat_component_state(res.get("status"))
+                if observed["api"] is None:
+                    observed["api"] = False
+                    reasons["api"] = "missing or unrecognized API status"
+                elif observed["api"] is False:
+                    reasons["api"] = "API reported offline"
+                for name, field in (("scanner", "scanner_health"), ("paper", "paper_trading_health")):
+                    observed[name] = self._heartbeat_component_state(res.get(field))
+                    if observed[name] is None:
+                        reasons[name] = "health field missing or inconclusive"
+                    elif observed[name] is False:
+                        reasons[name] = "component reported unhealthy"
+        except Exception as exc:
+            observed["api"] = False
+            reasons["api"] = type(exc).__name__
+            reasons["scanner"] = reasons["paper"] = "API probe unavailable; component state unverified"
+        latency_ms = round((time.monotonic() - started) * 1000)
 
         try:
-            if os.path.exists(DB_PATH):
-                conn = self.connect_db(DB_PATH)
-                c = conn.cursor()
-                c.execute("SELECT 1")
-                conn.close()
-                status["db"] = True
-        except Exception:
-            status["db"] = False
+            if not os.path.exists(DB_PATH):
+                observed["db"] = False
+                reasons["db"] = "database path missing"
+            else:
+                with closing(self.connect_db(DB_PATH)) as conn:
+                    conn.execute("SELECT 1").fetchone()
+                observed["db"] = True
+        except Exception as exc:
+            observed["db"] = False
+            reasons["db"] = type(exc).__name__
 
-        status["scanner"] = status["api"]
-        status["paper"] = status["api"]
+        for name, current in observed.items():
+            previous = self._last_subsystem_states[name]
+            if current is None:
+                # An unknown observation breaks the consecutive-failure streak,
+                # but does not erase a previously confirmed outage.
+                self._heartbeat_failures[name] = 0
+                continue
+            if current:
+                self._heartbeat_failures[name] = 0
+                self._last_subsystem_states[name] = True
+                changed = previous is False
+            else:
+                self._heartbeat_failures[name] += 1
+                changed = previous is not False and self._heartbeat_failures[name] == self.HEARTBEAT_FAILURE_THRESHOLD
+                if changed:
+                    self._last_subsystem_states[name] = False
+            if changed and token:
+                alert_msg = f"⚠️ *SYSTEM STATE CHANGE DETECTED*\n-------------------------------------\nSubsystem `{self.escape_markdown(name.upper())}` changed state: `{'🟢 ONLINE' if current else '🔴 OFFLINE'}`"
+                config = self.get_config()
+                chat_id = config.get("telegram_authorized_chat_id")
+                if chat_id:
+                    self.send_message(token, chat_id, alert_msg)
 
+        status = {**observed, "ts": ts}
         self.last_heartbeat_status = status
-
-        # PART 15: Notify ONLY when status changes!
-        if token:
-            for sys_name, cur_state in status.items():
-                if sys_name == "ts":
-                    continue
-                prev_state = self._last_subsystem_states.get(sys_name, True)
-                if cur_state != prev_state:
-                    self._last_subsystem_states[sys_name] = cur_state
-                    alert_msg = f"⚠️ *SYSTEM STATE CHANGE DETECTED*\n-------------------------------------\nSubsystem `{self.escape_markdown(sys_name.upper())}` changed state: `{'🟢 ONLINE' if cur_state else '🔴 OFFLINE'}`"
-                    config = self.get_config()
-                    chat_id = config.get("telegram_authorized_chat_id")
-                    if chat_id:
-                        self.send_message(token, chat_id, alert_msg)
-
-        self.logger.info(f"Heartbeat Check [{ts}] -> API: {status['api']} | DB: {status['db']} | Scanner: {status['scanner']} | Paper: {status['paper']}")
+        self.logger.info(
+            f"Heartbeat Check [{ts}] -> observed={observed} "
+            f"confirmed={self._last_subsystem_states} failures={self._heartbeat_failures} "
+            f"api_probe_ms={latency_ms} reasons={reasons}"
+        )
         return status
 
     IST_ZONE = ZoneInfo("Asia/Kolkata")
