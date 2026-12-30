@@ -241,6 +241,26 @@ class PaytmSecurityMasterCaptureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_paytm_security_master_capture(CSV_BYTES, bad_receipt)
 
+    def test_receipt_verifier_rejects_boolean_csv_row_count(self):
+        payload = (
+            b"exchange,segment,symbol,security_id\n"
+            b"NSE,E,RELIANCE,12345\n"
+        )
+        response = fake_response(payload=payload)
+        with patch(
+            "strategy.uts.paytm_security_master_capture.build_opener",
+            return_value=FakeOpener(response),
+        ):
+            captured = capture_paytm_security_master(FILE_NAME)
+
+        # bool is a subclass of int, and True == 1. Receipt counters must be
+        # exact positive integers, not booleans that compare equal to row counts.
+        altered = PaytmSecurityMasterReceipt(
+            **{**captured.receipt.__dict__, "csv_row_count": True}
+        )
+        with self.assertRaisesRegex(ValueError, "CSV row count must be a positive integer"):
+            verify_paytm_security_master_capture(payload, altered)
+
     def test_receipt_verifier_rejects_json_content_type_claim(self):
         response = fake_response()
         with patch(
