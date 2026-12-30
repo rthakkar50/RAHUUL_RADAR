@@ -3,9 +3,10 @@
 import csv
 import io
 import unittest
+from types import SimpleNamespace
 
 from market.market_data_manager import MarketDataManager
-from market.paytm_identity import PaytmSecurityIdentity
+from market.paytm_identity import PaytmSecurityIdentity, PaytmWebSocketPreference
 from strategy.uts.paytm_security_master import (
     PAYTM_SECURITY_MASTER_FIELDS,
     PaytmSecurityMasterResolutionError,
@@ -154,3 +155,129 @@ class MarketDataManagerTypedPaytmIdentityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def _make_manager_with_ws_cache(self, ws_cache, market_provider="paytm"):
+        return MarketDataManager(
+            yahoo_provider=object(),
+            paytm_provider=SimpleNamespace(ws_cache=ws_cache),
+            config=SimpleNamespace(market_provider=market_provider),
+        )
+
+    def _make_same_id_preferences(self):
+        abb = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "E", "ES", "13"),
+            "NSE",
+            "EQUITY",
+        )
+        nifty = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "", "I", "13"),
+            "NSE",
+            "INDEX",
+        )
+        return abb, nifty
+
+    def test_manager_passes_same_id_typed_preferences_without_string_conversion(self):
+        class RecordingCache:
+            def __init__(self):
+                self.subscribed = []
+                self.unsubscribed = []
+
+            def subscribe_preferences(self, preferences):
+                self.subscribed.append(list(preferences))
+                return True
+
+            def unsubscribe_preferences(self, preferences):
+                self.unsubscribed.append(list(preferences))
+                return True
+
+        cache = RecordingCache()
+        manager = self._make_manager_with_ws_cache(cache)
+        abb, nifty = self._make_same_id_preferences()
+
+        self.assertTrue(manager.subscribe_paytm_preferences([abb, nifty]))
+        self.assertEqual(cache.subscribed, [[abb, nifty]])
+        self.assertIs(cache.subscribed[0][0], abb)
+        self.assertIs(cache.subscribed[0][1], nifty)
+        self.assertNotEqual(abb.identity.identity_key, nifty.identity.identity_key)
+
+        self.assertTrue(manager.unsubscribe_paytm_preferences([abb]))
+        self.assertEqual(cache.unsubscribed, [[abb]])
+
+    def test_manager_typed_cache_reads_use_exact_preference_and_no_bare_id(self):
+        class RecordingCache:
+            def __init__(self):
+                self.calls = []
+
+            def get_cached_ltp_for_preference(self, preference):
+                self.calls.append(("ltp", preference))
+                return 101.25
+
+            def get_cached_vol_for_preference(self, preference):
+                self.calls.append(("volume", preference))
+                return 987
+
+            def get_cached_tick_metadata_for_preference(self, preference):
+                self.calls.append(("metadata", preference))
+                return {"identity_key": preference.identity.identity_key}
+
+        cache = RecordingCache()
+        manager = self._make_manager_with_ws_cache(cache)
+        abb, _ = self._make_same_id_preferences()
+
+        self.assertEqual(manager.get_paytm_ltp_for_preference(abb), 101.25)
+        self.assertEqual(manager.get_paytm_volume_for_preference(abb), 987)
+        self.assertEqual(
+            manager.get_paytm_tick_metadata_for_preference(abb),
+            {"identity_key": abb.identity.identity_key},
+        )
+        self.assertEqual([kind for kind, _ in cache.calls], ["ltp", "volume", "metadata"])
+        self.assertTrue(all(pref is abb for _, pref in cache.calls))
+
+    def test_manager_does_not_fallback_to_legacy_id_only_websocket_api(self):
+        class LegacyOnlyCache:
+            def __init__(self):
+                self.legacy_calls = []
+
+            def subscribe(self, security_ids):
+                self.legacy_calls.append(("subscribe", list(security_ids)))
+
+            def unsubscribe(self, security_ids):
+                self.legacy_calls.append(("unsubscribe", list(security_ids)))
+
+            def get_cached_ltp(self, security_id):
+                self.legacy_calls.append(("ltp", security_id))
+                return 999.0
+
+        cache = LegacyOnlyCache()
+        manager = self._make_manager_with_ws_cache(cache)
+        abb, _ = self._make_same_id_preferences()
+
+        self.assertFalse(manager.subscribe_paytm_preferences([abb]))
+        self.assertFalse(manager.unsubscribe_paytm_preferences([abb]))
+        self.assertEqual(manager.get_paytm_ltp_for_preference(abb), 0.0)
+        self.assertEqual(manager.get_paytm_volume_for_preference(abb), 0)
+        self.assertIsNone(manager.get_paytm_tick_metadata_for_preference(abb))
+        self.assertEqual(cache.legacy_calls, [])
+
+    def test_manager_typed_paytm_boundary_stays_disabled_in_angel_provider_mode(self):
+        class RecordingCache:
+            def __init__(self):
+                self.calls = 0
+
+            def subscribe_preferences(self, preferences):
+                self.calls += 1
+                return True
+
+        cache = RecordingCache()
+        manager = self._make_manager_with_ws_cache(cache, market_provider="angel")
+        abb, _ = self._make_same_id_preferences()
+
+        self.assertFalse(manager.subscribe_paytm_preferences([abb]))
+        self.assertEqual(cache.calls, 0)
+
+    def test_manager_typed_boundary_rejects_non_preference_values(self):
+        manager = self._make_manager_with_ws_cache(SimpleNamespace())
+        with self.assertRaises(TypeError):
+            manager.subscribe_paytm_preferences(["13"])
+        with self.assertRaises(TypeError):
+            manager.get_paytm_ltp_for_preference("13")
