@@ -552,3 +552,33 @@ class TestWebSocketWatchdog:
         assert ws_client.get_cached_ltp_for_preference(index_full) == 0.0
         assert ws_client.get_cached_tick_metadata_for_preference(index_full) is None
         assert ws_client.typed_tick_quarantine_count == 1
+
+    def test_binary_parser_rejects_truncated_quote_and_full_frames(self):
+        packets = (
+            self._binary_equity_quote_packet(62, 100.25, 13, 4_000_000_000),
+            self._binary_equity_quote_packet(63, 100.25, 13, 4_000_000_000),
+            self._binary_index_quote_full_packet(65, 22500.5, 13),
+            self._binary_index_quote_full_packet(66, 22500.5, 13),
+        )
+
+        for packet in packets:
+            assert PaytmLiveBroadcast.parse_binary_packets(packet[:-1]) == []
+
+    def test_binary_parser_keeps_complete_packet_and_drops_truncated_tail(self):
+        complete_ltp = self._binary_ltp_packet(61, 99.25, 13)
+        truncated_equity_quote = self._binary_equity_quote_packet(
+            62, 100.25, 13, 4_000_000_000
+        )[:-1]
+        truncated_index_full = self._binary_index_quote_full_packet(
+            66, 22500.5, 25
+        )[:-1]
+
+        for truncated_tail in (truncated_equity_quote, truncated_index_full):
+            ticks = PaytmLiveBroadcast.parse_binary_packets(
+                complete_ltp + truncated_tail
+            )
+            assert len(ticks) == 1
+            assert ticks[0]["security_id"] == "13"
+            assert ticks[0]["last_price"] == 99.25
+            assert ticks[0]["_paytm_packet_kind"] == "EQUITY"
+
