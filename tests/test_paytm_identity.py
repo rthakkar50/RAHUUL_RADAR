@@ -150,14 +150,16 @@ def test_preference_rejects_unknown_exchange_scrip_mode_and_action():
         PaytmWebSocketPreference(bse_identity, "MCX", "EQUITY")
 
 
-def test_preference_does_not_infer_scrip_type_from_instrument_type():
+def test_preference_requires_explicit_scrip_type_without_an_automatic_mapping():
     option_record = PaytmSecurityIdentity(
         exchange="NSE", segment="D", instrument_type="OPTIDX", security_id="12345"
     )
 
-    # The value object carries an explicitly supplied SDK type. It deliberately
-    # does not contain an OPTIDX -> OPTION mapping; approval belongs to the
-    # vendor-confirmed adapter, not this transport-only module.
-    pref = PaytmWebSocketPreference(option_record, "NSE", "OPTION")
-    assert pref.to_payload()["scripType"] == "OPTION"
+    # Instrument type alone is not enough to construct a wire preference.
+    # The vendor-confirmed adapter must supply the SDK scrip type explicitly.
+    with pytest.raises(TypeError):
+        PaytmWebSocketPreference(  # type: ignore[call-arg]
+            identity=option_record,
+            exchange_type="NSE",
+        )
     assert not hasattr(option_record, "scrip_type")
