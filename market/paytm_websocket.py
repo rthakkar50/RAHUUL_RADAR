@@ -23,7 +23,10 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Any
 
 from market.paytm_identity import PaytmWebSocketPreference, PreferenceKey
-from market.paytm_quote_packets import decode_equity_quote_packet
+from market.paytm_quote_packets import (
+    decode_equity_quote_packet,
+    decode_index_quote_full_packet,
+)
 try:
     import websocket
 except ImportError:
@@ -585,6 +588,19 @@ class PaytmLiveBroadcast:
                     ticks.append(tick)
                 except Exception as unpack_err:
                     logger.debug(f"Failed unpacking binary Equity Quote/Full packet at offset {offset}: {unpack_err}")
+
+            elif mode_byte in (65, 66):
+                try:
+                    tick = decode_index_quote_full_packet(buf[offset : offset + pkt_len])
+                    raw_update_time = tick.pop("raw_update_time", None)
+                    if raw_update_time is not None:
+                        tick["last_update_time"] = int(raw_update_time + cls.PAYTM_EPOCH_OFFSET)
+                    tick["_paytm_packet_kind"] = "INDEX"
+                    tick["_paytm_mode_type"] = "QUOTE" if mode_byte == 65 else "FULL"
+                    tick["_paytm_typed_only"] = True
+                    ticks.append(tick)
+                except Exception as unpack_err:
+                    logger.debug(f"Failed unpacking binary Index Quote/Full packet at offset {offset}: {unpack_err}")
 
             offset += pkt_len
 

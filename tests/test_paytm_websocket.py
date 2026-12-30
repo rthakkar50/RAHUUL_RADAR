@@ -430,3 +430,125 @@ class TestWebSocketWatchdog:
         assert ws_client.get_cached_ltp_for_preference(quote) == 100.25
         assert ws_client.typed_vol_cache[quote.preference_key] == 2_000
         assert ws_client.get_cached_tick_metadata_for_preference(quote)["volume"] == 2_000
+
+    @staticmethod
+    def _binary_index_quote_full_packet(mode, price, security_id, raw_timestamp=123456):
+        size = {65: 43, 66: 39}[mode]
+        data = bytearray(size)
+        data[0] = mode
+        struct.pack_into("<fI", data, 1, float(price), int(security_id))
+        data[9] = 1
+        data[10] = 2
+        count = 8 if mode == 65 else 6
+        struct.pack_into("<" + "f" * count, data, 11, *[float(x) for x in range(1, count + 1)])
+        if mode == 66:
+            struct.pack_into("<I", data, 35, int(raw_timestamp))
+        return bytes(data)
+
+    def test_binary_parser_decodes_index_quote_and_full_frames(self):
+        quote = self._binary_index_quote_full_packet(65, 22500.5, 13)
+        full = self._binary_index_quote_full_packet(66, 22501.5, 13)
+        ltp = self._binary_ltp_packet(64, 22499.5, 13)
+        ticks = PaytmLiveBroadcast.parse_binary_packets(ltp + quote + full)
+
+        assert len(ticks) == 3
+        assert ticks[0]["_paytm_packet_kind"] == "INDEX"
+        assert "_paytm_mode_type" not in ticks[0]
+        assert ticks[1]["_paytm_packet_kind"] == "INDEX"
+        assert ticks[1]["_paytm_mode_type"] == "QUOTE"
+        assert ticks[1]["fifty_two_week_high"] == 7.0
+        assert ticks[2]["_paytm_mode_type"] == "FULL"
+        assert ticks[2]["last_update_time"] == PaytmLiveBroadcast.PAYTM_EPOCH_OFFSET + 123456
+        assert "volume" not in ticks[1]
+        assert "volume" not in ticks[2]
+
+    def test_index_quote_cache_does_not_cross_same_id_equity_namespace(self, ws_client):
+        index_quote = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "", "I", "13"),
+            "NSE", "INDEX", mode_type="QUOTE",
+        )
+        equity_quote = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "E", "ES", "13"),
+            "NSE", "EQUITY", mode_type="QUOTE",
+        )
+        assert ws_client.subscribe_preferences([index_quote, equity_quote]) is True
+
+        ws_client._on_message(
+            None,
+            self._binary_index_quote_full_packet(65, 22500.5, 13),
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(index_quote) == 22500.5
+        assert ws_client.get_cached_ltp_for_preference(equity_quote) == 0.0
+        assert ws_client.get_cached_tick_metadata_for_preference(index_quote)["scrip_type"] == "INDEX"
+        assert "13" not in ws_client.tick_cache
+        assert "13" not in ws_client.vol_cache
+
+    def test_index_full_cache_requires_matching_full_preference(self, ws_client):
+        index_full = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "", "I", "25"),
+            "NSE", "INDEX", mode_type="FULL",
+        )
+        index_quote = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "", "I", "25"),
+            "NSE", "INDEX", mode_type="QUOTE",
+        )
+        assert ws_client.subscribe_preferences([index_full, index_quote]) is True
+
+        ws_client._on_message(
+            None,
+            self._binary_index_quote_full_packet(66, 45000.25, 25),
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(index_full) == 45000.25
+        assert ws_client.get_cached_ltp_for_preference(index_quote) == 0.0
+        assert ws_client.get_cached_tick_metadata_for_preference(index_full)["scrip_type"] == "INDEX"
+        assert index_full.preference_key not in ws_client.typed_vol_cache
+        assert "25" not in ws_client.tick_cache
+        assert "25" not in ws_client.vol_cache
+
+    def test_index_quote_ambiguous_exchange_is_quarantined(self, ws_client):
+        nse = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "", "I", "13"),
+            "NSE", "INDEX", mode_type="QUOTE",
+        )
+        bse = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("BSE", "", "I", "13"),
+            "BSE", "INDEX", mode_type="QUOTE",
+        )
+        assert ws_client.subscribe_preferences([nse, bse]) is True
+
+        ws_client._on_message(
+            None,
+            self._binary_index_quote_full_packet(65, 22500.5, 13),
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(nse) == 0.0
+        assert ws_client.get_cached_ltp_for_preference(bse) == 0.0
+        assert nse.preference_key not in ws_client.typed_vol_cache
+        assert bse.preference_key not in ws_client.typed_vol_cache
+        assert ws_client.typed_tick_quarantine_count == 1
+        assert "13" not in ws_client.tick_cache
+        assert "13" not in ws_client.vol_cache
+
+    def test_json_cannot_forge_index_full_packet_kind_or_mode(self, ws_client):
+        index_full = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "", "I", "13"),
+            "NSE", "INDEX", mode_type="FULL",
+        )
+        assert ws_client.subscribe_preferences([index_full]) is True
+
+        ws_client._on_message(
+            None,
+            json.dumps({"data": [{
+                "security_id": "13",
+                "last_price": 22500.5,
+                "_paytm_packet_kind": "INDEX",
+                "_paytm_mode_type": "FULL",
+                "_paytm_typed_only": True,
+            }]}),
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(index_full) == 0.0
+        assert ws_client.get_cached_tick_metadata_for_preference(index_full) is None
+        assert ws_client.typed_tick_quarantine_count == 1
