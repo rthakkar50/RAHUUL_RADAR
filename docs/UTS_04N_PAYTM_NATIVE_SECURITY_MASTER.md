@@ -344,3 +344,24 @@ A follow-up audit found that a corrupted receipt sidecar could contain a non-str
 The capture verifier now rejects a missing/empty/non-string `final_url` before parsing and rejects every missing/empty/non-string redirect entry before walking the chain. The sidecar loader wraps those validation failures as `PaytmSecurityMasterCaptureError`.
 
 Two regression tests cover the direct verifier path and sidecar loading with malformed redirect/final URL values. Local tests against the exact fetched capture source also confirmed that a valid receipt still loads and that both malformed cases fail closed. This is capture metadata hardening only; it does not modify the parser's approval state, Paytm provider integration, or any order/production path.
+
+
+## 18. Official SDK cross-check — 30-Dec-2026
+
+The official Paytm Money Python and Java SDK source repositories were inspected read-only:
+
+- Python `pyPMClient/pmClient/constants.py` configures `security_master` as `GET /data/v1/scrips/{file_name}` with an empty token-requirement set. Its `ApiService.api_call_helper()` returns `response.text` for this route, and its common request headers are `Content-Type: application/json` plus `openapi-client-src: sdk`.
+- Java `ApiConstants.java` defines the same `https://developer.paytmmoney.com/data/v1/scrips/` base endpoint. `AccountServiceImpl.getSecurityMaster(fileName)` performs a GET without a session JWT, and `ApiUtils.getHttpEntity()` sets `Content-Type: application/octet-stream` plus `openapi-client-src: sdk`.
+- Both SDK README files direct developers to the Paytm API documentation to obtain supported file names, but the public README does not enumerate those names. The authenticated developer-documentation route was not accessible for independent confirmation in this audit.
+
+The capture utility follows the Python SDK request-header behavior and independently verifies the exact HTTPS host/path, response status, bytes, SHA-256 and CSV structure. The differing Content-Type values in the Python and Java SDK implementations are noted rather than silently normalized. Neither SDK source establishes the field contract of the observed CSV or independently confirms that `security_master.csv` is an officially supported filename for this particular API application.
+
+The exact filename and Security Master field semantics therefore remain an external Paytm documentation/support confirmation gate. The 13-Jul-2023 third-party tutorial that uses `security_master.csv` is only corroborating historical example code, not authoritative provider documentation. No authentication, provider mapping, quote/WebSocket/order path, production configuration or deployment was changed by this SDK audit.
+
+References:
+- [Official Python SDK route and request/response handling](https://github.com/paytmmoney/pyPMClient/blob/master/pmClient/constants.py)
+- [Official Python SDK HTTP behavior](https://github.com/paytmmoney/pyPMClient/blob/master/pmClient/apiService.py)
+- [Official Java SDK endpoint constants](https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/constant/ApiConstants.java)
+- [Official Java SDK Security Master method and headers](https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/service/impl/AccountServiceImpl.java)
+- [Official API landing page](https://developer.paytmmoney.com/)
+- [Third-party historical example (not authoritative)](https://tutlogic.com/how-to-fetch-real-time-stock-data-from-paytm-money-in-python/)
