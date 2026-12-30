@@ -47,6 +47,10 @@ PAYTM_OBSERVED_INSTRUMENT_TYPES = frozenset(
     {"ES", "ETF", "FUTIDX", "FUTSTK", "I", "OPTIDX", "OPTSTK"}
 )
 PAYTM_INDEX_INSTRUMENT_TYPE = "I"
+PAYTM_DERIVATIVE_INSTRUMENT_TYPES = frozenset(
+    {"FUTIDX", "FUTSTK", "OPTIDX", "OPTSTK"}
+)
+PAYTM_OPTION_INSTRUMENT_TYPES = frozenset({"OPTIDX", "OPTSTK"})
 PAYTM_SOURCE_APPROVAL_PENDING = "PENDING_INDEPENDENT_REVIEW"
 PAYTM_SOURCE_AUTH_UNVERIFIED = "SOURCE_NOT_AUTHENTICATED"
 PAYTM_SOURCE_AUTH_RECEIPT_VERIFIED = (
@@ -195,17 +199,39 @@ class PaytmSecurityMasterCatalogue:
         *,
         exchange: str,
         segment: str,
-        instrument_type: Optional[str] = None,
+        instrument_type: str,
         expiry_date: Optional[str] = None,
         strike_price: Optional[str] = None,
         series: Optional[str] = None,
     ) -> PaytmSecurityMasterRecord:
-        """Resolve only a single exact candidate; never pick first/nearest expiry."""
+        """Resolve only a fully scoped candidate; never pick first/nearest expiry."""
+        resolved_type = _norm(instrument_type)
+        if not resolved_type:
+            raise PaytmSecurityMasterResolutionError(
+                "Paytm instrument_type is required for unique symbol resolution"
+            )
+        if resolved_type == PAYTM_INDEX_INSTRUMENT_TYPE:
+            raise PaytmSecurityMasterResolutionError(
+                "Paytm index-reference rows are not contract symbol resolutions"
+            )
+        if resolved_type in PAYTM_DERIVATIVE_INSTRUMENT_TYPES:
+            if not expiry_date or not str(expiry_date).strip():
+                raise PaytmSecurityMasterResolutionError(
+                    f"Paytm {resolved_type} resolution requires an exact expiry_date"
+                )
+            if (
+                resolved_type in PAYTM_OPTION_INSTRUMENT_TYPES
+                and (strike_price is None or not str(strike_price).strip())
+            ):
+                raise PaytmSecurityMasterResolutionError(
+                    f"Paytm {resolved_type} resolution requires an exact strike_price"
+                )
+
         matches = self.find_by_symbol(
             symbol,
             exchange=exchange,
             segment=segment,
-            instrument_type=instrument_type,
+            instrument_type=resolved_type,
             expiry_date=expiry_date,
             strike_price=strike_price,
             series=series,
