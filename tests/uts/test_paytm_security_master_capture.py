@@ -281,6 +281,50 @@ class PaytmSecurityMasterCaptureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_paytm_security_master_capture(captured.payload, altered)
 
+    def test_receipt_verifier_rejects_non_string_redirect_entry(self):
+        response = fake_response()
+        with patch(
+            "strategy.uts.paytm_security_master_capture.build_opener",
+            return_value=FakeOpener(response),
+        ):
+            captured = capture_paytm_security_master(FILE_NAME)
+        altered = PaytmSecurityMasterReceipt(
+            **{
+                **captured.receipt.__dict__,
+                "redirect_chain": (None, SOURCE_URL),
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid Paytm redirect URL"):
+            verify_paytm_security_master_capture(captured.payload, altered)
+
+    def test_loader_wraps_malformed_final_url_and_redirect_entries(self):
+        response = fake_response()
+        with patch(
+            "strategy.uts.paytm_security_master_capture.build_opener",
+            return_value=FakeOpener(response),
+        ):
+            captured = capture_paytm_security_master(FILE_NAME)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            payload_path, receipt_path = save_paytm_security_master_capture(
+                temp_dir, captured
+            )
+            original = json.loads(receipt_path.read_text(encoding="utf-8"))
+
+            malformed_redirect = json.loads(json.dumps(original))
+            malformed_redirect["receipt"]["redirect_chain"] = [None, SOURCE_URL]
+            receipt_path.write_text(
+                json.dumps(malformed_redirect), encoding="utf-8"
+            )
+            with self.assertRaises(PaytmSecurityMasterCaptureError):
+                load_paytm_security_master_capture(payload_path, receipt_path)
+
+            malformed_final = json.loads(json.dumps(original))
+            malformed_final["receipt"]["final_url"] = None
+            receipt_path.write_text(json.dumps(malformed_final), encoding="utf-8")
+            with self.assertRaises(PaytmSecurityMasterCaptureError):
+                load_paytm_security_master_capture(payload_path, receipt_path)
+
     def test_save_and_reload_capture_preserves_pending_review_state(self):
         response = fake_response()
         with patch(
