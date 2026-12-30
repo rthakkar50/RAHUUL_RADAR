@@ -288,3 +288,125 @@ class TestWebSocketWatchdog:
         assert ws_client.get_cached_tick_metadata_for_preference(quote) is None
         assert ws_client.typed_tick_quarantine_count == 1
 
+    @staticmethod
+    def _binary_equity_quote_packet(mode, price, security_id, volume, raw_timestamp=100):
+        size, payload_start = {62: (67, 1), 63: (175, 101)}[mode]
+        data = bytearray(size)
+        data[0] = mode
+        struct.pack_into(
+            "<fIIBB", data, payload_start,
+            float(price), int(raw_timestamp), int(security_id), 1, 0,
+        )
+        struct.pack_into(
+            "<IfIII", data, payload_start + 14,
+            7, float(price), int(volume), 8, 9,
+        )
+        struct.pack_into(
+            "<8f", data, payload_start + 34,
+            10.0, 11.0, 12.0, 9.0, 1.5, 2.5, 20.0, 5.0,
+        )
+        return bytes(data)
+
+    def test_binary_parser_decodes_equity_quote_and_full_frames(self):
+        quote = self._binary_equity_quote_packet(62, 100.25, 13, 4_000_000_000)
+        full = self._binary_equity_quote_packet(63, 101.25, 13, 3_000_000_000)
+        ltp = self._binary_ltp_packet(61, 99.25, 13)
+        ticks = PaytmLiveBroadcast.parse_binary_packets(ltp + quote + full)
+
+        assert len(ticks) == 3
+        assert ticks[0]["_paytm_mode_type"] if "_paytm_mode_type" in ticks[0] else "LTP" == "LTP"
+        assert ticks[1]["_paytm_packet_kind"] == "EQUITY"
+        assert ticks[1]["_paytm_mode_type"] == "QUOTE"
+        assert ticks[1]["volume"] == 4_000_000_000
+        assert ticks[2]["_paytm_mode_type"] == "FULL"
+        assert ticks[2]["volume"] == 3_000_000_000
+
+    def test_equity_quote_populates_only_matching_typed_cache_and_volume(self, ws_client):
+        equity_quote = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "E", "ES", "13"),
+            "NSE", "EQUITY", mode_type="QUOTE",
+        )
+        same_id_index_ltp = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "", "I", "13"),
+            "NSE", "INDEX", mode_type="LTP",
+        )
+        assert ws_client.subscribe_preferences([equity_quote, same_id_index_ltp]) is True
+
+        ws_client._on_message(
+            None,
+            self._binary_equity_quote_packet(62, 100.25, 13, 4_000_000_000),
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(equity_quote) == 100.25
+        assert ws_client.typed_vol_cache[equity_quote.preference_key] == 4_000_000_000
+        metadata = ws_client.get_cached_tick_metadata_for_preference(equity_quote)
+        assert metadata["volume"] == 4_000_000_000
+        assert ws_client.get_cached_ltp_for_preference(same_id_index_ltp) == 0.0
+        assert "13" not in ws_client.tick_cache
+        assert "13" not in ws_client.vol_cache
+        assert "13" not in ws_client.tick_metadata_cache
+
+    def test_equity_full_populates_full_mode_typed_cache(self, ws_client):
+        full = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "E", "ES", "25"),
+            "NSE", "EQUITY", mode_type="FULL",
+        )
+        assert ws_client.subscribe_preferences([full]) is True
+
+        ws_client._on_message(
+            None,
+            self._binary_equity_quote_packet(63, 250.5, 25, 2_500_000_000),
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(full) == 250.5
+        assert ws_client.typed_vol_cache[full.preference_key] == 2_500_000_000
+        assert ws_client.get_cached_tick_metadata_for_preference(full)["volume"] == 2_500_000_000
+        assert "25" not in ws_client.tick_cache
+        assert "25" not in ws_client.vol_cache
+
+    def test_equity_quote_ambiguous_exchange_is_quarantined(self, ws_client):
+        nse = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "E", "ES", "13"),
+            "NSE", "EQUITY", mode_type="QUOTE",
+        )
+        bse = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("BSE", "E", "ES", "13"),
+            "BSE", "EQUITY", mode_type="QUOTE",
+        )
+        assert ws_client.subscribe_preferences([nse, bse]) is True
+        ws_client._on_message(
+            None,
+            self._binary_equity_quote_packet(62, 100.25, 13, 4_000_000_000),
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(nse) == 0.0
+        assert ws_client.get_cached_ltp_for_preference(bse) == 0.0
+        assert nse.preference_key not in ws_client.typed_vol_cache
+        assert bse.preference_key not in ws_client.typed_vol_cache
+        assert ws_client.typed_tick_quarantine_count == 1
+        assert "13" not in ws_client.tick_cache
+        assert "13" not in ws_client.vol_cache
+
+    def test_json_cannot_forge_typed_quote_packet_kind_or_mode(self, ws_client):
+        quote = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "E", "ES", "13"),
+            "NSE", "EQUITY", mode_type="QUOTE",
+        )
+        assert ws_client.subscribe_preferences([quote]) is True
+
+        ws_client._on_message(
+            None,
+            json.dumps({"data": [{
+                "security_id": "13",
+                "last_price": 100.25,
+                "volume": 1234,
+                "_paytm_packet_kind": "EQUITY",
+                "_paytm_mode_type": "QUOTE",
+                "_paytm_typed_only": True,
+            }]}),
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(quote) == 0.0
+        assert ws_client.get_cached_tick_metadata_for_preference(quote) is None
+        assert quote.preference_key not in ws_client.typed_vol_cache
+        assert ws_client.typed_tick_quarantine_count == 1

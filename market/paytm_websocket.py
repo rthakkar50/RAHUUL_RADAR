@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Any
 
 from market.paytm_identity import PaytmWebSocketPreference, PreferenceKey
+from market.paytm_quote_packets import decode_equity_quote_packet
 try:
     import websocket
 except ImportError:
@@ -570,6 +571,21 @@ class PaytmLiveBroadcast:
                 except Exception as unpack_err:
                     logger.debug(f"Failed unpacking binary LTP packet at offset {offset}: {unpack_err}")
 
+            elif mode_byte in (62, 63):
+                try:
+                    tick = decode_equity_quote_packet(buf[offset : offset + pkt_len])
+                    raw_trade_time = tick.pop("raw_trade_time", None)
+                    if raw_trade_time is not None:
+                        tick["last_trade_time"] = int(raw_trade_time + cls.PAYTM_EPOCH_OFFSET)
+                    tick["_paytm_packet_kind"] = "EQUITY"
+                    tick["_paytm_mode_type"] = "QUOTE" if mode_byte == 62 else "FULL"
+                    # These frames are consumed only by the typed cache path;
+                    # do not change legacy bare-security-ID cache semantics.
+                    tick["_paytm_typed_only"] = True
+                    ticks.append(tick)
+                except Exception as unpack_err:
+                    logger.debug(f"Failed unpacking binary Equity Quote/Full packet at offset {offset}: {unpack_err}")
+
             offset += pkt_len
 
         return ticks
@@ -579,9 +595,9 @@ class PaytmLiveBroadcast:
     ) -> Optional[PaytmWebSocketPreference]:
         """Resolve a tick only when packet kind selects one active typed preference.
 
-        The binary parser adds _paytm_packet_kind only for decoded LTP packet
-        classes. It is not accepted from arbitrary JSON input. Caller holds
-        self._lock. Missing or ambiguous matches fail closed.
+        The binary parser adds packet-kind and mode markers only for decoded
+        binary classes. They are not accepted from arbitrary JSON input. Caller
+        holds self._lock. Missing or ambiguous matches fail closed.
         """
         security_id = str(item.get("security_id") or "").strip()
         if not security_id:
@@ -608,11 +624,20 @@ class PaytmLiveBroadcast:
             self.typed_tick_quarantine_count += 1
             return None
 
+        mode_type = item.get("_paytm_mode_type", "LTP")
+        if not isinstance(mode_type, str):
+            self.typed_tick_quarantine_count += 1
+            return None
+        mode_type = mode_type.strip().upper()
+        if mode_type not in {"LTP", "QUOTE", "FULL"}:
+            self.typed_tick_quarantine_count += 1
+            return None
+
         matches = [
             preference
             for preference in candidates
             if preference.scrip_type == packet_kind
-            and preference.mode_type == "LTP"
+            and preference.mode_type == mode_type
         ]
         if len(matches) != 1:
             self.typed_tick_quarantine_count += 1
@@ -708,15 +733,18 @@ class PaytmLiveBroadcast:
                             except (ValueError, TypeError, OverflowError):
                                 valid_price = None
 
-                        # Extract and validate volume
+                        # Equity Quote/Full observations are typed-only: keep
+                        # their volume out of the legacy bare-ID compatibility cache.
+                        typed_only = item.get("_paytm_typed_only") is True and packet_kind_verified
+                        parsed_volume: Optional[int] = None
                         vol = item.get("volume", item.get("traded_volume"))
                         if vol is not None and not isinstance(vol, bool):
                             try:
                                 v_int = int(vol)
                                 if v_int >= 0:
-                                    self.vol_cache[sec_str] = v_int
-                                    if typed_key is not None:
-                                        self.typed_vol_cache[typed_key] = v_int
+                                    parsed_volume = v_int
+                                    if not typed_only:
+                                        self.vol_cache[sec_str] = v_int
                             except (ValueError, TypeError, OverflowError):
                                 pass
 
@@ -749,6 +777,8 @@ class PaytmLiveBroadcast:
                                     typed_drop = True
 
                             if not typed_drop:
+                                if parsed_volume is not None:
+                                    self.typed_vol_cache[typed_key] = parsed_volume
                                 typed_meta = {
                                     "security_id": sec_str,
                                     "identity_key": typed_preference.identity.identity_key,
@@ -765,6 +795,11 @@ class PaytmLiveBroadcast:
                                     typed_meta["volume"] = self.typed_vol_cache[typed_key]
                                 self.typed_tick_cache[typed_key] = valid_price
                                 self.typed_tick_metadata_cache[typed_key] = typed_meta
+
+                        # Dormant typed-only Quote/Full packets must not alter
+                        # legacy bare-ID LTP/volume/metadata caches.
+                        if typed_only:
+                            continue
 
                         # Out-of-order & duplicate tick detection
                         existing_meta = self.tick_metadata_cache.get(sec_str)
