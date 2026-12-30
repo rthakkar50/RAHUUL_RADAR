@@ -595,34 +595,54 @@ The exact-head repository CI for commit `a327df5982f382a227c31e7a49fa656e7618bd1
 
 **Next gated work:** the dormant typed subscription/reconnect registry is implemented in §27, but typed packet-kind routing, identity-keyed LTP/volume/metadata caches and typed cache accessors are not. The next safe stage must keep MarketDataManager from converting typed descriptors back to bare IDs, add packet-kind matching and ambiguity quarantine, and cover ABB/NIFTY plus ADANIENT/BANKNIFTY through the typed cache path. This work still requires Paytm's written Security Master schema and instrument-to-WebSocket mapping confirmation before any live caller is enabled.
 
-## 27. Dormant typed WebSocket subscription and reconnect scaffold — 30-Dec-2026
+## 27. Dormant typed WebSocket subscription, packet and LTP-cache scaffold — 30-Dec-2026
 
-The first isolated WebSocket subscription boundary was added in commit `266d58af18a60e3af09456ca2a3f92d86de86677` to `market/paytm_websocket.py`, with four regression tests in `tests/test_paytm_websocket.py`. A follow-up compatibility fix is in commit `c01e65ac3587caa5b08e37cf341ccdc94110ebea`.
+The isolated typed subscription boundary was added in commit `266d58af18a60e3af09456ca2a3f92d86de86677` to `market/paytm_websocket.py`, with four regression tests in `tests/test_paytm_websocket.py`. Commit `c01e65ac3587caa5b08e37cf341ccdc94110ebea` removed an additive diagnostics key after the first CI attempt exposed a strict legacy response-schema test. The typed subscription registry remained unchanged by that compatibility fix.
 
-### Typed subscription behavior
+### Typed subscription and reconnect behavior
 
 - `PaytmLiveBroadcast.typed_subscribed_preferences` is a separate registry keyed by the complete `PaytmWebSocketPreference.preference_key`, including exchange, segment, Security Master instrument type, raw security ID, explicit WebSocket scrip type and mode.
-- `subscribe_preferences(...)` accepts only `PaytmWebSocketPreference` values. It does not accept numeric IDs or raw symbols, perform Security Master lookup, infer an exchange, or translate a Security Master `instrument_type` into a WebSocket `scripType`.
+- `subscribe_preferences(...)` accepts only explicit `PaytmWebSocketPreference` values. It does not accept numeric IDs or raw symbols, perform Security Master lookup, infer an exchange, or translate a Security Master `instrument_type` into a WebSocket `scripType`.
 - `unsubscribe_preferences(...)` removes only the exact typed preference keys supplied. Two descriptors with the same numeric ID but distinct identity keys are retained separately.
 - `_send_typed_subscription(...)` serializes the preference through its explicit `to_payload()` contract. Its deduplication key is the full local preference identity, not `scripId` alone.
-- `_on_open()` restores the typed preference registry separately from the legacy string-ID registry. The typed registry survives disconnect/reconnect; the existing `subscribed_instruments: set[str]` and legacy `subscribe(List[str])` / `unsubscribe(List[str])` behavior remain intact.
-- This API has no current MarketDataManager/provider caller. It does not modify provider quote lookup, order routing, authentication, or the legacy bare-ID quote caches.
+- `_on_open()` restores the typed preference registry separately from the legacy string-ID registry. Typed desired subscriptions survive disconnect/reconnect; typed market observations are cleared on disconnect/error/close to avoid serving stale data.
+- The existing `subscribed_instruments: set[str]`, legacy `subscribe(List[str])` / `unsubscribe(List[str])` APIs and bare-ID caches remain intact. No current MarketDataManager/provider caller uses the typed subscription API.
+
+### Typed binary packet association and cache
+
+Follow-up commits `3623c1ffc6cbcb1449257802aae47c19f5b55e38`, `4f8a195320dd23b2e3e4bd3ac4fc5013a74c9d55` and `a0fb89d4141f4bdd05d375f6fe83563e93e5870d` add a deliberately narrow typed packet/cache boundary:
+
+- The binary LTP parser preserves an internal packet-kind marker for byte 61 (`EQUITY`) and byte 64 (`INDEX`). Other packet modes are still skipped by the current LTP-only decoder.
+- `_on_message` marks packet-kind evidence as verified only when it has decoded a non-JSON binary frame. The typed resolver requires that internal verified-source flag; a JSON/text payload cannot gain trust by supplying a forged `_paytm_packet_kind` field.
+- A typed tick is routed only when exactly one active preference matches its raw `security_id`, verified packet kind, and `mode_type=LTP`. Missing evidence, an unsupported kind, a non-LTP preference, or multiple matching preferences causes quarantine; the typed cache is not assigned by choosing an arbitrary exchange or symbol.
+- Typed LTP, volume and metadata structures are separate from the legacy ID-only structures and are keyed by the complete `PreferenceKey`. Typed LTP ordering/deduplication is evaluated independently per preference key. New accessors are `get_cached_ltp_for_preference`, `get_cached_vol_for_preference` and `get_cached_tick_metadata_for_preference`.
+- The typed cache is cleared together with legacy observations on disconnect, reconnect teardown, error, close and explicit cache clearing. The typed desired-subscription registry is retained for reconnect.
+
+**Current typed volume limitation:** the binary parser currently decodes only Equity/Index LTP packets (61/64), which do not populate volume fields in this normalized output. Quote/Full packet payloads (62/63/65/66) are not decoded. The typed volume cache/accessor is present for the typed boundary, but no claim is made that binary Quote/Full volume is available or verified; volume support requires a separately audited packet decoder and tests.
 
 ### Regression coverage and exact-head validation
 
-Four tests verify:
-1. ABB equity and NIFTY index reference may both use ID `13` and are sent as two distinct typed preferences; repeated copies of the exact same preference are deduplicated.
-2. Typed unsubscribe removes only the exact ABB preference and leaves NIFTY registered.
-3. Reconnect replay restores the exact typed preferences independently of legacy string-ID subscriptions.
-4. Non-typed inputs are rejected.
+Nine new WebSocket tests cover:
+1. Typed ABB-equity and NIFTY-index preferences with the same ID `13` remain separate; exact duplicate preferences are deduplicated.
+2. Typed unsubscribe removes only the exact preference.
+3. Reconnect replays typed preferences independently of legacy string IDs.
+4. Non-typed subscription inputs are rejected.
+5. Binary LTP packet kinds 61/64 remain distinguishable.
+6. Same-ID ABB/NIFTY LTP packets populate separate typed LTP and metadata caches.
+7. Multiple active same-ID/same-kind preferences (NSE/BSE) are quarantined.
+8. JSON/text ticks without verified binary provenance are quarantined, even when they forge `_paytm_packet_kind=EQUITY`.
+9. An LTP packet cannot populate a preference requested in QUOTE mode.
 
-The first exact-head CI attempt for commit `266d58a` exposed one backward-compatibility issue: adding a typed-subscription count to the existing diagnostics payload broke a strict telemetry schema test (3,428 passed, one failed). Commit `c01e65a` removed only that additive diagnostics field; the typed subscription registry and methods remain unchanged. The corrected exact-head CI passed in [run 52724990754](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52724990754): Python **3,429 passed, 1,243 warnings, 358 subtests passed**; Flutter **512 tests passed**; static analysis, syntax/import checks and backend endpoint verification passed. Both workflow jobs concluded `success`.
+The first exact-head CI attempt for commit `266d58a` exposed one backward-compatibility issue: an additive typed count in the existing diagnostics payload broke a strict telemetry schema test (3,428 passed, one failed). Commit `c01e65a` removed only that diagnostics field. The corrected exact-head CI for `c01e65a` passed in [run 52724990754](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52724990754): Python **3,429 passed, 1,243 warnings, 358 subtests passed**; Flutter **512 tests passed**; syntax/import integrity, backend endpoint verification and static analysis passed.
 
-### Deliberate limitations — not production-ready
+The current typed packet/cache code head `a0fb89d4141f4bdd05d375f6fe83563e93e5870d` passed exact-head CI in [run 52727604621](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52727604621): Python **3,434 passed, 1,243 warnings, 358 subtests passed**; Flutter **512 tests passed**; syntax/import integrity, backend endpoint verification and static analysis passed. Both workflow jobs concluded `success`.
 
-- The binary parser still discards the packet-kind byte after decoding; no typed packet-to-preference association or ambiguity quarantine is implemented yet.
-- LTP, volume and tick metadata caches are still keyed by bare `security_id`. The new subscription registry is not a typed quote/cache solution and must not be used to consume the legacy cache.
-- The existing manager still resolves and de-duplicates `List[str]` IDs. No current manager/provider/quote/order path is wired to the typed API.
+### Deliberate limits — not production-ready
+
+- The current binary typed resolver handles only explicit Equity/Index LTP packet classes. No Quote/Full packet or typed binary volume decoder exists yet.
+- Typed packet association has no exchange field in the decoded binary tick. If multiple active preferences remain possible after ID + packet kind + LTP-mode filtering, the observation is quarantined; it never selects an exchange by guess.
+- LTP, volume and metadata in the legacy compatibility path remain keyed by bare `security_id`. The new typed cache is a separate API and is not used by the provider's existing quote reads.
+- The existing manager still resolves and de-duplicates legacy `List[str]` IDs. No current MarketDataManager/provider/quote/order path is wired to the typed API.
 - No Paytm Security Master filename/schema approval or `instrument_type -> scripType` mapping is asserted. Caller-supplied preferences in tests are fixtures only, not vendor authorization.
 
-The next implementation unit is the isolated typed packet/cache boundary: preserve the packet kind, match a tick only when exactly one active typed preference can own it, quarantine missing/ambiguous matches, and store/read LTP/volume/metadata by the full preference identity. Only after those offline tests pass should a separate MarketDataManager integration be considered; production use remains gated by written Paytm confirmation.
+**Next gated stage:** add a dormant typed pass-through at the MarketDataManager boundary and test that it preserves the complete preference descriptors without falling back to `List[str]`; keep provider quote reads and execution unchanged. Any live caller remains blocked on written Paytm confirmation of the supported Security Master filename/schema and the instrument-to-WebSocket mapping.
