@@ -612,13 +612,13 @@ The isolated typed subscription boundary was added in commit `266d58af18a60e3af0
 
 Follow-up commits `3623c1ffc6cbcb1449257802aae47c19f5b55e38`, `4f8a195320dd23b2e3e4bd3ac4fc5013a74c9d55` and `a0fb89d4141f4bdd05d375f6fe83563e93e5870d` add a deliberately narrow typed packet/cache boundary:
 
-- The binary LTP parser preserves an internal packet-kind marker for byte 61 (`EQUITY`) and byte 64 (`INDEX`). Other packet modes are still skipped by the current LTP-only decoder.
+- The binary parser preserves internal packet-kind and mode markers for Equity/Index LTP (61/64), Equity Quote/Full (62/63), and Index Quote/Full (65/66). Quote/Full observations are marked typed-only so they cannot overwrite legacy bare-ID caches.
 - `_on_message` marks packet-kind evidence as verified only when it has decoded a non-JSON binary frame. The typed resolver requires that internal verified-source flag; a JSON/text payload cannot gain trust by supplying a forged `_paytm_packet_kind` field.
-- A typed tick is routed only when exactly one active preference matches its raw `security_id`, verified packet kind, and `mode_type=LTP`. Missing evidence, an unsupported kind, a non-LTP preference, or multiple matching preferences causes quarantine; the typed cache is not assigned by choosing an arbitrary exchange or symbol.
+- A typed tick is routed only when exactly one active preference matches its raw `security_id`, verified packet kind, and verified mode (`LTP`, `QUOTE`, or `FULL`). Missing evidence, an unsupported kind/mode, a preference-mode mismatch, or multiple matching preferences causes quarantine; the typed cache is not assigned by choosing an arbitrary exchange or symbol.
 - Typed LTP, volume and metadata structures are separate from the legacy ID-only structures and are keyed by the complete `PreferenceKey`. Typed LTP ordering/deduplication is evaluated independently per preference key. New accessors are `get_cached_ltp_for_preference`, `get_cached_vol_for_preference` and `get_cached_tick_metadata_for_preference`.
 - The typed cache is cleared together with legacy observations on disconnect, reconnect teardown, error, close and explicit cache clearing. The typed desired-subscription registry is retained for reconnect.
 
-**Current typed volume limitation:** the binary parser currently decodes only Equity/Index LTP packets (61/64), which do not populate volume fields in this normalized output. Quote/Full packet payloads (62/63/65/66) are not decoded. The typed volume cache/accessor is present for the typed boundary, but no claim is made that binary Quote/Full volume is available or verified; volume support requires a separately audited packet decoder and tests.
+**Current typed volume boundary:** Equity Quote/Full packets (62/63) decode the SDK-defined unsigned 32-bit `volume` field and write it only to the exact matching typed preference cache. Index Quote/Full packets (65/66) contain no volume field in the pinned SDK layouts, so no index volume is synthesized or cached. LTP modes (61/64) continue to use the existing typed LTP path.
 
 ### Regression coverage and exact-head validation
 
@@ -639,8 +639,8 @@ The current typed packet/cache code head `a0fb89d4141f4bdd05d375f6fe83563e93e587
 
 ### Deliberate limits — not production-ready
 
-- The current binary typed resolver handles only explicit Equity/Index LTP packet classes. An isolated Equity Quote/Full common-field and volume decoder is documented in §29, but those packet classes are not integrated into `parse_binary_packets()` or the typed cache.
-- Typed packet association has no exchange field in the decoded binary tick. If multiple active preferences remain possible after ID + packet kind + LTP-mode filtering, the observation is quarantined; it never selects an exchange by guess.
+- The typed resolver supports verified packet kind and mode for LTP, Quote and Full frames. Quote/Full packet observations are admitted only when one exact typed preference matches; they remain isolated from legacy caches.
+- Typed packet association has no exchange field in the decoded binary tick. If multiple active preferences remain possible after ID + packet kind + mode filtering (for example, NSE and BSE), the observation is quarantined; it never selects an exchange by guess.
 - LTP, volume and metadata in the legacy compatibility path remain keyed by bare `security_id`. The new typed cache is a separate API and is not used by the provider's existing quote reads.
 - The existing manager still resolves and de-duplicates legacy `List[str]` IDs. No current MarketDataManager/provider/quote/order path is wired to the typed API.
 - No Paytm Security Master filename/schema approval or `instrument_type -> scripType` mapping is asserted. Caller-supplied preferences in tests are fixtures only, not vendor authorization.
@@ -671,32 +671,34 @@ Five manager tests verify:
 
 The corrected exact-head CI for code/test head `719ca83e40aaced742b24e6727446f250da21ef4` passed in [run 52729897754](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52729897754): Python **3,439 passed, 1,243 warnings, 358 subtests passed**; Flutter **512 tests passed**; syntax/import integrity, backend endpoint verification and static analysis passed. Both workflow jobs concluded `success`.
 
-**Remaining gates:** no current live caller is enabled. The typed volume cache remains unpopulated: the isolated Equity Quote/Full decoder in §29 is not wired into the binary parser, typed preference resolver, or cache. Index Quote/Full decoding is also pending. Written Paytm confirmation of Security Master schema/filename and the exact `instrument_type -> scripType` mapping remains required before any live MarketDataManager subscription can be authorized.
+**Remaining gates:** no current scanner/provider/order caller is enabled. Equity Quote/Full volume now populates only the typed cache; Index Quote/Full parsing is supported but has no volume field. Written Paytm confirmation of Security Master schema/filename and the exact `instrument_type -> scripType` mapping remains required before any live MarketDataManager subscription can be authorized.
 
-## 29. Isolated Equity Quote/Full binary decoder — 30-Dec-2026
+## 29. Integrated Equity and Index Quote/Full binary decoding — 30-Dec-2026
 
-Code commit `ccf76742730265881790ed59845a20706b15c7d5` adds `market/paytm_quote_packets.py` and `tests/test_paytm_quote_packets.py`. This is a pure helper; it is not imported by the WebSocket parser and has no cache, provider, network, or order side effects.
+The isolated decoder introduced in ccf76742730265881790ed59845a20706b15c7d5 is now integrated into the binary WebSocket parser and typed-cache boundary by commits fa41170a11d311fa4bfa9eb783b71cc9c1a81121, 61538190d53cb98ff5969fee652914d166ffddd3, and 98f742dd407686ae9199df3fa4eb9d0ee796a8c7. Parser documentation was synchronized in bba8eec5730ea7a22d6091d3d08ef0f3e1ae7056.
 
-### Supported packets and decoded fields
+### Supported modes and behavior
 
-- Equity Quote, mode byte 62: exact frame length 67 bytes; common payload begins at byte offset 1.
-- Equity Full, mode byte 63: exact frame length 175 bytes; the SDK's 100-byte depth block precedes the common quote payload, which begins at byte offset 101. Depth levels themselves are intentionally not decoded.
-- Decodes last price, raw trade timestamp, security ID, tradable flag, mode, last traded quantity, average traded price, unsigned 32-bit `volume`, total buy/sell quantity, OHLC, percentage/absolute change, and 52-week high/low.
-- The regression fixture uses volume `4,000,000,000` to confirm values above signed 32-bit range are preserved.
-- Index Quote and Index Full packet modes 65/66 are not implemented by this helper.
+- Equity Quote, mode 62: 67-byte frame; decodes common quote fields and unsigned 32-bit traded volume.
+- Equity Full, mode 63: 175-byte frame; skips the 100-byte depth block and decodes common quote fields and unsigned 32-bit traded volume. Depth levels are not exposed.
+- Index Quote, mode 65: 43-byte frame; decodes price, ID, tradable/mode, OHLC, changes and 52-week high/low. The SDK layout has no volume or timestamp field for this packet.
+- Index Full, mode 66: 39-byte frame; decodes price, ID, tradable/mode, OHLC, changes and update timestamp. The SDK layout has no volume field.
+- The parser stamps verified packet-kind and mode markers only for actual binary frames. JSON/text payloads cannot forge these markers.
+- Typed resolution requires exactly one matching active preference by raw security ID, packet kind and mode. Ambiguous NSE/BSE candidates are quarantined.
+- Equity Quote/Full volume is written only to the matching typed volume cache. Quote/Full packets do not update legacy bare-ID price, volume or metadata caches. Index Quote/Full packets do not invent or populate volume.
+- Existing Equity/Index LTP packet parsing and the legacy List[str] subscription path remain compatible. No provider, scanner or order caller has been enabled.
 
 ### Regression coverage and exact-head CI
 
-Six pytest cases cover both supported packet modes, volume and identity/price extraction, short and oversized frame rejection, non-finite/zero price rejection, and unsupported packet mode rejection.
+The integration adds parser/cache tests for mixed LTP + Quote/Full frames, Equity Quote and Full cache population, large unsigned volume, steady-price cumulative-volume refresh, same-ID Equity/Index namespace separation, exact mode matching, ambiguous NSE/BSE quarantine, JSON marker-forgery rejection, Index Quote/Full decoding, timestamp behavior and index volume absence.
 
-The exact-head CI for `ccf76742730265881790ed59845a20706b15c7d5` completed successfully in [run 52743000848](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52743000848):
-- Python: **3,445 passed, 1,243 warnings, 358 subtests passed**.
+Exact-head CI for bba8eec5730ea7a22d6091d3d08ef0f3e1ae7056 passed in [run 52746777192](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52746777192):
+- Python: **3,462 passed, 1,243 warnings, 358 subtests passed**.
 - Flutter: **512 tests passed**.
-- Python syntax/import integrity, backend endpoint verification, and Flutter static analysis passed; both workflow jobs concluded `success`.
+- Python syntax/import integrity, backend endpoint verification and Flutter static analysis passed. Both workflow jobs concluded `success`.
 
-### Deliberate integration boundary
+### Deliberate boundaries
 
-This helper is currently dormant. `parse_binary_packets()` continues to recognize the existing frame sizes but does not invoke this helper for modes 62/63. Consequently, the decoded `volume` is not yet written to the typed preference cache; the current typed resolver still admits only verified Equity/Index LTP preferences. No typed Quote/Full preference resolution, typed volume-cache update, or Index Quote/Full decoding is claimed. Existing legacy parser/cache semantics, MarketDataManager/provider routing, scanners, and order paths remain unchanged. The next safe integration stage must introduce verified packet-kind handling and explicit typed preference matching before writing any typed observation; ambiguous identities must remain quarantined.
+The decoder and typed cache are still dormant with respect to MarketDataManager/provider/scanner/order call sites. There is no Security Master instrument_type-to-scripType inference. Written Paytm confirmation of the Security Master filename/schema and exact instrument-to-WebSocket preference mapping remains a release gate. Legacy bare-ID cache and provider quote paths have not been migrated.
 
-Pinned SDK implementation used to verify the offsets: https://github.com/paytmmoney/pyPMClient/blob/8f966de0becc55d0feb91fdea4123c6da7d667d7/pmClient/WebSocketClient.py
-
+Pinned SDK source used for packet offsets: https://github.com/paytmmoney/pyPMClient/blob/8f966de0becc55d0feb91fdea4123c6da7d667d7/pmClient/WebSocketClient.py
