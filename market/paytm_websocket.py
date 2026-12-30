@@ -957,7 +957,6 @@ class PaytmLiveBroadcast:
                 "websocket_connected": bool(self._connected),
                 "last_open_timestamp": self.last_open_timestamp,
                 "active_subscription_count": len(self.subscribed_instruments),
-                "typed_active_subscription_count": len(self.typed_subscribed_preferences),
                 "subscription_request_count": self.subscription_request_count,
                 "last_subscription_timestamp": self.last_subscription_timestamp,
                 "frames_received_total": self.frames_received_total,
