@@ -5,6 +5,7 @@ Tests for market/paytm_websocket.py
 """
 
 import json
+import struct
 
 import pytest
 import time
@@ -184,3 +185,88 @@ class TestWebSocketWatchdog:
             ws_client.subscribe_preferences(["13"])
         with pytest.raises(TypeError, match="PaytmWebSocketPreference"):
             ws_client.unsubscribe_preferences([None])
+
+    @staticmethod
+    def _binary_ltp_packet(mode, price, security_id, raw_timestamp=100):
+        return struct.pack(
+            "<BfIIBBff",
+            mode,
+            float(price),
+            int(raw_timestamp),
+            int(security_id),
+            1,
+            0,
+            0.0,
+            0.0,
+        )
+
+    def test_binary_parser_preserves_equity_and_index_packet_kind(self):
+        equity = PaytmLiveBroadcast.parse_binary_packets(
+            self._binary_ltp_packet(61, 100.25, 13)
+        )
+        index = PaytmLiveBroadcast.parse_binary_packets(
+            self._binary_ltp_packet(64, 200.50, 13)
+        )
+
+        assert equity[0]["_paytm_packet_kind"] == "EQUITY"
+        assert index[0]["_paytm_packet_kind"] == "INDEX"
+        assert equity[0]["security_id"] == index[0]["security_id"] == "13"
+
+    def test_typed_ltp_cache_separates_same_id_equity_and_index(self, ws_client):
+        abb = PaytmSecurityIdentity("NSE", "E", "ES", "13")
+        nifty = PaytmSecurityIdentity("NSE", "", "I", "13")
+        equity = PaytmWebSocketPreference(abb, "NSE", "EQUITY")
+        index = PaytmWebSocketPreference(nifty, "NSE", "INDEX")
+        assert ws_client.subscribe_preferences([equity, index]) is True
+
+        stream = (
+            self._binary_ltp_packet(61, 100.25, 13, raw_timestamp=100)
+            + self._binary_ltp_packet(64, 200.50, 13, raw_timestamp=101)
+        )
+        ws_client._on_message(None, stream)
+
+        assert ws_client.get_cached_ltp_for_preference(equity) == 100.25
+        assert ws_client.get_cached_ltp_for_preference(index) == 200.5
+        equity_meta = ws_client.get_cached_tick_metadata_for_preference(equity)
+        index_meta = ws_client.get_cached_tick_metadata_for_preference(index)
+        assert equity_meta["scrip_type"] == "EQUITY"
+        assert index_meta["scrip_type"] == "INDEX"
+        assert equity_meta["identity_key"] != index_meta["identity_key"]
+
+        ws_client.clear_caches()
+        assert ws_client.get_cached_ltp_for_preference(equity) == 0.0
+        assert ws_client.get_cached_ltp_for_preference(index) == 0.0
+        assert ws_client.get_cached_tick_metadata_for_preference(equity) is None
+
+    def test_typed_tick_is_quarantined_when_same_id_packet_kind_is_ambiguous(self, ws_client):
+        nse_equity = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "E", "ES", "13"), "NSE", "EQUITY"
+        )
+        bse_equity = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("BSE", "E", "ES", "13"), "BSE", "EQUITY"
+        )
+        assert ws_client.subscribe_preferences([nse_equity, bse_equity]) is True
+
+        ws_client._on_message(
+            None,
+            self._binary_ltp_packet(61, 100.25, 13),
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(nse_equity) == 0.0
+        assert ws_client.get_cached_ltp_for_preference(bse_equity) == 0.0
+        assert ws_client.typed_tick_quarantine_count == 1
+
+    def test_typed_tick_without_verified_packet_kind_is_quarantined(self, ws_client):
+        equity = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "E", "ES", "13"), "NSE", "EQUITY"
+        )
+        assert ws_client.subscribe_preferences([equity]) is True
+
+        ws_client._on_message(
+            None,
+            '{"data": [{"security_id": "13", "last_price": 100.25}]}',
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(equity) == 0.0
+        assert ws_client.get_cached_tick_metadata_for_preference(equity) is None
+        assert ws_client.typed_tick_quarantine_count == 1

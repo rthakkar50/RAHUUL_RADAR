@@ -75,6 +75,11 @@ class PaytmLiveBroadcast:
         # Separate typed registry: never collapse equal security IDs with
         # different exchange/segment/instrument identities.
         self.typed_subscribed_preferences: Dict[PreferenceKey, PaytmWebSocketPreference] = {}
+        # Separate typed market observations; never collapse equal security IDs.
+        self.typed_tick_cache: Dict[PreferenceKey, float] = {}
+        self.typed_vol_cache: Dict[PreferenceKey, int] = {}
+        self.typed_tick_metadata_cache: Dict[PreferenceKey, Dict[str, Any]] = {}
+        self.typed_tick_quarantine_count: int = 0
 
         # Heartbeat & Reconnect Metrics
         self.last_msg_time: float = 0.0
@@ -207,6 +212,9 @@ class PaytmLiveBroadcast:
             self._should_reconnect = False
             self._connected = False
             self._is_connecting = False
+            self.typed_tick_metadata_cache.clear()
+            self.typed_tick_cache.clear()
+            self.typed_vol_cache.clear()
             self.tick_metadata_cache.clear()
             self.tick_cache.clear()
             self.vol_cache.clear()
@@ -263,6 +271,9 @@ class PaytmLiveBroadcast:
             with self._lock:
                 self._connected = False
                 self._is_connecting = False
+                self.typed_tick_metadata_cache.clear()
+                self.typed_tick_cache.clear()
+                self.typed_vol_cache.clear()
                 self.tick_metadata_cache.clear()
                 self.tick_cache.clear()
                 self.vol_cache.clear()
@@ -547,6 +558,8 @@ class PaytmLiveBroadcast:
                         tick = {
                             "security_id": str(sec_id),
                             "last_price": round(float(ltp), 2),
+                            # Keep the binary packet class for strict typed routing.
+                            "_paytm_packet_kind": "EQUITY" if p_mode == 61 else "INDEX",
                             time_field: int(raw_ts + cls.PAYTM_EPOCH_OFFSET),
                             "tradable": int(tradable),
                             "mode": int(m_val),
@@ -560,6 +573,46 @@ class PaytmLiveBroadcast:
             offset += pkt_len
 
         return ticks
+
+    def _resolve_typed_preference_for_tick(
+        self, item: Dict[str, Any]
+    ) -> Optional[PaytmWebSocketPreference]:
+        """Resolve a tick only when packet kind selects one active typed preference.
+
+        The binary parser adds _paytm_packet_kind only for decoded LTP packet
+        classes. It is not accepted from arbitrary JSON input. Caller holds
+        self._lock. Missing or ambiguous matches fail closed.
+        """
+        security_id = str(item.get("security_id") or "").strip()
+        if not security_id:
+            return None
+
+        candidates = [
+            preference
+            for preference in self.typed_subscribed_preferences.values()
+            if preference.identity.security_id == security_id
+        ]
+        if not candidates:
+            return None
+
+        packet_kind = item.get("_paytm_packet_kind")
+        if not isinstance(packet_kind, str):
+            self.typed_tick_quarantine_count += 1
+            return None
+        packet_kind = packet_kind.strip().upper()
+        if packet_kind not in {"EQUITY", "INDEX"}:
+            self.typed_tick_quarantine_count += 1
+            return None
+
+        matches = [
+            preference
+            for preference in candidates
+            if preference.scrip_type == packet_kind
+        ]
+        if len(matches) != 1:
+            self.typed_tick_quarantine_count += 1
+            return None
+        return matches[0]
 
     def _on_message(self, ws, message):
         self.last_msg_time = time.time()
@@ -626,6 +679,15 @@ class PaytmLiveBroadcast:
                         if not sec_str:
                             continue
 
+                        # Resolve typed identity only from the binary packet kind.
+                        # Text/JSON messages cannot claim this internal marker.
+                        typed_preference = self._resolve_typed_preference_for_tick(item)
+                        typed_key = (
+                            typed_preference.preference_key
+                            if typed_preference is not None
+                            else None
+                        )
+
                         # Extract and validate price (must be positive finite number)
                         ltp = item.get("last_price", item.get("lastPrice", item.get("ltp")))
                         valid_price: Optional[float] = None
@@ -644,6 +706,8 @@ class PaytmLiveBroadcast:
                                 v_int = int(vol)
                                 if v_int >= 0:
                                     self.vol_cache[sec_str] = v_int
+                                    if typed_key is not None:
+                                        self.typed_vol_cache[typed_key] = v_int
                             except (ValueError, TypeError, OverflowError):
                                 pass
 
@@ -653,6 +717,45 @@ class PaytmLiveBroadcast:
 
                         # Extract authentic exchange timestamp (or None)
                         exchange_ts = self._extract_exchange_timestamp(item)
+
+                        # Typed cache ordering is scoped to the full preference key.
+                        # It is deliberately independent of the compatibility ID cache.
+                        if typed_preference is not None and typed_key is not None:
+                            typed_existing = self.typed_tick_metadata_cache.get(typed_key)
+                            typed_drop = False
+                            if typed_existing is not None:
+                                typed_existing_ts = typed_existing.get("exchange_timestamp")
+                                if (
+                                    typed_existing_ts is not None
+                                    and exchange_ts is not None
+                                    and self._is_timestamp_older(exchange_ts, typed_existing_ts)
+                                ):
+                                    typed_drop = True
+                                elif (
+                                    typed_existing_ts is not None
+                                    and exchange_ts is not None
+                                    and exchange_ts == typed_existing_ts
+                                    and valid_price == typed_existing.get("price")
+                                ):
+                                    typed_drop = True
+
+                            if not typed_drop:
+                                typed_meta = {
+                                    "security_id": sec_str,
+                                    "identity_key": typed_preference.identity.identity_key,
+                                    "preference_key": typed_key,
+                                    "exchange_type": typed_preference.exchange_type,
+                                    "scrip_type": typed_preference.scrip_type,
+                                    "price": valid_price,
+                                    "source": "PAYTM_WEBSOCKET_TYPED",
+                                    "exchange_timestamp": exchange_ts,
+                                    "received_at_utc": recv_utc,
+                                    "received_monotonic": recv_mono,
+                                }
+                                if typed_key in self.typed_vol_cache:
+                                    typed_meta["volume"] = self.typed_vol_cache[typed_key]
+                                self.typed_tick_cache[typed_key] = valid_price
+                                self.typed_tick_metadata_cache[typed_key] = typed_meta
 
                         # Out-of-order & duplicate tick detection
                         existing_meta = self.tick_metadata_cache.get(sec_str)
@@ -725,6 +828,9 @@ class PaytmLiveBroadcast:
         with self._lock:
             self._connected = False
             self._is_connecting = False
+            self.typed_tick_metadata_cache.clear()
+            self.typed_tick_cache.clear()
+            self.typed_vol_cache.clear()
             self.tick_metadata_cache.clear()
             self.tick_cache.clear()
             self.vol_cache.clear()
@@ -735,6 +841,9 @@ class PaytmLiveBroadcast:
         with self._lock:
             self._connected = False
             self._is_connecting = False
+            self.typed_tick_metadata_cache.clear()
+            self.typed_tick_cache.clear()
+            self.typed_vol_cache.clear()
             self.tick_metadata_cache.clear()
             self.tick_cache.clear()
             self.vol_cache.clear()
@@ -998,12 +1107,43 @@ class PaytmLiveBroadcast:
                 return None
             return dict(meta)
 
+    def get_cached_ltp_for_preference(
+        self, preference: PaytmWebSocketPreference
+    ) -> float:
+        """Return LTP for an exact typed preference; never fall back to bare ID."""
+        if not isinstance(preference, PaytmWebSocketPreference):
+            raise TypeError("preference must be a PaytmWebSocketPreference")
+        with self._lock:
+            return self.typed_tick_cache.get(preference.preference_key, 0.0)
+
+    def get_cached_vol_for_preference(
+        self, preference: PaytmWebSocketPreference
+    ) -> int:
+        """Return volume for an exact typed preference; never fall back to bare ID."""
+        if not isinstance(preference, PaytmWebSocketPreference):
+            raise TypeError("preference must be a PaytmWebSocketPreference")
+        with self._lock:
+            return self.typed_vol_cache.get(preference.preference_key, 0)
+
+    def get_cached_tick_metadata_for_preference(
+        self, preference: PaytmWebSocketPreference
+    ) -> Optional[Dict[str, Any]]:
+        """Return a defensive copy of typed tick metadata for an exact preference."""
+        if not isinstance(preference, PaytmWebSocketPreference):
+            raise TypeError("preference must be a PaytmWebSocketPreference")
+        with self._lock:
+            meta = self.typed_tick_metadata_cache.get(preference.preference_key)
+            return dict(meta) if meta is not None else None
+
     def clear_caches(self):
         """
         Safely invalidates WebSocket tick, volume, and tick metadata caches.
         Guarantees thread-safe purging of all pre-disconnect market observations.
         """
         with self._lock:
+            self.typed_tick_metadata_cache.clear()
+            self.typed_tick_cache.clear()
+            self.typed_vol_cache.clear()
             self.tick_metadata_cache.clear()
             self.tick_cache.clear()
             self.vol_cache.clear()
