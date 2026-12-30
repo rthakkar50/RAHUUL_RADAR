@@ -80,7 +80,7 @@ class PaytmSecurityIdentity:
 
 @dataclass(frozen=True, slots=True)
 class PaytmWebSocketPreference:
-    """Explicit local identity plus an approved Paytm WebSocket preference.
+    """Explicit local identity plus an SDK-format WebSocket preference.
 
     The caller must provide ``exchange_type`` and ``scrip_type`` after a
     reviewed provider mapping. This class intentionally has no
