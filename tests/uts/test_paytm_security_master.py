@@ -376,7 +376,7 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
             parse_paytm_security_master_csv(make_csv([index_row]))
 
 
-    def test_unique_symbol_resolver_rejects_missing_and_ambiguous_matches(self):
+    def test_unique_symbol_resolver_rejects_missing_contract_scope(self):
         first = base_row(
             security_id="59869",
             symbol="NIFTY-Jan2027-24400-CE",
@@ -399,19 +399,92 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
         )
         catalogue = parse_paytm_security_master_csv(make_csv([first, second]))
 
-        with self.assertRaisesRegex(PaytmSecurityMasterResolutionError, "ambiguous"):
+        with self.assertRaisesRegex(PaytmSecurityMasterResolutionError, "instrument_type is required"):
+            catalogue.resolve_unique_by_symbol(
+                "NIFTY-Jan2027-24400-CE",
+                exchange="NSE",
+                segment="D",
+                instrument_type="",
+            )
+        with self.assertRaisesRegex(PaytmSecurityMasterResolutionError, "requires an exact expiry_date"):
             catalogue.resolve_unique_by_symbol(
                 "NIFTY-Jan2027-24400-CE",
                 exchange="NSE",
                 segment="D",
                 instrument_type="OPTIDX",
             )
+        with self.assertRaisesRegex(PaytmSecurityMasterResolutionError, "requires an exact strike_price"):
+            catalogue.resolve_unique_by_symbol(
+                "NIFTY-Jan2027-24400-CE",
+                exchange="NSE",
+                segment="D",
+                instrument_type="OPTIDX",
+                expiry_date="2027-01-05 14:00:00",
+            )
         with self.assertRaisesRegex(PaytmSecurityMasterResolutionError, "did not resolve"):
             catalogue.resolve_unique_by_symbol(
                 "UNKNOWN",
                 exchange="NSE",
                 segment="D",
+                instrument_type="OPTIDX",
+                expiry_date="2027-01-05 14:00:00",
+                strike_price="24400.0",
             )
+
+    def test_unique_symbol_resolver_keeps_same_expiry_strike_candidates_ambiguous(self):
+        first = base_row(
+            security_id="59869",
+            symbol="NIFTY-CONTRACT",
+            name="NIFTY CALL CANDIDATE",
+            instrument_type="OPTIDX",
+            segment="D",
+            expiry_date="2027-01-25 14:00:00",
+            strike_price="24400.0",
+            lot_size="65",
+        )
+        second = base_row(
+            security_id="43957",
+            symbol="NIFTY-CONTRACT",
+            name="NIFTY PUT CANDIDATE",
+            instrument_type="OPTIDX",
+            segment="D",
+            expiry_date="2027-01-25 14:00:00",
+            strike_price="24400.0",
+            lot_size="65",
+        )
+        catalogue = parse_paytm_security_master_csv(make_csv([first, second]))
+
+        with self.assertRaisesRegex(PaytmSecurityMasterResolutionError, "ambiguous"):
+            catalogue.resolve_unique_by_symbol(
+                "NIFTY-CONTRACT",
+                exchange="NSE",
+                segment="D",
+                instrument_type="OPTIDX",
+                expiry_date="2027-01-25 14:00:00",
+                strike_price="24400.0",
+            )
+
+    def test_unique_symbol_resolver_requires_expiry_for_futures(self):
+        future = base_row(
+            security_id="50001",
+            symbol="NIFTY-FUT",
+            name="NIFTY FUTURE",
+            instrument_type="FUTIDX",
+            segment="D",
+            expiry_date="2027-01-28 14:00:00",
+            strike_price="",
+            lot_size="65",
+        )
+        catalogue = parse_paytm_security_master_csv(make_csv([future]))
+
+        with self.assertRaisesRegex(PaytmSecurityMasterResolutionError, "requires an exact expiry_date"):
+            catalogue.resolve_unique_by_symbol(
+                "NIFTY-FUT",
+                exchange="NSE",
+                segment="D",
+                instrument_type="FUTIDX",
+            )
+
 
     def test_unique_symbol_resolver_returns_only_exactly_filtered_contract(self):
         first = base_row(
