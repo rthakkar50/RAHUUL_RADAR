@@ -303,6 +303,8 @@ def verify_paytm_security_master_capture(
     expected_path = "/data/v1/scrips/" + quote(file_name, safe="._-")
     if receipt.source_url != expected_url:
         raise ValueError("Unexpected Paytm source URL")
+    if not isinstance(receipt.final_url, str) or not receipt.final_url.strip():
+        raise ValueError("Paytm final URL must be a non-empty string")
     source_final = urlparse(receipt.final_url)
     if (
         source_final.scheme != "https"
@@ -317,6 +319,11 @@ def verify_paytm_security_master_capture(
         raise ValueError("Unexpected Paytm final URL")
     if not isinstance(receipt.redirect_chain, tuple) or len(receipt.redirect_chain) > MAX_REDIRECTS:
         raise ValueError("Invalid Paytm redirect chain")
+    if any(
+        not isinstance(redirect_url, str) or not redirect_url.strip()
+        for redirect_url in receipt.redirect_chain
+    ):
+        raise ValueError("Invalid Paytm redirect URL in receipt")
     if receipt.redirect_chain and receipt.final_url != receipt.redirect_chain[-1]:
         raise ValueError("Paytm final URL does not match redirect chain")
     if not receipt.redirect_chain and receipt.final_url != receipt.source_url:
