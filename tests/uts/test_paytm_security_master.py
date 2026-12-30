@@ -485,6 +485,45 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
                 instrument_type="FUTIDX",
             )
 
+    def test_index_reference_cannot_be_resolved_as_an_executable_contract(self):
+        index_row = base_row(
+            security_id="13",
+            symbol="",
+            name="NIFTY",
+            series="",
+            tick_size="",
+            lot_size="",
+            instrument_type="I",
+            segment="",
+        )
+        catalogue = parse_paytm_security_master_csv(make_csv([index_row]))
+
+        with self.assertRaisesRegex(PaytmSecurityMasterResolutionError, "index-reference rows are not contract"):
+            catalogue.resolve_unique_by_symbol(
+                "NIFTY",
+                exchange="NSE",
+                segment="",
+                instrument_type="I",
+            )
+
+    def test_equity_resolution_remains_available_with_explicit_type(self):
+        equity = base_row(
+            security_id="00123",
+            symbol="RELIANCE",
+            instrument_type="ES",
+            segment="E",
+            exchange="NSE",
+        )
+        catalogue = parse_paytm_security_master_csv(make_csv([equity]))
+
+        resolved = catalogue.resolve_unique_by_symbol(
+            "RELIANCE",
+            exchange="NSE",
+            segment="E",
+            instrument_type="ES",
+        )
+        self.assertEqual(resolved.security_id, "00123")
+
 
     def test_unique_symbol_resolver_returns_only_exactly_filtered_contract(self):
         first = base_row(
