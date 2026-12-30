@@ -360,6 +360,8 @@ def verify_paytm_security_master_capture(
     digest = sha256(payload).hexdigest()
     if not isinstance(receipt.payload_sha256, str) or not compare_digest(receipt.payload_sha256, digest):
         raise ValueError("Paytm payload SHA-256 mismatch")
+    if type(receipt.csv_row_count) is not int or receipt.csv_row_count <= 0:
+        raise ValueError("Paytm CSV row count must be a positive integer")
     headers, row_count = inspect_paytm_csv(payload)
     if headers != receipt.csv_headers or row_count != receipt.csv_row_count:
         raise ValueError("Paytm CSV structure does not match the receipt")
