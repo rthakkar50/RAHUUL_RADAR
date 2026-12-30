@@ -639,7 +639,7 @@ The current typed packet/cache code head `a0fb89d4141f4bdd05d375f6fe83563e93e587
 
 ### Deliberate limits — not production-ready
 
-- The current binary typed resolver handles only explicit Equity/Index LTP packet classes. No Quote/Full packet or typed binary volume decoder exists yet.
+- The current binary typed resolver handles only explicit Equity/Index LTP packet classes. An isolated Equity Quote/Full common-field and volume decoder is documented in §29, but those packet classes are not integrated into `parse_binary_packets()` or the typed cache.
 - Typed packet association has no exchange field in the decoded binary tick. If multiple active preferences remain possible after ID + packet kind + LTP-mode filtering, the observation is quarantined; it never selects an exchange by guess.
 - LTP, volume and metadata in the legacy compatibility path remain keyed by bare `security_id`. The new typed cache is a separate API and is not used by the provider's existing quote reads.
 - The existing manager still resolves and de-duplicates legacy `List[str]` IDs. No current MarketDataManager/provider/quote/order path is wired to the typed API.
@@ -671,4 +671,32 @@ Five manager tests verify:
 
 The corrected exact-head CI for code/test head `719ca83e40aaced742b24e6727446f250da21ef4` passed in [run 52729897754](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52729897754): Python **3,439 passed, 1,243 warnings, 358 subtests passed**; Flutter **512 tests passed**; syntax/import integrity, backend endpoint verification and static analysis passed. Both workflow jobs concluded `success`.
 
-**Remaining gates:** no current live caller is enabled. The typed volume cache remains unpopulated by the current LTP-only binary decoder; Quote/Full volume decoding is pending. Written Paytm confirmation of Security Master schema/filename and the exact `instrument_type -> scripType` mapping remains required before any live MarketDataManager subscription can be authorized.
+**Remaining gates:** no current live caller is enabled. The typed volume cache remains unpopulated: the isolated Equity Quote/Full decoder in §29 is not wired into the binary parser, typed preference resolver, or cache. Index Quote/Full decoding is also pending. Written Paytm confirmation of Security Master schema/filename and the exact `instrument_type -> scripType` mapping remains required before any live MarketDataManager subscription can be authorized.
+
+## 29. Isolated Equity Quote/Full binary decoder — 30-Dec-2026
+
+Code commit `ccf76742730265881790ed59845a20706b15c7d5` adds `market/paytm_quote_packets.py` and `tests/test_paytm_quote_packets.py`. This is a pure helper; it is not imported by the WebSocket parser and has no cache, provider, network, or order side effects.
+
+### Supported packets and decoded fields
+
+- Equity Quote, mode byte 62: exact frame length 67 bytes; common payload begins at byte offset 1.
+- Equity Full, mode byte 63: exact frame length 175 bytes; the SDK's 100-byte depth block precedes the common quote payload, which begins at byte offset 101. Depth levels themselves are intentionally not decoded.
+- Decodes last price, raw trade timestamp, security ID, tradable flag, mode, last traded quantity, average traded price, unsigned 32-bit `volume`, total buy/sell quantity, OHLC, percentage/absolute change, and 52-week high/low.
+- The regression fixture uses volume `4,000,000,000` to confirm values above signed 32-bit range are preserved.
+- Index Quote and Index Full packet modes 65/66 are not implemented by this helper.
+
+### Regression coverage and exact-head CI
+
+Six pytest cases cover both supported packet modes, volume and identity/price extraction, short and oversized frame rejection, non-finite/zero price rejection, and unsupported packet mode rejection.
+
+The exact-head CI for `ccf76742730265881790ed59845a20706b15c7d5` completed successfully in [run 52743000848](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52743000848):
+- Python: **3,445 passed, 1,243 warnings, 358 subtests passed**.
+- Flutter: **512 tests passed**.
+- Python syntax/import integrity, backend endpoint verification, and Flutter static analysis passed; both workflow jobs concluded `success`.
+
+### Deliberate integration boundary
+
+This helper is currently dormant. `parse_binary_packets()` continues to recognize the existing frame sizes but does not invoke this helper for modes 62/63. Consequently, the decoded `volume` is not yet written to the typed preference cache; the current typed resolver still admits only verified Equity/Index LTP preferences. No typed Quote/Full preference resolution, typed volume-cache update, or Index Quote/Full decoding is claimed. Existing legacy parser/cache semantics, MarketDataManager/provider routing, scanners, and order paths remain unchanged. The next safe integration stage must introduce verified packet-kind handling and explicit typed preference matching before writing any typed observation; ambiguous identities must remain quarantined.
+
+Pinned SDK implementation used to verify the offsets: https://github.com/paytmmoney/pyPMClient/blob/8f966de0becc55d0feb91fdea4123c6da7d667d7/pmClient/WebSocketClient.py
+
