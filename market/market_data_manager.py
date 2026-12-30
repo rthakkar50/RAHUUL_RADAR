@@ -9,6 +9,7 @@ from datetime import datetime
 from market.data_provider import MarketDataProvider, OHLCV, MarketStatus
 from market.yahoo_provider import YahooFinanceProvider
 from market.paytm_provider import PaytmMoneyProvider, ProvenanceOHLCVList, _canonical_symbol_key
+from market.paytm_identity import PaytmWebSocketPreference
 from market.provider_health_manager import ProviderHealthManager
 
 logger = logging.getLogger(__name__)
@@ -504,6 +505,185 @@ class MarketDataManager(MarketDataProvider):
                 seen.add(sec_id)
                 resolved.append(sec_id)
         return resolved
+
+    @staticmethod
+    def _resolve_paytm_candidate_identity(
+        catalogue: Any,
+        *,
+        exchange: str,
+        segment: Optional[str],
+        instrument_type: str,
+        symbol: Optional[str] = None,
+        index_name: Optional[str] = None,
+        expiry_date: Optional[str] = None,
+        strike_price: Optional[str] = None,
+        series: Optional[str] = None,
+    ):
+        """Resolve one exact Security Master candidate into a typed identity.
+
+        This additive helper is deliberately dormant: no current subscribe,
+        quote, cache, provider, or order path calls it. It accepts only the
+        strict parsed catalogue and never falls back to numeric IDs, raw
+        symbols, Dhan mappings, or first/nearest candidates.
+
+        Index-reference rows (instrument_type="I") are resolved by exact name;
+        contract rows are resolved by the full symbol/exchange/segment/type
+        scope, including exact derivative expiry/strike requirements. The
+        returned identity is a market-data candidate descriptor only; it does
+        not prove vendor approval, WebSocket scripType mapping, or order
+        eligibility.
+        """
+        from market.paytm_identity import PaytmSecurityIdentity
+        from strategy.uts.paytm_security_master import (
+            PAYTM_INDEX_INSTRUMENT_TYPE,
+            PaytmSecurityMasterCatalogue,
+            PaytmSecurityMasterResolutionError,
+        )
+
+        if not isinstance(catalogue, PaytmSecurityMasterCatalogue):
+            raise TypeError("catalogue must be a PaytmSecurityMasterCatalogue")
+
+        resolved_exchange = str(exchange or "").strip().upper()
+        resolved_type = str(instrument_type or "").strip().upper()
+        if not resolved_exchange:
+            raise PaytmSecurityMasterResolutionError(
+                "Paytm exchange is required for candidate identity resolution"
+            )
+        if not resolved_type:
+            raise PaytmSecurityMasterResolutionError(
+                "Paytm instrument_type is required for candidate identity resolution"
+            )
+
+        if resolved_type == PAYTM_INDEX_INSTRUMENT_TYPE:
+            if segment not in (None, ""):
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm index-reference candidate must have a blank segment"
+                )
+            if symbol is not None:
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm index-reference candidate must be resolved by index_name, not symbol"
+                )
+            if not isinstance(index_name, str) or not index_name.strip():
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm index-reference candidate requires an exact index_name"
+                )
+            matches = catalogue.find_index_by_name(
+                index_name.strip(), exchange=resolved_exchange
+            )
+            if not matches:
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm index name did not resolve in the requested exchange"
+                )
+            if len(matches) != 1:
+                raise PaytmSecurityMasterResolutionError(
+                    f"Paytm index name is ambiguous ({len(matches)} candidates)"
+                )
+            record = matches[0]
+        else:
+            if not isinstance(segment, str) or not segment.strip():
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm contract candidate requires an exact segment"
+                )
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise PaytmSecurityMasterResolutionError(
+                    "Paytm contract candidate requires an exact symbol"
+                )
+            if index_name is not None:
+                raise PaytmSecurityMasterResolutionError(
+                    "index_name is valid only for Paytm index-reference candidates"
+                )
+            record = catalogue.resolve_unique_by_symbol(
+                symbol.strip(),
+                exchange=resolved_exchange,
+                segment=segment.strip(),
+                instrument_type=resolved_type,
+                expiry_date=expiry_date,
+                strike_price=strike_price,
+                series=series,
+            )
+
+        return PaytmSecurityIdentity(
+            exchange=record.exchange,
+            segment=record.segment,
+            instrument_type=record.instrument_type,
+            security_id=record.security_id,
+        )
+
+    @staticmethod
+    def _validate_paytm_websocket_preferences(
+        preferences: List[PaytmWebSocketPreference],
+    ) -> List[PaytmWebSocketPreference]:
+        """Validate and snapshot explicit typed descriptors without resolving symbols."""
+        if preferences is None:
+            raise TypeError("preferences must contain PaytmWebSocketPreference values")
+        try:
+            requested = list(preferences)
+        except TypeError as exc:
+            raise TypeError("preferences must be an iterable of PaytmWebSocketPreference values") from exc
+        if any(not isinstance(item, PaytmWebSocketPreference) for item in requested):
+            raise TypeError("every preference must be a PaytmWebSocketPreference")
+        return requested
+
+    def _get_paytm_typed_ws_cache(self):
+        """Return only the explicit Paytm typed WebSocket boundary; never legacy fallback."""
+        if getattr(self, "market_provider", None) == "angel" or self.paytm is None:
+            return None
+        return getattr(self.paytm, "ws_cache", None)
+
+    def subscribe_paytm_preferences(
+        self, preferences: List[PaytmWebSocketPreference]
+    ) -> bool:
+        """Pass explicit typed descriptors through to Paytm without ID conversion."""
+        requested = self._validate_paytm_websocket_preferences(preferences)
+        ws_cache = self._get_paytm_typed_ws_cache()
+        subscribe_typed = getattr(ws_cache, "subscribe_preferences", None)
+        if not callable(subscribe_typed):
+            return False
+        return bool(subscribe_typed(requested))
+
+    def unsubscribe_paytm_preferences(
+        self, preferences: List[PaytmWebSocketPreference]
+    ) -> bool:
+        """Unsubscribe only the exact typed Paytm preference descriptors supplied."""
+        requested = self._validate_paytm_websocket_preferences(preferences)
+        ws_cache = self._get_paytm_typed_ws_cache()
+        unsubscribe_typed = getattr(ws_cache, "unsubscribe_preferences", None)
+        if not callable(unsubscribe_typed):
+            return False
+        return bool(unsubscribe_typed(requested))
+
+    def get_paytm_ltp_for_preference(
+        self, preference: PaytmWebSocketPreference
+    ) -> float:
+        """Read typed LTP by exact preference; never fall back to a bare security ID."""
+        requested = self._validate_paytm_websocket_preferences([preference])[0:1]
+        if not requested:
+            return 0.0
+        ws_cache = self._get_paytm_typed_ws_cache()
+        getter = getattr(ws_cache, "get_cached_ltp_for_preference", None)
+        return getter(requested[0]) if callable(getter) else 0.0
+
+    def get_paytm_volume_for_preference(
+        self, preference: PaytmWebSocketPreference
+    ) -> int:
+        """Read typed volume by exact preference; never fall back to a bare security ID."""
+        requested = self._validate_paytm_websocket_preferences([preference])[0:1]
+        if not requested:
+            return 0
+        ws_cache = self._get_paytm_typed_ws_cache()
+        getter = getattr(ws_cache, "get_cached_vol_for_preference", None)
+        return getter(requested[0]) if callable(getter) else 0
+
+    def get_paytm_tick_metadata_for_preference(
+        self, preference: PaytmWebSocketPreference
+    ) -> Optional[Dict[str, Any]]:
+        """Read typed observation metadata by exact preference; no bare-ID fallback."""
+        requested = self._validate_paytm_websocket_preferences([preference])[0:1]
+        if not requested:
+            return None
+        ws_cache = self._get_paytm_typed_ws_cache()
+        getter = getattr(ws_cache, "get_cached_tick_metadata_for_preference", None)
+        return getter(requested[0]) if callable(getter) else None
 
     def subscribe(self, symbols: List[str]) -> bool:
         non_bse = [s for s in symbols if not str(s or "").strip().upper().endswith(".BO")]

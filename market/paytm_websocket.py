@@ -21,6 +21,12 @@ import threading
 import time
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Any
+
+from market.paytm_identity import PaytmWebSocketPreference, PreferenceKey
+from market.paytm_quote_packets import (
+    decode_equity_quote_packet,
+    decode_index_quote_full_packet,
+)
 try:
     import websocket
 except ImportError:
@@ -70,6 +76,14 @@ class PaytmLiveBroadcast:
         self.tick_metadata_cache: Dict[str, Dict[str, Any]] = {}
         self.callbacks: List[Callable[[Dict[str, Any]], None]] = []
         self.subscribed_instruments: set = set()
+        # Separate typed registry: never collapse equal security IDs with
+        # different exchange/segment/instrument identities.
+        self.typed_subscribed_preferences: Dict[PreferenceKey, PaytmWebSocketPreference] = {}
+        # Separate typed market observations; never collapse equal security IDs.
+        self.typed_tick_cache: Dict[PreferenceKey, float] = {}
+        self.typed_vol_cache: Dict[PreferenceKey, int] = {}
+        self.typed_tick_metadata_cache: Dict[PreferenceKey, Dict[str, Any]] = {}
+        self.typed_tick_quarantine_count: int = 0
 
         # Heartbeat & Reconnect Metrics
         self.last_msg_time: float = 0.0
@@ -202,6 +216,9 @@ class PaytmLiveBroadcast:
             self._should_reconnect = False
             self._connected = False
             self._is_connecting = False
+            self.typed_tick_metadata_cache.clear()
+            self.typed_tick_cache.clear()
+            self.typed_vol_cache.clear()
             self.tick_metadata_cache.clear()
             self.tick_cache.clear()
             self.vol_cache.clear()
@@ -258,6 +275,9 @@ class PaytmLiveBroadcast:
             with self._lock:
                 self._connected = False
                 self._is_connecting = False
+                self.typed_tick_metadata_cache.clear()
+                self.typed_tick_cache.clear()
+                self.typed_vol_cache.clear()
                 self.tick_metadata_cache.clear()
                 self.tick_cache.clear()
                 self.vol_cache.clear()
@@ -362,9 +382,16 @@ class PaytmLiveBroadcast:
         # Task 5: Restore subscriptions automatically
         with self._lock:
             subs = list(self.subscribed_instruments)
+            typed_subs = list(self.typed_subscribed_preferences.values())
         if subs:
             logger.info(f"🔄 Automatically restoring subscriptions for {len(subs)} instruments: {subs[:10]}...")
             self._send_subscription(subs, "SUBSCRIBE")
+        if typed_subs:
+            logger.info(
+                "🔄 Automatically restoring %s typed Paytm preference identities.",
+                len(typed_subs),
+            )
+            self._send_typed_subscription(typed_subs, "ADD")
 
     def _on_pong(self, ws, message):
         now = time.time()
@@ -498,9 +525,10 @@ class PaytmLiveBroadcast:
     def parse_binary_packets(cls, raw_data: Any) -> List[Dict[str, Any]]:
         """
         Parses official Paytm Money binary WebSocket broadcast frames.
-        Decodes Equity LTP (mode 61) and Index LTP (mode 64) packets (23 bytes each).
-        Safely skips recognized Quote/Full packets (modes 62, 63, 65, 66) to preserve frame alignment.
-        Returns a list of decoded normalized tick dictionaries.
+        Decodes LTP modes 61/64, Equity Quote/Full modes 62/63, and
+        Index Quote/Full modes 65/66. Quote/Full observations are marked
+        typed-only and must not update the legacy bare-ID cache.
+        Returns only validated, complete packet observations.
         """
         if not raw_data:
             return []
@@ -535,6 +563,8 @@ class PaytmLiveBroadcast:
                         tick = {
                             "security_id": str(sec_id),
                             "last_price": round(float(ltp), 2),
+                            # Keep the binary packet class for strict typed routing.
+                            "_paytm_packet_kind": "EQUITY" if p_mode == 61 else "INDEX",
                             time_field: int(raw_ts + cls.PAYTM_EPOCH_OFFSET),
                             "tradable": int(tradable),
                             "mode": int(m_val),
@@ -545,9 +575,91 @@ class PaytmLiveBroadcast:
                 except Exception as unpack_err:
                     logger.debug(f"Failed unpacking binary LTP packet at offset {offset}: {unpack_err}")
 
+            elif mode_byte in (62, 63):
+                try:
+                    tick = decode_equity_quote_packet(buf[offset : offset + pkt_len])
+                    raw_trade_time = tick.pop("raw_trade_time", None)
+                    if raw_trade_time is not None:
+                        tick["last_trade_time"] = int(raw_trade_time + cls.PAYTM_EPOCH_OFFSET)
+                    tick["_paytm_packet_kind"] = "EQUITY"
+                    tick["_paytm_mode_type"] = "QUOTE" if mode_byte == 62 else "FULL"
+                    # These frames are consumed only by the typed cache path;
+                    # do not change legacy bare-security-ID cache semantics.
+                    tick["_paytm_typed_only"] = True
+                    ticks.append(tick)
+                except Exception as unpack_err:
+                    logger.debug(f"Failed unpacking binary Equity Quote/Full packet at offset {offset}: {unpack_err}")
+
+            elif mode_byte in (65, 66):
+                try:
+                    tick = decode_index_quote_full_packet(buf[offset : offset + pkt_len])
+                    raw_update_time = tick.pop("raw_update_time", None)
+                    if raw_update_time is not None:
+                        tick["last_update_time"] = int(raw_update_time + cls.PAYTM_EPOCH_OFFSET)
+                    tick["_paytm_packet_kind"] = "INDEX"
+                    tick["_paytm_mode_type"] = "QUOTE" if mode_byte == 65 else "FULL"
+                    tick["_paytm_typed_only"] = True
+                    ticks.append(tick)
+                except Exception as unpack_err:
+                    logger.debug(f"Failed unpacking binary Index Quote/Full packet at offset {offset}: {unpack_err}")
+
             offset += pkt_len
 
         return ticks
+
+    def _resolve_typed_preference_for_tick(
+        self, item: Dict[str, Any], *, packet_kind_verified: bool = False
+    ) -> Optional[PaytmWebSocketPreference]:
+        """Resolve a tick only when packet kind selects one active typed preference.
+
+        The binary parser adds packet-kind and mode markers only for decoded
+        binary classes. They are not accepted from arbitrary JSON input. Caller
+        holds self._lock. Missing or ambiguous matches fail closed.
+        """
+        security_id = str(item.get("security_id") or "").strip()
+        if not security_id:
+            return None
+
+        candidates = [
+            preference
+            for preference in self.typed_subscribed_preferences.values()
+            if preference.identity.security_id == security_id
+        ]
+        if not candidates:
+            return None
+
+        if not packet_kind_verified:
+            self.typed_tick_quarantine_count += 1
+            return None
+
+        packet_kind = item.get("_paytm_packet_kind")
+        if not isinstance(packet_kind, str):
+            self.typed_tick_quarantine_count += 1
+            return None
+        packet_kind = packet_kind.strip().upper()
+        if packet_kind not in {"EQUITY", "INDEX"}:
+            self.typed_tick_quarantine_count += 1
+            return None
+
+        mode_type = item.get("_paytm_mode_type", "LTP")
+        if not isinstance(mode_type, str):
+            self.typed_tick_quarantine_count += 1
+            return None
+        mode_type = mode_type.strip().upper()
+        if mode_type not in {"LTP", "QUOTE", "FULL"}:
+            self.typed_tick_quarantine_count += 1
+            return None
+
+        matches = [
+            preference
+            for preference in candidates
+            if preference.scrip_type == packet_kind
+            and preference.mode_type == mode_type
+        ]
+        if len(matches) != 1:
+            self.typed_tick_quarantine_count += 1
+            return None
+        return matches[0]
 
     def _on_message(self, ws, message):
         self.last_msg_time = time.time()
@@ -556,6 +668,7 @@ class PaytmLiveBroadcast:
         try:
             data: Optional[Dict[str, Any]] = None
             items: List[Dict[str, Any]] = []
+            packet_kind_verified = False
 
             # 1. Text message
             if isinstance(message, str):
@@ -595,6 +708,7 @@ class PaytmLiveBroadcast:
                         return
                     items = decoded_ticks
                     data = {"data": decoded_ticks}
+                    packet_kind_verified = True
 
             if not data or not isinstance(data, dict):
                 return
@@ -614,6 +728,17 @@ class PaytmLiveBroadcast:
                         if not sec_str:
                             continue
 
+                        # Resolve typed identity only from the binary packet kind.
+                        # Text/JSON messages cannot claim this internal marker.
+                        typed_preference = self._resolve_typed_preference_for_tick(
+                            item, packet_kind_verified=packet_kind_verified
+                        )
+                        typed_key = (
+                            typed_preference.preference_key
+                            if typed_preference is not None
+                            else None
+                        )
+
                         # Extract and validate price (must be positive finite number)
                         ltp = item.get("last_price", item.get("lastPrice", item.get("ltp")))
                         valid_price: Optional[float] = None
@@ -625,13 +750,18 @@ class PaytmLiveBroadcast:
                             except (ValueError, TypeError, OverflowError):
                                 valid_price = None
 
-                        # Extract and validate volume
+                        # Equity Quote/Full observations are typed-only: keep
+                        # their volume out of the legacy bare-ID compatibility cache.
+                        typed_only = item.get("_paytm_typed_only") is True and packet_kind_verified
+                        parsed_volume: Optional[int] = None
                         vol = item.get("volume", item.get("traded_volume"))
                         if vol is not None and not isinstance(vol, bool):
                             try:
                                 v_int = int(vol)
                                 if v_int >= 0:
-                                    self.vol_cache[sec_str] = v_int
+                                    parsed_volume = v_int
+                                    if not typed_only:
+                                        self.vol_cache[sec_str] = v_int
                             except (ValueError, TypeError, OverflowError):
                                 pass
 
@@ -641,6 +771,60 @@ class PaytmLiveBroadcast:
 
                         # Extract authentic exchange timestamp (or None)
                         exchange_ts = self._extract_exchange_timestamp(item)
+
+                        # Typed cache ordering is scoped to the full preference key.
+                        # It is deliberately independent of the compatibility ID cache.
+                        if typed_preference is not None and typed_key is not None:
+                            typed_existing = self.typed_tick_metadata_cache.get(typed_key)
+                            typed_drop = False
+                            if typed_existing is not None:
+                                typed_existing_ts = typed_existing.get("exchange_timestamp")
+                                if (
+                                    typed_existing_ts is not None
+                                    and exchange_ts is not None
+                                    and self._is_timestamp_older(exchange_ts, typed_existing_ts)
+                                ):
+                                    typed_drop = True
+                                elif (
+                                    typed_existing_ts is not None
+                                    and exchange_ts is not None
+                                    and exchange_ts == typed_existing_ts
+                                    and valid_price == typed_existing.get("price")
+                                ):
+                                    # Quote/Full carries cumulative volume. A volume
+                                    # change is meaningful even when price/time are flat.
+                                    previous_volume = typed_existing.get("volume")
+                                    if (
+                                        typed_preference.mode_type == "LTP"
+                                        or parsed_volume is None
+                                        or parsed_volume == previous_volume
+                                    ):
+                                        typed_drop = True
+
+                            if not typed_drop:
+                                if parsed_volume is not None:
+                                    self.typed_vol_cache[typed_key] = parsed_volume
+                                typed_meta = {
+                                    "security_id": sec_str,
+                                    "identity_key": typed_preference.identity.identity_key,
+                                    "preference_key": typed_key,
+                                    "exchange_type": typed_preference.exchange_type,
+                                    "scrip_type": typed_preference.scrip_type,
+                                    "price": valid_price,
+                                    "source": "PAYTM_WEBSOCKET_TYPED",
+                                    "exchange_timestamp": exchange_ts,
+                                    "received_at_utc": recv_utc,
+                                    "received_monotonic": recv_mono,
+                                }
+                                if typed_key in self.typed_vol_cache:
+                                    typed_meta["volume"] = self.typed_vol_cache[typed_key]
+                                self.typed_tick_cache[typed_key] = valid_price
+                                self.typed_tick_metadata_cache[typed_key] = typed_meta
+
+                        # Dormant typed-only Quote/Full packets must not alter
+                        # legacy bare-ID LTP/volume/metadata caches.
+                        if typed_only:
+                            continue
 
                         # Out-of-order & duplicate tick detection
                         existing_meta = self.tick_metadata_cache.get(sec_str)
@@ -713,6 +897,9 @@ class PaytmLiveBroadcast:
         with self._lock:
             self._connected = False
             self._is_connecting = False
+            self.typed_tick_metadata_cache.clear()
+            self.typed_tick_cache.clear()
+            self.typed_vol_cache.clear()
             self.tick_metadata_cache.clear()
             self.tick_cache.clear()
             self.vol_cache.clear()
@@ -723,6 +910,9 @@ class PaytmLiveBroadcast:
         with self._lock:
             self._connected = False
             self._is_connecting = False
+            self.typed_tick_metadata_cache.clear()
+            self.typed_tick_cache.clear()
+            self.typed_vol_cache.clear()
             self.tick_metadata_cache.clear()
             self.tick_cache.clear()
             self.vol_cache.clear()
@@ -765,6 +955,106 @@ class PaytmLiveBroadcast:
             "exchangeType": "NSE",
             "scripId": clean,
         }
+
+    def subscribe_preferences(
+        self, preferences: List[PaytmWebSocketPreference]
+    ) -> bool:
+        """Register explicit typed preferences without using ID-only routing.
+
+        Each preference must already contain a caller-verified exchange and
+        WebSocket scripType. This method performs no Security Master mapping.
+        Descriptors are retained while disconnected and replayed on reconnect.
+        The legacy ID-only caches are not populated or consulted by this API.
+        """
+        if preferences is None:
+            raise TypeError("preferences must be a list of PaytmWebSocketPreference values")
+        try:
+            requested = list(preferences)
+        except TypeError as exc:
+            raise TypeError("preferences must be iterable") from exc
+        if any(not isinstance(item, PaytmWebSocketPreference) for item in requested):
+            raise TypeError("every preference must be a PaytmWebSocketPreference")
+
+        unique: Dict[PreferenceKey, PaytmWebSocketPreference] = {}
+        for preference in requested:
+            unique.setdefault(preference.preference_key, preference)
+
+        with self._lock:
+            new_preferences = [
+                preference
+                for key, preference in unique.items()
+                if key not in self.typed_subscribed_preferences
+            ]
+            self.typed_subscribed_preferences.update(
+                (preference.preference_key, preference)
+                for preference in new_preferences
+            )
+            connected = self._connected
+
+        if connected and new_preferences:
+            return self._send_typed_subscription(new_preferences, "ADD")
+        return True
+
+    def unsubscribe_preferences(
+        self, preferences: List[PaytmWebSocketPreference]
+    ) -> bool:
+        """Remove only the exact typed preference identities supplied."""
+        if preferences is None:
+            raise TypeError("preferences must be a list of PaytmWebSocketPreference values")
+        try:
+            requested = list(preferences)
+        except TypeError as exc:
+            raise TypeError("preferences must be iterable") from exc
+        if any(not isinstance(item, PaytmWebSocketPreference) for item in requested):
+            raise TypeError("every preference must be a PaytmWebSocketPreference")
+
+        keys = {preference.preference_key for preference in requested}
+        with self._lock:
+            removed = [
+                self.typed_subscribed_preferences.pop(key)
+                for key in keys
+                if key in self.typed_subscribed_preferences
+            ]
+            connected = self._connected
+
+        if connected and removed:
+            return self._send_typed_subscription(removed, "REMOVE")
+        return True
+
+    def _send_typed_subscription(
+        self,
+        preferences: List[PaytmWebSocketPreference],
+        action_type: str,
+    ) -> bool:
+        """Send explicit typed preferences, deduplicating only full identity keys."""
+        if not self.ws or not self._connected:
+            return False
+
+        payload_by_key: Dict[PreferenceKey, Dict[str, str]] = {}
+        for preference in preferences:
+            if not isinstance(preference, PaytmWebSocketPreference):
+                raise TypeError("every preference must be a PaytmWebSocketPreference")
+            payload_by_key.setdefault(
+                preference.preference_key,
+                preference.to_payload(action_type=action_type),
+            )
+        if not payload_by_key:
+            return True
+
+        try:
+            self.ws.send(json.dumps(list(payload_by_key.values())))
+            with self._lock:
+                self.subscription_request_count += 1
+                self.last_subscription_timestamp = datetime.now(timezone.utc).isoformat()
+            logger.debug(
+                "Sent typed Paytm %s for %s identities.",
+                action_type,
+                len(payload_by_key),
+            )
+            return True
+        except Exception as exc:
+            logger.error("Failed to send typed Paytm %s command: %s", action_type, exc)
+            return False
 
     def subscribe(self, security_ids: List[str]):
         """Subscribe to a list of security IDs"""
@@ -886,12 +1176,43 @@ class PaytmLiveBroadcast:
                 return None
             return dict(meta)
 
+    def get_cached_ltp_for_preference(
+        self, preference: PaytmWebSocketPreference
+    ) -> float:
+        """Return LTP for an exact typed preference; never fall back to bare ID."""
+        if not isinstance(preference, PaytmWebSocketPreference):
+            raise TypeError("preference must be a PaytmWebSocketPreference")
+        with self._lock:
+            return self.typed_tick_cache.get(preference.preference_key, 0.0)
+
+    def get_cached_vol_for_preference(
+        self, preference: PaytmWebSocketPreference
+    ) -> int:
+        """Return volume for an exact typed preference; never fall back to bare ID."""
+        if not isinstance(preference, PaytmWebSocketPreference):
+            raise TypeError("preference must be a PaytmWebSocketPreference")
+        with self._lock:
+            return self.typed_vol_cache.get(preference.preference_key, 0)
+
+    def get_cached_tick_metadata_for_preference(
+        self, preference: PaytmWebSocketPreference
+    ) -> Optional[Dict[str, Any]]:
+        """Return a defensive copy of typed tick metadata for an exact preference."""
+        if not isinstance(preference, PaytmWebSocketPreference):
+            raise TypeError("preference must be a PaytmWebSocketPreference")
+        with self._lock:
+            meta = self.typed_tick_metadata_cache.get(preference.preference_key)
+            return dict(meta) if meta is not None else None
+
     def clear_caches(self):
         """
         Safely invalidates WebSocket tick, volume, and tick metadata caches.
         Guarantees thread-safe purging of all pre-disconnect market observations.
         """
         with self._lock:
+            self.typed_tick_metadata_cache.clear()
+            self.typed_tick_cache.clear()
+            self.typed_vol_cache.clear()
             self.tick_metadata_cache.clear()
             self.tick_cache.clear()
             self.vol_cache.clear()
