@@ -437,3 +437,47 @@ This is a code-audit finding and acceptance requirement only. No WebSocket decod
 The receipt verifier now requires `csv_row_count` to be an exact positive Python integer before comparing it with the structurally inspected CSV row count. This deliberately rejects booleans (`True == 1` in Python), floats and non-positive values that could otherwise pass a loose equality comparison or represent malformed sidecar metadata.
 
 A regression test builds a valid one-row CSV capture, replaces the sidecar's integer row count with boolean `true`, and confirms that `verify_paytm_security_master_capture()` rejects it. This complements the malformed final-URL/redirect-entry tests in §17. The guard changes receipt metadata validation only; it does not change CSV parsing, source-authentication status, provider routing or order behavior. Full CI on code head `f2a7d2b7eb55b087e121fc1036482d71245a8826` passed: Python **3,405 passed, 1,292 warnings, 358 subtests passed**; Flutter **512 tests passed**, static analysis passed ([run 52709464834](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52709464834)).
+
+
+## 23. Isolated typed-identity implementation boundary and regression plan — 30-Dec-2026
+
+This section defines the next implementation unit. It is a design contract only; no provider, WebSocket, MarketDataManager, order or production code is changed by this section.
+
+### Canonical identity and explicit wire preference
+
+The canonical local identity is the complete provider record key already implemented by `PaytmSecurityMasterRecord.identity_key`:
+
+`(exchange, segment, instrument_type, security_id)`
+
+Do not use `security_id` as a global primary key. Do not derive exchange, segment, instrument type or order eligibility from the numeric ID, symbol text, a legacy static ID list or WebSocket packet price data.
+
+The runtime integration should introduce an immutable typed descriptor at the market-data boundary (proposed location: `market/paytm_identity.py`). Its required identity fields are the exact four values above. It may carry the source symbol and record kind for diagnostics, but those fields must not replace or weaken the identity key. Parser records should be converted to this descriptor through one explicit adapter; do not duplicate normalization rules across MarketDataManager, PaytmMoneyProvider and PaytmWebSocket.
+
+A separate outgoing WebSocket preference value should carry explicit `exchangeType`, `scripType`, `scripId` and the local canonical identity. Only the official wire fields are serialized to Paytm; segment and instrument type remain in the local registry/cache key even though the published SDK preference example does not show those fields. The mapping from CSV `instrument_type` to SDK `scripType` must be a reviewed, explicit table based on Paytm's written field contract. Until that contract is received, no automatic mapping such as `ES -> EQUITY`, `OPTIDX -> OPTION` or `FUTSTK -> FUTURE` is authorized for live subscriptions. The API's generic supported preference names alone do not prove the CSV mapping or a given account's market-data entitlement.
+
+### Module-by-module implementation order
+
+1. **Identity descriptor and mapper (new isolated module).** Validate non-empty exact exchange, segment, type and security ID strings; expose an immutable composite key; reject unknown/unreviewed values. Add no broker/network dependencies. The adapter from `PaytmSecurityMasterRecord` must preserve raw vendor strings and must not mark the record live-executable.
+2. **MarketDataManager boundary.** Change the future resolver contract to return typed descriptors rather than numeric strings. De-duplicate by the complete composite key. Keep unresolved and ambiguous symbols out of subscription batches. Do not convert a failed resolution back to the input symbol or a guessed ID.
+3. **PaytmMoneyProvider boundary.** Add one typed instrument-resolution path and use it consistently for single LTP, volume, bulk `pre_cache`, historical-data request construction and WebSocket cache lookup. Retire numeric-ID passthrough, static index-ID bypass and raw-symbol fallback from executable provider routing only after caller migration and compatibility tests are complete. Keep the legacy path available behind the existing behavior until the new path is fully validated; do not silently change current routing during the identity-scaffold step.
+4. **WebSocket preference and subscription registry.** Accept typed preferences; serialize exact explicit `exchangeType` and `scripType`; store and de-duplicate subscription objects by canonical identity rather than bare ID; restore the same typed objects after reconnect. Do not reconstruct a subscription from an ID string. Legacy string subscription behavior must remain unchanged until all callers are moved and regression tests are green.
+5. **Binary tick association and cache.** Normalize the packet family (currently equity-LTP mode 61 versus index-LTP mode 64) into an explicit packet-kind field. Associate a tick with the active typed subscription registry only when the mapping is unique. Because the observed packet payload contains a security ID but not the full exchange/segment/type tuple, quarantine/drop a tick when multiple active descriptors remain possible; never guess. Use a composite cache key based on canonical identity, with packet/scrip type included where the verified provider contract requires it. LTP, volume, metadata, freshness and provenance must all use the same key.
+6. **Order boundary remains separate.** Parser `CONTRACT_CANDIDATE` and WebSocket `tradable` values are not execution approvals. `I` index-reference rows may be eligible for index market data but must never resolve as an orderable contract. An independent vendor-confirmed execution eligibility policy must be implemented and tested separately before any order engine may consume catalogue records.
+
+### Mandatory regression matrix before typed path can be enabled
+
+- **Duplicate ID / different packet kind:** `ABB` (NSE/E/ES/13) and `NIFTY` (NSE/blank/I/13) may occupy separate market-data identities. Their subscriptions, LTP, volume, timestamps, metadata and cache entries must not overwrite each other. A request for ABB must never return NIFTY's cached value.
+- **Second collision:** `ADANIENT` (NSE/E/ES/25) and `BANKNIFTY` (NSE/blank/I/25) must remain separate in resolution, preferences and cache lookup.
+- **Same ID across exchange:** include the observed NSE/BSE shared-ID case; exchange must remain part of the local identity and cache key. If the incoming packet cannot distinguish exchange and the active registry has more than one possible match, quarantine the tick.
+- **Subscription lifecycle:** identical typed subscription is idempotent; same ID with different exchange/type/segment is not accidentally de-duplicated; unsubscribe removes only the exact typed key; reconnect restores the exact wire preferences.
+- **Preference serialization:** verify approved NSE and BSE preferences and each vendor-confirmed `EQUITY/INDEX/ETF/FUTURE/OPTION` mapping. Unknown, unsupported or not-yet-approved combinations fail closed. Do not infer a scrip type from the ID.
+- **Derivative scope:** cover `FUTIDX`, `FUTSTK`, `OPTIDX`, `OPTSTK` with exact expiry and strike/option-right scope as required by the confirmed field contract. Ambiguous, missing or malformed fields stop before REST/WS calls.
+- **Data retrieval parity:** single quote, volume, bulk pre-cache, historical request and metadata freshness all use the same typed resolver result. A missing typed cache hit must fall back only to the existing explicitly configured provider path, not to a different instrument sharing a bare ID.
+- **Binary decoder:** synthetic equity and index frames with the same numeric ID remain distinct. Unsupported packet kinds, unknown IDs and ambiguous subscription-registry matches do not update LTP, volume or timestamps.
+- **Order separation:** index references are rejected by contract/order resolution even if they have valid market-data ticks. No parser status, SDK scrip type or packet `tradable` byte alone grants order eligibility.
+
+### Release gates and compatibility policy
+
+The typed path stays disabled until Paytm confirms, in writing, the supported Security Master filename, column semantics, exchange/segment/type values, CSV-to-WebSocket scrip-type mapping, packet-kind mapping and live-data eligibility for each instrument family. Existing tests and legacy behavior must remain green during the descriptor scaffold. Then migrate one module at a time, starting with the isolated descriptor and its tests, followed by MarketDataManager, provider, and WebSocket/cache. Run full Python/Flutter CI after every module. Use only mock/synthetic packet tests until a separately approved read-only/paper-market-data validation window is available. Live order routing, production config and deployment require a separate explicit acceptance gate and are outside this PR.
+
+**Current disposition:** the implementation plan is ready for a separate, gated follow-up. It must not be mistaken for a vendor-confirmed schema or an authorization to enable Paytm-native live routing.
