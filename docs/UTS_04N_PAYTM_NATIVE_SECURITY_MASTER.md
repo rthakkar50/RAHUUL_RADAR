@@ -481,3 +481,47 @@ A separate outgoing WebSocket preference value should carry explicit `exchangeTy
 The typed path stays disabled until Paytm confirms, in writing, the supported Security Master filename, column semantics, exchange/segment/type values, CSV-to-WebSocket scrip-type mapping, packet-kind mapping and live-data eligibility for each instrument family. Existing tests and legacy behavior must remain green during the descriptor scaffold. Then migrate one module at a time, starting with the isolated descriptor and its tests, followed by MarketDataManager, provider, and WebSocket/cache. Run full Python/Flutter CI after every module. Use only mock/synthetic packet tests until a separately approved read-only/paper-market-data validation window is available. Live order routing, production config and deployment require a separate explicit acceptance gate and are outside this PR.
 
 **Current disposition:** the isolated typed-identity scaffold is committed but dormant; no live caller uses it. Its dedicated tests and the full repository CI are the next verification gate. Provider/MarketDataManager/WebSocket integration remains a separate, gated follow-up and must not be mistaken for a vendor-confirmed schema or an authorization to enable Paytm-native live routing.
+
+
+## 24. Official Python SDK source-level WebSocket and REST preference audit — 30-Dec-2026
+
+A read-only source review of Paytm's official Python SDK was pinned to repository master commit `8f966de0becc55d0feb91fdea4123c6da7d667d7` (2024-07-16; PMClient 1.1.4). This supplements the README-level preference example without treating SDK wire syntax as a Security Master schema contract.
+
+### Published WebSocket contract and behavior
+
+The README's example preference is:
+
+```json
+{
+  "actionType": "ADD",
+  "modeType": "LTP",
+  "scripType": "INDEX",
+  "exchangeType": "NSE",
+  "scripId": "13"
+}
+```
+
+It documents action values `ADD/REMOVE`, modes `LTP/FULL/QUOTE`, scrip types `ETF/FUTURE/INDEX/OPTION/EQUITY`, and exchanges `BSE/NSE`. The example demonstrates an SDK-formatted INDEX preference for ID `13`; it does not identify the matching Security Master row, publish the CSV-to-scripType mapping, or prove that every type/exchange combination is enabled for every account. In the user's captured candidate snapshot, ID `13` also appears on both the NSE `ABB` equity row and the NSE `NIFTY` index-reference row, so the example is not a reason to classify every bare `13` as INDEX.
+
+The pinned `pmClient/WebSocketClient.py` implementation establishes these additional facts:
+
+- `subscribe(preferences)` sends `json.dumps(preferences)` when the socket is connected. It does not normalize a Security Master record, infer a scrip type, or maintain a typed subscription registry.
+- `on_open()` invokes the caller-supplied open listener. The SDK reconnect path reconnects the socket; it does not retain and replay a prior preferences collection. The README's sample registers `subscribe(customerPreferences)` inside `on_open`. RAHUUL_RADAR must therefore own its typed desired-subscription registry and restore those exact preferences on every open/reconnect.
+- `parse_binary()` dispatches packet bytes `61/62/63` to equity-style LTP/QUOTE/FULL parsers and `64/65/66` to index LTP/QUOTE/FULL parsers. The parser methods place a numeric `security_id` in the returned dictionary but do not retain the original packet-kind byte as a separate field. An adapter that needs packet-kind association must preserve it before this information is discarded.
+- The SDK's current parser exposes `security_id` as an unpacked integer. The local Security Master identity must continue preserving the source ID as a string; any wire/decoder integer normalization belongs at a carefully tested adapter boundary, not in the canonical catalogue key.
+
+### REST live-market-data preferences are a different wire shape
+
+The same Python SDK's `get_live_market_data(mode_type, preferences)` documents a list of strings in `exchange:scrip_id:scrip_type` form and comma-joins them into the REST query parameter. This is distinct from the WebSocket JSON preference objects above. Do not reuse the WebSocket serializer for the REST API or assume the two interfaces have identical request semantics. The REST route in the pinned SDK is `/data/v1/price/live?mode={mode_type}&pref={preferences}`; its route configuration lists access-token and read-access-token requirements, while the Security Master route is separately configured with an empty required-token set in that SDK revision. Neither fact replaces verification of current developer-app entitlement or the authenticated developer documentation.
+
+### Security Master mapping gap remains open
+
+The SDK's `security_master(file_name)` method requires a non-empty caller-supplied filename and calls the `/data/v1/scrips/{file_name}` route. The README links to the separate Security Master API documentation for supported filenames. The reviewed SDK code does not provide an authoritative mapping from CSV `instrument_type` values (for example `ES`, `OPTIDX`, `FUTSTK`, or `I`) to WebSocket `scripType` values. It also does not define expiry, strike, lot/tick units, or live-data eligibility for the captured candidate CSV. Those remain written-vendor-confirmation gates.
+
+Pinned official source references:
+- [Python SDK README — Security Master and WebSocket example](https://github.com/paytmmoney/pyPMClient/blob/8f966de0becc55d0feb91fdea4123c6da7d667d7/README.md)
+- [Python WebSocket client — subscribe, reconnect and binary parser](https://github.com/paytmmoney/pyPMClient/blob/8f966de0becc55d0feb91fdea4123c6da7d667d7/pmClient/WebSocketClient.py)
+- [Python SDK API routes](https://github.com/paytmmoney/pyPMClient/blob/8f966de0becc55d0feb91fdea4123c6da7d667d7/pmClient/constants.py)
+- [Python PMClient — Security Master and REST live-data preference construction](https://github.com/paytmmoney/pyPMClient/blob/8f966de0becc55d0feb91fdea4123c6da7d667d7/pmClient/pmClient.py)
+
+This section is a source-level documentation update only. It does not change runtime code, enable additional subscription modes, authorize a mapping, or approve production/live-order routing.
