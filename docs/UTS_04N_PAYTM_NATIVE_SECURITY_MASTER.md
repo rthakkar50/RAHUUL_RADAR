@@ -525,3 +525,42 @@ Pinned official source references:
 - [Python PMClient — Security Master and REST live-data preference construction](https://github.com/paytmmoney/pyPMClient/blob/8f966de0becc55d0feb91fdea4123c6da7d667d7/pmClient/pmClient.py)
 
 This section is a source-level documentation update only. It does not change runtime code, enable additional subscription modes, authorize a mapping, or approve production/live-order routing.
+
+
+## 25. MarketDataManager typed-identity migration boundary — 30-Dec-2026
+
+A read-only source audit at PR head `3a0b1c8e4a0ae0de90db7017e561fba0ce34b62f` traced the current symbol-to-WebSocket subscription boundary through `MarketDataManager`, `PaytmMoneyProvider` and `PaytmWebSocket`. It confirms that the dormant typed-identity scaffold is not yet used by any live caller.
+
+### Current MarketDataManager behavior
+
+- `MarketDataManager._resolve_paytm_security_ids(symbols)` calls `PaytmMoneyProvider._get_security_id(symbol)`, converts the result to a string, keeps only digit-only values, then de-duplicates with a set keyed only by the numeric `security_id`.
+- If the provider does not expose `_get_security_id`, the manager tries the original input string. Non-numeric symbols are then skipped. No exchange, segment, source instrument type or catalogue row survives this method.
+- `subscribe(symbols)` and `unsubscribe(symbols)` filter the non-BSE symbol list, call that resolver and pass only `List[str]` IDs into `paytm.ws_cache.subscribe/unsubscribe`. Subscription and removal therefore cannot distinguish two symbols that share an ID but belong to different market-data identities.
+- The current `get_last_price` cache shortcut also speaks the WebSocket cache's bare-string API. The provider's later Paytm quote path resolves the symbol to an ID and reads metadata/LTP from that same bare-ID cache.
+
+### Existing provider and WebSocket boundary
+
+- `PaytmMoneyProvider._get_security_id` returns numeric input unchanged, checks a fixed NSE index-ID map before catalogue lookup, loads its shared symbol map via `DhanProvider._load_instruments(self)`, and finally returns the cleaned input symbol when no mapping is found. That fallback is not a verified Paytm catalogue identity.
+- `PaytmWebSocket.subscribed_instruments` is a set of strings. Its `_format_preference` classifies IDs `13/25/27/442` as NSE INDEX and every other accepted bare ID as NSE EQUITY. `_send_subscription` de-duplicates again by `scripId`.
+- The WebSocket restores those bare IDs from `subscribed_instruments` in `_on_open`. Reconnect therefore preserves the current ID-only registry, not the original exchange/segment/instrument-type preference.
+- `parse_binary_packets` reads the binary packet kind into `p_mode` and chooses `last_trade_time` for byte 61 or `last_update_time` for byte 64, but the normalized tick dictionary does not retain the packet-kind byte or a normalized instrument type. `_on_message` then writes LTP, volume and metadata caches using only the string `security_id`.
+
+These paths reproduce the documented collision: in the captured candidate CSV, equity `ABB` and index-reference `NIFTY` both use ID `13`; `ADANIENT` and `BANKNIFTY` both use ID `25`. The manager's first ID-only de-duplication can collapse both requested market-data identities before the WebSocket sees them. If one ID remains subscribed/classified as INDEX, the current provider/cache path cannot prove that the cached observation belongs to the requested ES equity row.
+
+### Test-coverage observations
+
+- `tests/test_paytm_websocket.py::test_subscription_management` and `test_auto_subscription_restoration_on_open` exercise the existing string-ID registry and restoration behavior. They are compatibility tests for the current contract, not tests of a typed descriptor registry.
+- `tests/test_step134_market_data_precache_routing.py::test_10_unrelated_intervals_retain_websocket_subscription` verifies that streaming pre-cache requests continue to call `MarketDataManager.subscribe`; it mocks that subscription boundary and does not exercise duplicate-ID identity resolution.
+- `tests/test_step146_market_data_manager_gateway.py` verifies the intraday service uses the shared `MarketDataManager` for historical Yahoo pre-cache. It does not exercise Paytm Security Master identities or Paytm WebSocket collision handling.
+- The parser and identity suites separately test the captured row keys and the dormant value objects. There is not yet an end-to-end manager/provider/WebSocket test proving that `ABB/NIFTY` or `ADANIENT/BANKNIFTY` survive the full subscription and cache path as distinct identities.
+
+### Required next module: MarketDataManager boundary (not yet implemented)
+
+1. Add a separate typed resolver that accepts only an exact Paytm Security Master catalogue result and returns `PaytmSecurityIdentity` values. It must not use raw-symbol, numeric-ID or Dhan-derived fallbacks.
+2. Preserve the current public string-based methods and behavior until a typed WebSocket/cache adapter exists. Do not partially switch the manager to typed values while the downstream adapter still expects strings.
+3. In the future typed path, de-duplicate by the full identity key `(exchange, segment, instrument_type, security_id)`, not `security_id`.
+4. Carry the exact descriptor through subscribe, unsubscribe, reconnect restoration, LTP/volume/metadata lookup and all cache accessors. Do not call a bare-ID cache accessor from the typed path.
+5. Add manager-level regression tests where both `ABB` and `NIFTY` resolve to distinct identities with ID `13`, and both `ADANIENT` and `BANKNIFTY` remain distinct with ID `25`. Cover same-ID cross-exchange descriptors, idempotent subscribe, exact unsubscribe and unresolved/ambiguous fail-closed behavior.
+6. Keep packet-kind association at the WebSocket boundary. If multiple active descriptors remain possible for an incoming packet, quarantine it rather than choosing a symbol from the bare ID.
+
+No MarketDataManager, provider, WebSocket, cache, order or production code was changed during this audit. The current string-ID behavior remains intact for compatibility until a separate typed adapter and its full regression suite are implemented and accepted.
