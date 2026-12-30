@@ -75,6 +75,14 @@ def test_identity_rejects_non_string_and_blank_components():
         )
 
 
+
+def test_identity_rejects_exchange_outside_reviewed_paytm_scope():
+    with pytest.raises(ValueError, match="Unsupported Paytm exchange"):
+        PaytmSecurityIdentity(
+            exchange="MCX", segment="E", instrument_type="ES", security_id="123"
+        )
+
+
 def test_identity_is_immutable():
     identity = PaytmSecurityIdentity(
         exchange="NSE", segment="E", instrument_type="ES", security_id="13"

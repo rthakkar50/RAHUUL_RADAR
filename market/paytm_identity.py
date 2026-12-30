@@ -52,7 +52,9 @@ class PaytmSecurityIdentity:
     security_id: str
 
     def __post_init__(self) -> None:
-        _required_text(self.exchange, "exchange")
+        exchange = _required_text(self.exchange, "exchange").upper()
+        if exchange not in SUPPORTED_EXCHANGE_TYPES:
+            raise ValueError(f"Unsupported Paytm exchange: {self.exchange}")
         _required_text(self.instrument_type, "instrument_type")
         _required_text(self.security_id, "security_id")
         if not isinstance(self.segment, str):
