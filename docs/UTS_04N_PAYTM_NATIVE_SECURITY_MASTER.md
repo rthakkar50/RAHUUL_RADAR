@@ -392,3 +392,27 @@ The current legacy `PaytmMoneyProvider.get_last_price()`, `get_volume()` and bul
 The WebSocket tick, volume and metadata caches are also keyed by bare `security_id`; `_rest_cache` uses the same key. This means the same ID's `EQUITY` and `INDEX` streams cannot safely coexist in those caches. The eventual provider integration must carry a typed descriptor (exchange, segment, instrument type, security ID) through preference construction and cache identity; an appropriate composite cache key must distinguish at least exchange, segment, scrip type and ID. Index-reference rows may be used for market data with the correct index preference, but must remain blocked from order/contract resolution. Static ID-to-type inference must be removed from the executable path. Required regression cases include `ABB` (13) and `ADANIENT` (25) resolving to NSE `ES`/`EQUITY`, while `NIFTY` (13) and `BANKNIFTY` (25) remain `I` index references and are rejected by the contract resolver.
 
 This section documents a migration blocker only. No Paytm provider, WebSocket, cache or order-path code was changed in this PR.
+
+
+## 20. Official WebSocket preference contract vs current adapter — 30-Dec-2026
+
+The official Paytm Python SDK README provides two additional direct references:
+
+1. Its Security Master section says supported file names are listed in the [Paytm Security Master API documentation](https://developer.paytmmoney.com/docs/api/security-master/). The README intentionally passes a caller-supplied `file_name`; it does not publish the supported filename list itself. The deep link was not independently accessible in this audit session, so the supported filename is still not contractually confirmed here.
+2. Its WebSocket usage example defines structured preferences with `actionType`, `modeType`, `scripType`, `exchangeType` and `scripId`. The example explicitly lists `scripType` values `ETF`, `FUTURE`, `INDEX`, `OPTION`, `EQUITY`, and `exchangeType` values `BSE`, `NSE`. The official SDK `WebSocketClient.subscribe(preferences)` sends this preferences array as JSON.
+
+The current RAHUUL_RADAR adapter is narrower:
+- `PaytmLiveBroadcast._format_preference()` accepts only a bare security ID, infers `INDEX` from a static NSE ID list and otherwise emits `EQUITY`; it hard-codes `exchangeType: NSE` and rejects BSE-prefixed IDs.
+- `subscribe()` / `unsubscribe()` store bare ID strings in `subscribed_instruments`, so type and exchange are lost before subscription restoration and de-duplication.
+- `_send_subscription()` reconstructs preferences from those bare IDs; it cannot preserve a resolved Security Master record's exchange, segment or instrument type.
+- The binary parser currently documents and handles LTP modes 61 (equity-style) and 64 (index) and skips recognized Quote/Full modes. This is compatible with the adapter's current `modeType: LTP`, but it is not evidence of support for additional `scripType` values or a complete F&O subscription contract.
+
+Consequently, the future adapter contract must accept an explicit typed preference descriptor rather than infer from `security_id`. It must preserve the supported Paytm `scripType` and `exchangeType` for each subscription, maintain subscription identity across reconnects, and use a composite cache key that distinguishes at least exchange, scrip type and security ID (plus segment where the verified contract requires it). Add isolated tests for NSE/BSE × EQUITY/INDEX/ETF/FUTURE/OPTION preference serialization, unsupported/unknown combinations failing closed, subscription deduplication that does not collapse different types sharing the same ID, reconnect restoration of typed preferences, and tick-cache separation for `ABB`/`NIFTY` sharing ID 13 and `ADANIENT`/`BANKNIFTY` sharing ID 25. Do not enable unverified F&O/ETF subscriptions merely because the generic SDK example lists the type; confirm the Security Master field mapping and live-data eligibility with Paytm first.
+
+The official Paytm Open API landing page says integration queries can be sent to `openapi.care@paytmmoney.com`; that is the current vendor-confirmation route available from the public page. No support request was sent by this audit. No provider, WebSocket, cache, quote/order path or production configuration was changed.
+
+References:
+- [Official Python SDK README — Security Master and WebSocket preference example](https://github.com/paytmmoney/pyPMClient/blob/master/README.md)
+- [Official Python SDK WebSocket client](https://github.com/paytmmoney/pyPMClient/blob/master/pmClient/WebSocketClient.py)
+- [Official Paytm Security Master file-name documentation deep link](https://developer.paytmmoney.com/docs/api/security-master/)
+- [Official Paytm Open API landing page and developer support contact](https://developer.paytmmoney.com/)
