@@ -368,3 +368,27 @@ References:
 - [Official Java SDK request headers](https://github.com/paytmmoney/javaPMClient/blob/master/src/main/java/com/paytmmoney/equities/pmclient/util/ApiUtils.java)
 - [Official API landing page](https://developer.paytmmoney.com/)
 - [Third-party historical example (not authoritative)](https://tutlogic.com/how-to-fetch-real-time-stock-data-from-paytm-money-in-python/)
+
+
+## 19. Duplicate security_id across equity and index-reference namespaces — 30-Dec-2026
+
+A focused raw-catalogue audit expanded the eight repeated `security_id` groups. Every repeated ID in this capture is shared between an `ES` equity contract candidate and an `I` index-reference row; seven pairs are NSE and one pair crosses NSE/BSE:
+
+| `security_id` | Executable candidate row | Non-executable index-reference row |
+|---:|---|---|
+| `13` | NSE / E / ES — `ABB` | NSE / blank segment / I — `NIFTY` |
+| `25` | NSE / E / ES — `ADANIENT` | NSE / blank segment / I — `BANKNIFTY` |
+| `19` | NSE / E / ES — `STYRENIX` | NSE / blank segment / I — `NIFTY 500` |
+| `17` | NSE / E / ES — `GATECHDVR` | NSE / blank segment / I — `NIFTY 100` |
+| `445` | NSE / E / ES — `5PAISA` | NSE / blank segment / I — `NIFTY IND DIGITAL` |
+| `34` | NSE / E / ES — `ADOR` | NSE / blank segment / I — `NIFTY REALTY` |
+| `3` | NSE / E / ES — `GOLDSTAR` | NSE / blank segment / I — `NIFTY SMALLCAP 250` |
+| `79` | NSE / E / ES — `ALEMBICLTD` | BSE / blank segment / I — `REALTY` |
+
+This does **not** show duplicate executable contract routing tokens: the parser's full identity `(exchange, segment, instrument_type, security_id)` distinguishes these rows, and the `I` records remain non-executable. It does prove that the bare `security_id` string is not a sufficient classification key even within one exchange: `13` and `25` are both actual NSE equity IDs and NSE index-reference IDs in this same snapshot.
+
+The current legacy `PaytmMoneyProvider.get_last_price()`, `get_volume()` and bulk `pre_cache()` classify IDs `13` and `25` as `INDEX` via static ID membership. `PaytmWebSocket._format_preference()` uses the same static NSE index-ID classification. Therefore, after a Paytm-native resolver returns the catalogue ID for `ABB` (`13`) or `ADANIENT` (`25`), passing only that ID to the current provider/WebSocket helper can construct an `INDEX` preference instead of an `EQUITY` preference. This is a concrete symbol/type misclassification risk, not merely a theoretical collision.
+
+The WebSocket tick, volume and metadata caches are also keyed by bare `security_id`; `_rest_cache` uses the same key. Index-reference rows must be excluded before any quote subscription, and the eventual provider integration must carry a typed descriptor (exchange, segment, instrument type, security ID) through preference construction and cache identity. Static ID-to-type inference must be removed from the executable path. Required regression cases include `ABB` (13) and `ADANIENT` (25) resolving to NSE `ES`/`EQUITY`, while `NIFTY` (13) and `BANKNIFTY` (25) remain `I` index references and are rejected by the contract resolver.
+
+This section documents a migration blocker only. No Paytm provider, WebSocket, cache or order-path code was changed in this PR.
