@@ -115,6 +115,63 @@ class PaytmSecurityMasterParserTests(unittest.TestCase):
             "NIFTY",
         )
 
+    def test_duplicate_index_ids_do_not_misclassify_equity_symbol_resolution(self):
+        abb = base_row(security_id="13", symbol="ABB", name="ABB India")
+        adanient = base_row(
+            security_id="25", symbol="ADANIENT", name="Adani Enterprises"
+        )
+        nifty = base_row(
+            security_id="13",
+            symbol="",
+            name="NIFTY",
+            series="",
+            tick_size="",
+            lot_size="",
+            instrument_type="I",
+            segment="",
+        )
+        banknifty = base_row(
+            security_id="25",
+            symbol="",
+            name="BANKNIFTY",
+            series="",
+            tick_size="",
+            lot_size="",
+            instrument_type="I",
+            segment="",
+        )
+        catalogue = parse_paytm_security_master_csv(
+            make_csv([abb, adanient, nifty, banknifty])
+        )
+
+        resolved_abb = catalogue.resolve_unique_by_symbol(
+            "ABB",
+            exchange="NSE",
+            segment="E",
+            instrument_type="ES",
+        )
+        resolved_adani = catalogue.resolve_unique_by_symbol(
+            "ADANIENT",
+            exchange="NSE",
+            segment="E",
+            instrument_type="ES",
+        )
+        self.assertEqual((resolved_abb.security_id, resolved_abb.instrument_type), ("13", "ES"))
+        self.assertEqual((resolved_adani.security_id, resolved_adani.instrument_type), ("25", "ES"))
+        self.assertEqual(
+            catalogue.find_index_by_name("NIFTY")[0].security_id, "13"
+        )
+        self.assertEqual(
+            catalogue.find_index_by_name("BANKNIFTY")[0].security_id, "25"
+        )
+        with self.assertRaises(PaytmSecurityMasterResolutionError):
+            catalogue.resolve_unique_by_symbol(
+                "NIFTY",
+                exchange="NSE",
+                segment="",
+                instrument_type="I",
+            )
+
     def test_repeated_derivative_symbol_is_preserved_as_ambiguous_candidates(self):
         symbol = "NIFTY-Jan2027-24400-CE"
         first = base_row(
