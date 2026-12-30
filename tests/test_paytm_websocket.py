@@ -4,6 +4,8 @@ Sprint M4.7 — WebSocket Watchdog Unit Tests
 Tests for market/paytm_websocket.py
 """
 
+import json
+
 import pytest
 import time
 import threading
@@ -12,6 +14,7 @@ import os
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from market.paytm_websocket import PaytmLiveBroadcast
+from market.paytm_identity import PaytmSecurityIdentity, PaytmWebSocketPreference
 
 
 @pytest.fixture
@@ -106,3 +109,78 @@ class TestWebSocketWatchdog:
 
         ws_client._on_open(None)
         assert ws_client.is_connected()
+
+    def test_typed_subscriptions_preserve_same_id_across_equity_and_index(self, ws_client):
+        class RecordingSocket:
+            def __init__(self):
+                self.sent = []
+
+            def send(self, payload):
+                self.sent.append(payload)
+
+        abb = PaytmSecurityIdentity("NSE", "E", "ES", "13")
+        nifty = PaytmSecurityIdentity("NSE", "", "I", "13")
+        equity = PaytmWebSocketPreference(abb, "NSE", "EQUITY")
+        index = PaytmWebSocketPreference(nifty, "NSE", "INDEX")
+        socket = RecordingSocket()
+        ws_client.ws = socket
+        ws_client._connected = True
+
+        assert ws_client.subscribe_preferences([equity, index, equity]) is True
+
+        assert set(ws_client.typed_subscribed_preferences) == {
+            equity.preference_key,
+            index.preference_key,
+        }
+        assert ws_client.subscribed_instruments == set()
+        sent = json.loads(socket.sent[0])
+        assert sent == [equity.to_payload(), index.to_payload()]
+
+    def test_typed_unsubscribe_removes_only_exact_identity(self, ws_client):
+        class RecordingSocket:
+            def __init__(self):
+                self.sent = []
+
+            def send(self, payload):
+                self.sent.append(payload)
+
+        abb = PaytmSecurityIdentity("NSE", "E", "ES", "13")
+        nifty = PaytmSecurityIdentity("NSE", "", "I", "13")
+        equity = PaytmWebSocketPreference(abb, "NSE", "EQUITY")
+        index = PaytmWebSocketPreference(nifty, "NSE", "INDEX")
+        socket = RecordingSocket()
+        ws_client.ws = socket
+        ws_client._connected = True
+
+        assert ws_client.subscribe_preferences([equity, index]) is True
+        assert ws_client.unsubscribe_preferences([equity]) is True
+
+        assert set(ws_client.typed_subscribed_preferences) == {index.preference_key}
+        assert json.loads(socket.sent[1]) == [equity.to_payload("REMOVE")]
+
+    def test_typed_subscriptions_restore_after_reconnect_without_legacy_ids(self, ws_client):
+        abb = PaytmSecurityIdentity("NSE", "E", "ES", "13")
+        nifty = PaytmSecurityIdentity("NSE", "", "I", "13")
+        equity = PaytmWebSocketPreference(abb, "NSE", "EQUITY")
+        index = PaytmWebSocketPreference(nifty, "NSE", "INDEX")
+
+        assert ws_client.subscribe_preferences([equity, index]) is True
+        sent = []
+        ws_client._send_subscription = lambda ids, action: sent.append(("legacy", ids, action))
+        ws_client._send_typed_subscription = (
+            lambda prefs, action: sent.append(("typed", prefs, action)) or True
+        )
+
+        ws_client._on_open(None)
+
+        assert sent == [("typed", [equity, index], "ADD")]
+        assert ws_client.typed_subscribed_preferences.keys() == {
+            equity.preference_key,
+            index.preference_key,
+        }
+
+    def test_typed_subscription_rejects_non_typed_inputs(self, ws_client):
+        with pytest.raises(TypeError, match="PaytmWebSocketPreference"):
+            ws_client.subscribe_preferences(["13"])
+        with pytest.raises(TypeError, match="PaytmWebSocketPreference"):
+            ws_client.unsubscribe_preferences([None])

@@ -21,6 +21,8 @@ import threading
 import time
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Any
+
+from market.paytm_identity import PaytmWebSocketPreference, PreferenceKey
 try:
     import websocket
 except ImportError:
@@ -70,6 +72,9 @@ class PaytmLiveBroadcast:
         self.tick_metadata_cache: Dict[str, Dict[str, Any]] = {}
         self.callbacks: List[Callable[[Dict[str, Any]], None]] = []
         self.subscribed_instruments: set = set()
+        # Separate typed registry: never collapse equal security IDs with
+        # different exchange/segment/instrument identities.
+        self.typed_subscribed_preferences: Dict[PreferenceKey, PaytmWebSocketPreference] = {}
 
         # Heartbeat & Reconnect Metrics
         self.last_msg_time: float = 0.0
@@ -362,9 +367,16 @@ class PaytmLiveBroadcast:
         # Task 5: Restore subscriptions automatically
         with self._lock:
             subs = list(self.subscribed_instruments)
+            typed_subs = list(self.typed_subscribed_preferences.values())
         if subs:
             logger.info(f"🔄 Automatically restoring subscriptions for {len(subs)} instruments: {subs[:10]}...")
             self._send_subscription(subs, "SUBSCRIBE")
+        if typed_subs:
+            logger.info(
+                "🔄 Automatically restoring %s typed Paytm preference identities.",
+                len(typed_subs),
+            )
+            self._send_typed_subscription(typed_subs, "ADD")
 
     def _on_pong(self, ws, message):
         now = time.time()
@@ -766,6 +778,106 @@ class PaytmLiveBroadcast:
             "scripId": clean,
         }
 
+    def subscribe_preferences(
+        self, preferences: List[PaytmWebSocketPreference]
+    ) -> bool:
+        """Register explicit typed preferences without using ID-only routing.
+
+        Each preference must already contain a caller-verified exchange and
+        WebSocket scripType. This method performs no Security Master mapping.
+        Descriptors are retained while disconnected and replayed on reconnect.
+        The legacy ID-only caches are not populated or consulted by this API.
+        """
+        if preferences is None:
+            raise TypeError("preferences must be a list of PaytmWebSocketPreference values")
+        try:
+            requested = list(preferences)
+        except TypeError as exc:
+            raise TypeError("preferences must be iterable") from exc
+        if any(not isinstance(item, PaytmWebSocketPreference) for item in requested):
+            raise TypeError("every preference must be a PaytmWebSocketPreference")
+
+        unique: Dict[PreferenceKey, PaytmWebSocketPreference] = {}
+        for preference in requested:
+            unique.setdefault(preference.preference_key, preference)
+
+        with self._lock:
+            new_preferences = [
+                preference
+                for key, preference in unique.items()
+                if key not in self.typed_subscribed_preferences
+            ]
+            self.typed_subscribed_preferences.update(
+                (preference.preference_key, preference)
+                for preference in new_preferences
+            )
+            connected = self._connected
+
+        if connected and new_preferences:
+            return self._send_typed_subscription(new_preferences, "ADD")
+        return True
+
+    def unsubscribe_preferences(
+        self, preferences: List[PaytmWebSocketPreference]
+    ) -> bool:
+        """Remove only the exact typed preference identities supplied."""
+        if preferences is None:
+            raise TypeError("preferences must be a list of PaytmWebSocketPreference values")
+        try:
+            requested = list(preferences)
+        except TypeError as exc:
+            raise TypeError("preferences must be iterable") from exc
+        if any(not isinstance(item, PaytmWebSocketPreference) for item in requested):
+            raise TypeError("every preference must be a PaytmWebSocketPreference")
+
+        keys = {preference.preference_key for preference in requested}
+        with self._lock:
+            removed = [
+                self.typed_subscribed_preferences.pop(key)
+                for key in keys
+                if key in self.typed_subscribed_preferences
+            ]
+            connected = self._connected
+
+        if connected and removed:
+            return self._send_typed_subscription(removed, "REMOVE")
+        return True
+
+    def _send_typed_subscription(
+        self,
+        preferences: List[PaytmWebSocketPreference],
+        action_type: str,
+    ) -> bool:
+        """Send explicit typed preferences, deduplicating only full identity keys."""
+        if not self.ws or not self._connected:
+            return False
+
+        payload_by_key: Dict[PreferenceKey, Dict[str, str]] = {}
+        for preference in preferences:
+            if not isinstance(preference, PaytmWebSocketPreference):
+                raise TypeError("every preference must be a PaytmWebSocketPreference")
+            payload_by_key.setdefault(
+                preference.preference_key,
+                preference.to_payload(action_type=action_type),
+            )
+        if not payload_by_key:
+            return True
+
+        try:
+            self.ws.send(json.dumps(list(payload_by_key.values())))
+            with self._lock:
+                self.subscription_request_count += 1
+                self.last_subscription_timestamp = datetime.now(timezone.utc).isoformat()
+            logger.debug(
+                "Sent typed Paytm %s for %s identities.",
+                action_type,
+                len(payload_by_key),
+            )
+            return True
+        except Exception as exc:
+            logger.error("Failed to send typed Paytm %s command: %s", action_type, exc)
+            return False
+
     def subscribe(self, security_ids: List[str]):
         """Subscribe to a list of security IDs"""
         with self._lock:
@@ -845,6 +957,7 @@ class PaytmLiveBroadcast:
                 "websocket_connected": bool(self._connected),
                 "last_open_timestamp": self.last_open_timestamp,
                 "active_subscription_count": len(self.subscribed_instruments),
+                "typed_active_subscription_count": len(self.typed_subscribed_preferences),
                 "subscription_request_count": self.subscription_request_count,
                 "last_subscription_timestamp": self.last_subscription_timestamp,
                 "frames_received_total": self.frames_received_total,
