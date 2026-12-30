@@ -608,6 +608,7 @@ class PaytmLiveBroadcast:
             preference
             for preference in candidates
             if preference.scrip_type == packet_kind
+            and preference.mode_type == "LTP"
         ]
         if len(matches) != 1:
             self.typed_tick_quarantine_count += 1

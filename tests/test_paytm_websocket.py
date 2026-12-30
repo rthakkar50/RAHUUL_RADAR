@@ -270,3 +270,21 @@ class TestWebSocketWatchdog:
         assert ws_client.get_cached_ltp_for_preference(equity) == 0.0
         assert ws_client.get_cached_tick_metadata_for_preference(equity) is None
         assert ws_client.typed_tick_quarantine_count == 1
+    def test_ltp_packet_does_not_populate_non_ltp_typed_preference(self, ws_client):
+        quote = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "E", "ES", "13"),
+            "NSE",
+            "EQUITY",
+            mode_type="QUOTE",
+        )
+        assert ws_client.subscribe_preferences([quote]) is True
+
+        ws_client._on_message(
+            None,
+            self._binary_ltp_packet(61, 100.25, 13),
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(quote) == 0.0
+        assert ws_client.get_cached_tick_metadata_for_preference(quote) is None
+        assert ws_client.typed_tick_quarantine_count == 1
+
