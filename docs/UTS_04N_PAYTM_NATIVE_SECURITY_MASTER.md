@@ -404,6 +404,7 @@ The official Paytm Python SDK README provides two additional direct references:
 The current RAHUUL_RADAR adapter is narrower:
 - `PaytmLiveBroadcast._format_preference()` accepts only a bare security ID, infers `INDEX` from a static NSE ID list and otherwise emits `EQUITY`; it hard-codes `exchangeType: NSE` and rejects BSE-prefixed IDs.
 - `subscribe()` / `unsubscribe()` store bare ID strings in `subscribed_instruments`, so type and exchange are lost before subscription restoration and de-duplication.
+- `MarketDataManager._resolve_paytm_security_ids()` also converts each input to a numeric string and de-duplicates by that bare ID before calling `ws_cache.subscribe()`. Thus distinct symbols such as `ABB` and `NIFTY` can collapse to one `13` before the WebSocket adapter sees either symbol or type.
 - `_send_subscription()` reconstructs preferences from those bare IDs; it cannot preserve a resolved Security Master record's exchange, segment or instrument type.
 - The binary parser currently documents and handles LTP modes 61 (equity-style) and 64 (index) and skips recognized Quote/Full modes. This is compatible with the adapter's current `modeType: LTP`, but it is not evidence of support for additional `scripType` values or a complete F&O subscription contract.
 
