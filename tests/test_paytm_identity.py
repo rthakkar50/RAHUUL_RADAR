@@ -83,6 +83,24 @@ def test_identity_rejects_exchange_outside_reviewed_paytm_scope():
         )
 
 
+
+def test_identity_rejects_unreviewed_segment_and_instrument_type_combinations():
+    with pytest.raises(ValueError, match="Unsupported Paytm segment"):
+        PaytmSecurityIdentity(
+            exchange="NSE", segment="X", instrument_type="ES", security_id="13"
+        )
+
+    with pytest.raises(ValueError, match="Unsupported Paytm instrument_type"):
+        PaytmSecurityIdentity(
+            exchange="NSE", segment="D", instrument_type="UNKNOWN", security_id="13"
+        )
+
+    with pytest.raises(ValueError, match="must have a blank segment"):
+        PaytmSecurityIdentity(
+            exchange="NSE", segment="D", instrument_type="I", security_id="13"
+        )
+
+
 def test_identity_is_immutable():
     identity = PaytmSecurityIdentity(
         exchange="NSE", segment="E", instrument_type="ES", security_id="13"

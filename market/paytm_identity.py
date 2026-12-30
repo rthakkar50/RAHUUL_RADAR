@@ -19,6 +19,11 @@ IdentityKey = Tuple[str, str, str, str]
 PreferenceKey = Tuple[str, str, str, str, str, str]
 
 SUPPORTED_EXCHANGE_TYPES: Final[frozenset[str]] = frozenset({"NSE", "BSE"})
+# Observed in the captured candidate master; not a vendor-approved schema contract.
+SUPPORTED_SEGMENTS: Final[frozenset[str]] = frozenset({"D", "E"})
+SUPPORTED_INSTRUMENT_TYPES: Final[frozenset[str]] = frozenset(
+    {"ES", "ETF", "FUTIDX", "FUTSTK", "I", "OPTIDX", "OPTSTK"}
+)
 SUPPORTED_SCRIP_TYPES: Final[frozenset[str]] = frozenset(
     {"EQUITY", "INDEX", "ETF", "FUTURE", "OPTION"}
 )
@@ -55,14 +60,22 @@ class PaytmSecurityIdentity:
         exchange = _required_text(self.exchange, "exchange").upper()
         if exchange not in SUPPORTED_EXCHANGE_TYPES:
             raise ValueError(f"Unsupported Paytm exchange: {self.exchange}")
-        _required_text(self.instrument_type, "instrument_type")
+        instrument_type = _required_text(self.instrument_type, "instrument_type").upper()
+        if instrument_type not in SUPPORTED_INSTRUMENT_TYPES:
+            raise ValueError(f"Unsupported Paytm instrument_type: {self.instrument_type}")
         _required_text(self.security_id, "security_id")
         if not isinstance(self.segment, str):
             raise TypeError("segment must be a string")
         if self.segment != self.segment.strip():
             raise ValueError("segment must not contain surrounding whitespace")
-        if not self.segment and self.instrument_type.strip().upper() != "I":
+        segment = self.segment.upper()
+        if instrument_type == "I":
+            if segment:
+                raise ValueError("index-reference instrument_type I must have a blank segment")
+        elif not segment:
             raise ValueError("segment must be non-empty for non-index records")
+        elif segment not in SUPPORTED_SEGMENTS:
+            raise ValueError(f"Unsupported Paytm segment: {self.segment}")
 
     @property
     def identity_key(self) -> IdentityKey:
@@ -154,6 +167,8 @@ __all__ = [
     "PreferenceKey",
     "SUPPORTED_ACTION_TYPES",
     "SUPPORTED_EXCHANGE_TYPES",
+    "SUPPORTED_INSTRUMENT_TYPES",
     "SUPPORTED_MODE_TYPES",
+    "SUPPORTED_SEGMENTS",
     "SUPPORTED_SCRIP_TYPES",
 ]
