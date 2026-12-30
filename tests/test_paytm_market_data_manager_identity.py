@@ -153,9 +153,6 @@ class MarketDataManagerTypedPaytmIdentityTests(unittest.TestCase):
         self.assertEqual(identity.security_id, "13")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
     def _make_manager_with_ws_cache(self, ws_cache, market_provider="paytm"):
         return MarketDataManager(
             yahoo_provider=object(),
@@ -281,3 +278,6 @@ if __name__ == "__main__":
             manager.subscribe_paytm_preferences(["13"])
         with self.assertRaises(TypeError):
             manager.get_paytm_ltp_for_preference("13")
+
+if __name__ == "__main__":
+    unittest.main()
