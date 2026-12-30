@@ -525,9 +525,10 @@ class PaytmLiveBroadcast:
     def parse_binary_packets(cls, raw_data: Any) -> List[Dict[str, Any]]:
         """
         Parses official Paytm Money binary WebSocket broadcast frames.
-        Decodes Equity LTP (mode 61) and Index LTP (mode 64) packets (23 bytes each).
-        Safely skips recognized Quote/Full packets (modes 62, 63, 65, 66) to preserve frame alignment.
-        Returns a list of decoded normalized tick dictionaries.
+        Decodes LTP modes 61/64, Equity Quote/Full modes 62/63, and
+        Index Quote/Full modes 65/66. Quote/Full observations are marked
+        typed-only and must not update the legacy bare-ID cache.
+        Returns only validated, complete packet observations.
         """
         if not raw_data:
             return []

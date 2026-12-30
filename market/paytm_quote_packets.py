@@ -1,8 +1,9 @@
-"""Dormant Paytm Equity Quote/Full common-field decoder.
+"""Pure Paytm binary packet decoders for Equity and Index Quote/Full frames.
 
-Offsets follow the pinned pyPMClient WebSocketClient implementation. Full
-packets prepend 100 bytes of depth; this decoder intentionally omits depth.
-It performs no cache writes, routing, or network operations.
+Offsets follow the pinned pyPMClient WebSocketClient implementation. Equity
+Full packets prepend 100 bytes of depth; this helper intentionally decodes
+the common quote fields only. It performs no cache writes, routing, or network
+operations.
 """
 import math
 import struct
