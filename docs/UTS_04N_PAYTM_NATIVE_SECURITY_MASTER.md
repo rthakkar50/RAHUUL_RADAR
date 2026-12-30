@@ -702,3 +702,19 @@ Exact-head CI for bba8eec5730ea7a22d6091d3d08ef0f3e1ae7056 passed in [run 527467
 The decoder and typed cache are still dormant with respect to MarketDataManager/provider/scanner/order call sites. There is no Security Master instrument_type-to-scripType inference. Written Paytm confirmation of the Security Master filename/schema and exact instrument-to-WebSocket preference mapping remains a release gate. Legacy bare-ID cache and provider quote paths have not been migrated.
 
 Pinned SDK source used for packet offsets: https://github.com/paytmmoney/pyPMClient/blob/8f966de0becc55d0feb91fdea4123c6da7d667d7/pmClient/WebSocketClient.py
+
+## 30. Quote/Full truncated-frame regression guard — 30-Dec-2026
+
+Commit `efc516f3e2e075e723d82afa5498e3433cdd3f12` adds two focused tests in `tests/test_paytm_websocket.py` for the existing binary parser length guard:
+
+- A truncated final byte is rejected for each supported Quote/Full frame: Equity Quote (62), Equity Full (63), Index Quote (65), and Index Full (66).
+- When a valid Equity LTP packet is followed by a truncated Equity Quote or Index Full packet, the valid first observation is retained and the incomplete trailing packet is discarded.
+
+This is test-only coverage. No production parser, callback dispatch, provider routing, MarketDataManager caller, scanner, or order path was changed.
+
+Exact-head GitHub Actions validation for `efc516f3e2e075e723d82afa5498e3433cdd3f12` passed in [run 52752371462](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52752371462):
+- Python: **3,464 passed, 1,243 warnings, 358 subtests passed**.
+- Flutter: **512 tests passed**.
+- Python syntax/import integrity, backend endpoint verification, and Flutter static analysis passed. Both workflow jobs concluded `success`.
+
+**Remaining release gates are unchanged:** confirm the supported Security Master filename/schema and the exact `instrument_type -> scripType` mapping in writing with Paytm. Keep typed call sites dormant until those vendor contracts are confirmed and the callback-consumer boundary is explicitly reviewed.
