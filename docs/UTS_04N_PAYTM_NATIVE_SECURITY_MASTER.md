@@ -554,9 +554,9 @@ These paths reproduce the documented collision: in the captured candidate CSV, e
 - `tests/test_step146_market_data_manager_gateway.py` verifies the intraday service uses the shared `MarketDataManager` for historical Yahoo pre-cache. It does not exercise Paytm Security Master identities or Paytm WebSocket collision handling.
 - The parser and identity suites separately test the captured row keys and the dormant value objects. There is not yet an end-to-end manager/provider/WebSocket test proving that `ABB/NIFTY` or `ADANIENT/BANKNIFTY` survive the full subscription and cache path as distinct identities.
 
-### Required next module: MarketDataManager boundary (not yet implemented)
+### Next stage: typed adapter integration (candidate resolver scaffold implemented)
 
-1. Add a separate typed resolver that accepts only an exact Paytm Security Master catalogue result and returns `PaytmSecurityIdentity` values. It must not use raw-symbol, numeric-ID or Dhan-derived fallbacks.
+1. **Implemented in commit `a327df5982f382a227c31e7a49fa656e7618bd10`:** add a separate dormant typed candidate resolver that accepts only a parsed `PaytmSecurityMasterCatalogue` and returns `PaytmSecurityIdentity`. Contract rows use exact symbol/exchange/segment/type plus derivative expiry/strike constraints; index references use exact index-name lookup. It has no raw-symbol, numeric-ID or Dhan-derived fallback. This descriptor-only resolver does not assert catalogue approval or WebSocket mapping.
 2. Preserve the current public string-based methods and behavior until a typed WebSocket/cache adapter exists. Do not partially switch the manager to typed values while the downstream adapter still expects strings.
 3. In the future typed path, de-duplicate by the full identity key `(exchange, segment, instrument_type, security_id)`, not `security_id`.
 4. Carry the exact descriptor through subscribe, unsubscribe, reconnect restoration, LTP/volume/metadata lookup and all cache accessors. Do not call a bare-ID cache accessor from the typed path.
@@ -564,3 +564,33 @@ These paths reproduce the documented collision: in the captured candidate CSV, e
 6. Keep packet-kind association at the WebSocket boundary. If multiple active descriptors remain possible for an incoming packet, quarantine it rather than choosing a symbol from the bare ID.
 
 No MarketDataManager, provider, WebSocket, cache, order or production code was changed during this audit. The current string-ID behavior remains intact for compatibility until a separate typed adapter and its full regression suite are implemented and accepted.
+
+
+## 26. Dormant MarketDataManager candidate resolver implementation — 30-Dec-2026
+
+The first typed-identity boundary was added in commit `a327df5982f382a227c31e7a49fa656e7618bd10` to `market/market_data_manager.py`, with dedicated tests in `tests/test_paytm_market_data_manager_identity.py`.
+
+### Resolver contract
+
+- `MarketDataManager._resolve_paytm_candidate_identity(...)` is an additive static helper. It requires an actual `PaytmSecurityMasterCatalogue`; arbitrary lists or raw provider results are rejected.
+- Contract candidates require exact `exchange`, `segment`, `instrument_type`, and `symbol`. The existing catalogue's unique resolver enforces exact derivative expiry and option strike requirements and raises when the result is missing or ambiguous.
+- Index-reference candidates (`instrument_type="I"`) use `find_index_by_name` with the requested exchange, require a blank segment, reject symbol-based fallback, and fail when the exact index-name result is missing or ambiguous.
+- The selected record is converted to `PaytmSecurityIdentity(exchange, segment, instrument_type, security_id)`. The raw Security Master `security_id` remains a string. No WebSocket `scripType` is inferred or produced.
+- The method is explicitly a candidate descriptor helper. A parsed catalogue with `PENDING_INDEPENDENT_REVIEW` and `SOURCE_NOT_AUTHENTICATED` can be used by offline tests, but that result is not approval to use the candidate as production market data.
+
+### Regression coverage and compatibility boundary
+
+Seven new tests cover:
+1. `ABB` equity and `NIFTY` index reference both having ID `13` while producing distinct identity keys.
+2. `ADANIENT` and `BANKNIFTY` both having ID `25` while producing distinct identity keys.
+3. Missing and ambiguous contract results failing closed.
+4. Index resolution requiring a blank segment and exact `index_name`.
+5. Contract resolution requiring a symbol and segment.
+6. Rejection of a non-catalogue input object.
+7. Candidate resolution preserving explicit pending/unverified source-approval state.
+
+No existing public string-ID method was altered: `subscribe`, `unsubscribe`, `get_last_price`, `get_volume`, `get_live_quote`, provider cache accessors and WebSocket subscription behavior remain unchanged. No current call site invokes the helper; no identity is sent to Paytm WebSocket or order routing.
+
+The exact-head repository CI for commit `a327df5982f382a227c31e7a49fa656e7618bd10` passed in [run 52721245068](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52721245068): Python **3,425 passed, 1,243 warnings, 358 subtests passed**; Flutter **512 tests passed** and static analysis passed.
+
+**Next gated work:** a typed subscription/cache adapter and end-to-end manager/provider/WebSocket tests remain unimplemented. They must preserve identity through subscribe, unsubscribe, reconnect, packet-kind correlation and cache access; no bare-ID guess may re-enter the typed path. This work still requires Paytm's written Security Master schema and instrument-to-WebSocket mapping confirmation before any live integration.
