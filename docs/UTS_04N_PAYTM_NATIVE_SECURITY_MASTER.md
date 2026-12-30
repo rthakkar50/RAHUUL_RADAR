@@ -310,3 +310,26 @@ All repeated symbol groups are OPTIDX: NSE D 880 and BSE D 650. Each group has d
 Derivative expiry timestamps have two observed time values: 14:00:00 and 00:00:00. Their timezone and contractual meaning remain unconfirmed; retain raw strings and do not silently normalize them. Numeric syntax checks do not establish tick-size scale or lot-size semantics.
 
 Full CI run [52317701170](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52317701170) passed both Python and Flutter jobs at head 442fccf. This includes the intermediate redirect nonstandard TLS-port rejection regression. The workflow produced no downloadable artifacts. The independent data audit is not an execution of the repository parser on the full CSV: exact-commit raw source retrieval from the container failed at DNS. Production catalogue approval, source authenticity, supported filename/field semantics and provider migration remain pending.
+
+
+## 16. Strict unique-resolution gate — 30-Dec-2026
+
+A read-only code review of the first unique-symbol resolver found that an option symbol could be resolved from a single row without requiring expiry/strike context. That behavior was too weak for derivatives: uniqueness of the symbol in one snapshot is not itself a complete contract identity.
+
+The resolver now fails closed unless:
+- `instrument_type` is explicitly supplied for every contract resolution;
+- `FUTIDX` and `FUTSTK` resolutions include an exact source `expiry_date`;
+- `OPTIDX` and `OPTSTK` resolutions include exact source `expiry_date` and `strike_price`;
+- `I` index-reference rows are rejected by the executable-contract resolver;
+- the scoped lookup returns exactly one candidate. Zero and multiple matches raise `PaytmSecurityMasterResolutionError`.
+
+The generic `find_by_symbol()` API remains a multi-candidate inspection helper; it intentionally does not select a row. Explicit `ES` equity resolution remains supported when its instrument type, exchange and segment are supplied.
+
+Regression coverage includes missing instrument type, missing option expiry, missing option strike, missing futures expiry, duplicate candidates after all required filters, index-reference rejection and a positive equity-resolution case.
+
+Validation on PR head `afde0706814ff0f02c409954b8b695a0db1c9ec8`:
+- GitHub Actions Python suite: **3,396 passed, 358 subtests passed**.
+- Flutter suite: **512 tests passed**; static analysis passed.
+- Python syntax/import and backend endpoint verification passed.
+
+These tests validate the parser and resolver code; they do not approve the source or execution catalogue. The captured CSV/receipt remains `PENDING_INDEPENDENT_REVIEW`; the authenticated Paytm Security Master filename/field semantics are still an external gate. No `PaytmMoneyProvider` mapping, quote/WebSocket/order path, production configuration or deployment is changed by this resolver fix.
