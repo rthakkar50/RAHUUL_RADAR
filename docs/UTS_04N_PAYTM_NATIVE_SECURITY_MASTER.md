@@ -430,3 +430,10 @@ A read-only audit traced the official binary LTP frame through the current WebSo
 The future WebSocket adapter must preserve enough identity from both directions: typed outgoing preferences, reconnect state, packet-kind/type normalization, and a composite cache key. It must also confirm with Paytm whether every broadcast packet family provides enough information to map a tick back to the requested exchange/segment when the payload itself contains only `security_id` and packet-kind context. If a packet cannot be uniquely mapped to the active typed subscription registry, drop/quarantine it rather than writing it to a symbol cache. Add synthetic binary-frame regression tests for an equity packet and an index packet sharing ID `13`, and for `ADANIENT`/`BANKNIFTY` sharing ID `25`; verify that both typed observations remain distinct and do not overwrite one another. Do not assume that the binary packet's current byte code fully identifies the `scripType` of every ETF/FUTURE/OPTION stream; validate those mappings with Paytm before enabling them.
 
 This is a code-audit finding and acceptance requirement only. No WebSocket decoder, subscription or cache code was modified.
+
+
+## 22. Strict receipt row-count typing — 30-Dec-2026
+
+The receipt verifier now requires `csv_row_count` to be an exact positive Python integer before comparing it with the structurally inspected CSV row count. This deliberately rejects booleans (`True == 1` in Python), floats and non-positive values that could otherwise pass a loose equality comparison or represent malformed sidecar metadata.
+
+A regression test builds a valid one-row CSV capture, replaces the sidecar's integer row count with boolean `true`, and confirms that `verify_paytm_security_master_capture()` rejects it. This complements the malformed final-URL/redirect-entry tests in §17. The guard changes receipt metadata validation only; it does not change CSV parsing, source-authentication status, provider routing or order behavior.
