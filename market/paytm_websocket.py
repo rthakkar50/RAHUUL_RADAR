@@ -575,7 +575,7 @@ class PaytmLiveBroadcast:
         return ticks
 
     def _resolve_typed_preference_for_tick(
-        self, item: Dict[str, Any]
+        self, item: Dict[str, Any], *, packet_kind_verified: bool = False
     ) -> Optional[PaytmWebSocketPreference]:
         """Resolve a tick only when packet kind selects one active typed preference.
 
@@ -593,6 +593,10 @@ class PaytmLiveBroadcast:
             if preference.identity.security_id == security_id
         ]
         if not candidates:
+            return None
+
+        if not packet_kind_verified:
+            self.typed_tick_quarantine_count += 1
             return None
 
         packet_kind = item.get("_paytm_packet_kind")
@@ -622,6 +626,7 @@ class PaytmLiveBroadcast:
         try:
             data: Optional[Dict[str, Any]] = None
             items: List[Dict[str, Any]] = []
+            packet_kind_verified = False
 
             # 1. Text message
             if isinstance(message, str):
@@ -661,6 +666,7 @@ class PaytmLiveBroadcast:
                         return
                     items = decoded_ticks
                     data = {"data": decoded_ticks}
+                    packet_kind_verified = True
 
             if not data or not isinstance(data, dict):
                 return
@@ -682,7 +688,9 @@ class PaytmLiveBroadcast:
 
                         # Resolve typed identity only from the binary packet kind.
                         # Text/JSON messages cannot claim this internal marker.
-                        typed_preference = self._resolve_typed_preference_for_tick(item)
+                        typed_preference = self._resolve_typed_preference_for_tick(
+                            item, packet_kind_verified=packet_kind_verified
+                        )
                         typed_key = (
                             typed_preference.preference_key
                             if typed_preference is not None

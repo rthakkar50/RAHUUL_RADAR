@@ -264,7 +264,7 @@ class TestWebSocketWatchdog:
 
         ws_client._on_message(
             None,
-            '{"data": [{"security_id": "13", "last_price": 100.25}]}',
+            '{"data": [{"security_id": "13", "last_price": 100.25, "_paytm_packet_kind": "EQUITY"}]}',
         )
 
         assert ws_client.get_cached_ltp_for_preference(equity) == 0.0
