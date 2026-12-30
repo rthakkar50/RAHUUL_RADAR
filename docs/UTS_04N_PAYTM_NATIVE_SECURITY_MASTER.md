@@ -374,7 +374,7 @@ References:
 
 A focused raw-catalogue audit expanded the eight repeated `security_id` groups. Every repeated ID in this capture is shared between an `ES` equity contract candidate and an `I` index-reference row; seven pairs are NSE and one pair crosses NSE/BSE:
 
-| `security_id` | Executable candidate row | Non-executable index-reference row |
+| `security_id` | Segment-bound ES equity contract candidate | Non-executable index-reference row |
 |---:|---|---|
 | `13` | NSE / E / ES — `ABB` | NSE / blank segment / I — `NIFTY` |
 | `25` | NSE / E / ES — `ADANIENT` | NSE / blank segment / I — `BANKNIFTY` |
