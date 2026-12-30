@@ -589,8 +589,40 @@ Seven new tests cover:
 6. Rejection of a non-catalogue input object.
 7. Candidate resolution preserving explicit pending/unverified source-approval state.
 
-No existing public string-ID method was altered: `subscribe`, `unsubscribe`, `get_last_price`, `get_volume`, `get_live_quote`, provider cache accessors and WebSocket subscription behavior remain unchanged. No current call site invokes the helper; no identity is sent to Paytm WebSocket or order routing.
+The legacy public string-ID methods and bare-ID cache behavior remain unchanged. An additive dormant typed WebSocket subscription API was subsequently added (see §27); no existing call site invokes the resolver or typed API, and no identity is sent through MarketDataManager, provider quote/cache or order paths.
 
 The exact-head repository CI for commit `a327df5982f382a227c31e7a49fa656e7618bd10` passed in [run 52721245068](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52721245068): Python **3,425 passed, 1,243 warnings, 358 subtests passed**; Flutter **512 tests passed** and static analysis passed.
 
-**Next gated work:** a typed subscription/cache adapter and end-to-end manager/provider/WebSocket tests remain unimplemented. They must preserve identity through subscribe, unsubscribe, reconnect, packet-kind correlation and cache access; no bare-ID guess may re-enter the typed path. This work still requires Paytm's written Security Master schema and instrument-to-WebSocket mapping confirmation before any live integration.
+**Next gated work:** the dormant typed subscription/reconnect registry is implemented in §27, but typed packet-kind routing, identity-keyed LTP/volume/metadata caches and typed cache accessors are not. The next safe stage must keep MarketDataManager from converting typed descriptors back to bare IDs, add packet-kind matching and ambiguity quarantine, and cover ABB/NIFTY plus ADANIENT/BANKNIFTY through the typed cache path. This work still requires Paytm's written Security Master schema and instrument-to-WebSocket mapping confirmation before any live caller is enabled.
+
+## 27. Dormant typed WebSocket subscription and reconnect scaffold — 30-Dec-2026
+
+The first isolated WebSocket subscription boundary was added in commit `266d58af18a60e3af09456ca2a3f92d86de86677` to `market/paytm_websocket.py`, with four regression tests in `tests/test_paytm_websocket.py`. A follow-up compatibility fix is in commit `c01e65ac3587caa5b08e37cf341ccdc94110ebea`.
+
+### Typed subscription behavior
+
+- `PaytmLiveBroadcast.typed_subscribed_preferences` is a separate registry keyed by the complete `PaytmWebSocketPreference.preference_key`, including exchange, segment, Security Master instrument type, raw security ID, explicit WebSocket scrip type and mode.
+- `subscribe_preferences(...)` accepts only `PaytmWebSocketPreference` values. It does not accept numeric IDs or raw symbols, perform Security Master lookup, infer an exchange, or translate a Security Master `instrument_type` into a WebSocket `scripType`.
+- `unsubscribe_preferences(...)` removes only the exact typed preference keys supplied. Two descriptors with the same numeric ID but distinct identity keys are retained separately.
+- `_send_typed_subscription(...)` serializes the preference through its explicit `to_payload()` contract. Its deduplication key is the full local preference identity, not `scripId` alone.
+- `_on_open()` restores the typed preference registry separately from the legacy string-ID registry. The typed registry survives disconnect/reconnect; the existing `subscribed_instruments: set[str]` and legacy `subscribe(List[str])` / `unsubscribe(List[str])` behavior remain intact.
+- This API has no current MarketDataManager/provider caller. It does not modify provider quote lookup, order routing, authentication, or the legacy bare-ID quote caches.
+
+### Regression coverage and exact-head validation
+
+Four tests verify:
+1. ABB equity and NIFTY index reference may both use ID `13` and are sent as two distinct typed preferences; repeated copies of the exact same preference are deduplicated.
+2. Typed unsubscribe removes only the exact ABB preference and leaves NIFTY registered.
+3. Reconnect replay restores the exact typed preferences independently of legacy string-ID subscriptions.
+4. Non-typed inputs are rejected.
+
+The first exact-head CI attempt for commit `266d58a` exposed one backward-compatibility issue: adding a typed-subscription count to the existing diagnostics payload broke a strict telemetry schema test (3,428 passed, one failed). Commit `c01e65a` removed only that additive diagnostics field; the typed subscription registry and methods remain unchanged. The corrected exact-head CI passed in [run 52724990754](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52724990754): Python **3,429 passed, 1,243 warnings, 358 subtests passed**; Flutter **512 tests passed**; static analysis, syntax/import checks and backend endpoint verification passed. Both workflow jobs concluded `success`.
+
+### Deliberate limitations — not production-ready
+
+- The binary parser still discards the packet-kind byte after decoding; no typed packet-to-preference association or ambiguity quarantine is implemented yet.
+- LTP, volume and tick metadata caches are still keyed by bare `security_id`. The new subscription registry is not a typed quote/cache solution and must not be used to consume the legacy cache.
+- The existing manager still resolves and de-duplicates `List[str]` IDs. No current manager/provider/quote/order path is wired to the typed API.
+- No Paytm Security Master filename/schema approval or `instrument_type -> scripType` mapping is asserted. Caller-supplied preferences in tests are fixtures only, not vendor authorization.
+
+The next implementation unit is the isolated typed packet/cache boundary: preserve the packet kind, match a tick only when exactly one active typed preference can own it, quarantine missing/ambiguous matches, and store/read LTP/volume/metadata by the full preference identity. Only after those offline tests pass should a separate MarketDataManager integration be considered; production use remains gated by written Paytm confirmation.
