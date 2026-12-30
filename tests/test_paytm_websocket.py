@@ -314,7 +314,7 @@ class TestWebSocketWatchdog:
         ticks = PaytmLiveBroadcast.parse_binary_packets(ltp + quote + full)
 
         assert len(ticks) == 3
-        assert ticks[0]["_paytm_mode_type"] if "_paytm_mode_type" in ticks[0] else "LTP" == "LTP"
+        assert "_paytm_mode_type" not in ticks[0]
         assert ticks[1]["_paytm_packet_kind"] == "EQUITY"
         assert ticks[1]["_paytm_mode_type"] == "QUOTE"
         assert ticks[1]["volume"] == 4_000_000_000
@@ -410,3 +410,23 @@ class TestWebSocketWatchdog:
         assert ws_client.get_cached_tick_metadata_for_preference(quote) is None
         assert quote.preference_key not in ws_client.typed_vol_cache
         assert ws_client.typed_tick_quarantine_count == 1
+
+    def test_quote_volume_refreshes_when_price_and_timestamp_are_unchanged(self, ws_client):
+        quote = PaytmWebSocketPreference(
+            PaytmSecurityIdentity("NSE", "E", "ES", "13"),
+            "NSE", "EQUITY", mode_type="QUOTE",
+        )
+        assert ws_client.subscribe_preferences([quote]) is True
+
+        ws_client._on_message(
+            None,
+            self._binary_equity_quote_packet(62, 100.25, 13, 1_000),
+        )
+        ws_client._on_message(
+            None,
+            self._binary_equity_quote_packet(62, 100.25, 13, 2_000),
+        )
+
+        assert ws_client.get_cached_ltp_for_preference(quote) == 100.25
+        assert ws_client.typed_vol_cache[quote.preference_key] == 2_000
+        assert ws_client.get_cached_tick_metadata_for_preference(quote)["volume"] == 2_000

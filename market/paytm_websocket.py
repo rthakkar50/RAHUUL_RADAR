@@ -774,7 +774,15 @@ class PaytmLiveBroadcast:
                                     and exchange_ts == typed_existing_ts
                                     and valid_price == typed_existing.get("price")
                                 ):
-                                    typed_drop = True
+                                    # Quote/Full carries cumulative volume. A volume
+                                    # change is meaningful even when price/time are flat.
+                                    previous_volume = typed_existing.get("volume")
+                                    if (
+                                        typed_preference.mode_type == "LTP"
+                                        or parsed_volume is None
+                                        or parsed_volume == previous_volume
+                                    ):
+                                        typed_drop = True
 
                             if not typed_drop:
                                 if parsed_volume is not None:
