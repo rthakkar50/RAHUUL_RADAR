@@ -645,4 +645,30 @@ The current typed packet/cache code head `a0fb89d4141f4bdd05d375f6fe83563e93e587
 - The existing manager still resolves and de-duplicates legacy `List[str]` IDs. No current MarketDataManager/provider/quote/order path is wired to the typed API.
 - No Paytm Security Master filename/schema approval or `instrument_type -> scripType` mapping is asserted. Caller-supplied preferences in tests are fixtures only, not vendor authorization.
 
-**Next gated stage:** add a dormant typed pass-through at the MarketDataManager boundary and test that it preserves the complete preference descriptors without falling back to `List[str]`; keep provider quote reads and execution unchanged. Any live caller remains blocked on written Paytm confirmation of the supported Security Master filename/schema and the instrument-to-WebSocket mapping.
+**Next gated stage:** the dormant MarketDataManager typed pass-through is now implemented and tested in §28. No scanner/provider call site uses it. Further live use remains blocked on written Paytm confirmation of the supported Security Master filename/schema and the instrument-to-WebSocket mapping.
+
+## 28. Dormant MarketDataManager typed Paytm pass-through — 30-Dec-2026
+
+A separate typed MarketDataManager boundary was added in code commit `70a18eec623ec0dd37f86f5cd98e13026ef79861` to `market/market_data_manager.py`, with five focused regression tests in `tests/test_paytm_market_data_manager_identity.py`. Test placement was corrected in `719ca83e40aaced742b24e6727446f250da21ef4` so all five methods are discovered within the existing unittest class.
+
+### Manager APIs
+
+- `subscribe_paytm_preferences(preferences)` validates explicit `PaytmWebSocketPreference` descriptors and passes the descriptor objects through unchanged to `ws_cache.subscribe_preferences(...)`. It does not resolve symbols, convert to string IDs, or apply another de-duplication key.
+- `unsubscribe_paytm_preferences(preferences)` sends the exact descriptors through to `ws_cache.unsubscribe_preferences(...)`.
+- `get_paytm_ltp_for_preference(preference)`, `get_paytm_volume_for_preference(preference)` and `get_paytm_tick_metadata_for_preference(preference)` call only the corresponding typed cache accessors using the exact preference object.
+- If the typed WebSocket method is absent, subscribe/unsubscribe return `False`; typed reads return neutral defaults (`0.0`, `0`, `None`). No method falls back to legacy `subscribe(List[str])`, `get_cached_ltp(security_id)` or symbol-based quote APIs.
+- The typed Paytm Manager boundary returns unavailable while `market_provider == "angel"`. Existing generic `subscribe(symbols)`, `unsubscribe(symbols)`, `get_last_price(symbol)`, `get_volume(symbol)` and quote methods were not altered.
+- No existing scanner, provider quote or order path calls these new methods. This is a dormant pass-through boundary, not a live routing migration.
+
+### Regression coverage and exact-head CI
+
+Five manager tests verify:
+1. ABB equity and NIFTY index descriptors sharing ID `13` pass through unchanged as two distinct objects, and typed unsubscribe targets only the supplied preference.
+2. Typed LTP/volume/metadata reads pass the exact original preference descriptor to the respective cache method.
+3. A legacy-only WebSocket object does not receive any fallback subscribe/unsubscribe or bare-ID cache calls.
+4. The typed Paytm boundary remains unavailable in Angel provider mode.
+5. Non-`PaytmWebSocketPreference` values are rejected.
+
+The corrected exact-head CI for code/test head `719ca83e40aaced742b24e6727446f250da21ef4` passed in [run 52729897754](https://github.com/rthakkar50/RAHUUL_RADAR/actions/runs/52729897754): Python **3,439 passed, 1,243 warnings, 358 subtests passed**; Flutter **512 tests passed**; syntax/import integrity, backend endpoint verification and static analysis passed. Both workflow jobs concluded `success`.
+
+**Remaining gates:** no current live caller is enabled. The typed volume cache remains unpopulated by the current LTP-only binary decoder; Quote/Full volume decoding is pending. Written Paytm confirmation of Security Master schema/filename and the exact `instrument_type -> scripType` mapping remains required before any live MarketDataManager subscription can be authorized.
