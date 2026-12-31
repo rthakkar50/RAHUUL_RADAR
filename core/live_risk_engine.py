@@ -755,6 +755,8 @@ class DailyRiskTracker:
             conn = self._get_connection(timeout=5.0)
             try:
                 conn.row_factory = sqlite3.Row
+                # Keep all four SELECTs on one SQLite read snapshot.
+                conn.execute("BEGIN")
                 c = conn.cursor()
 
                 c.execute("SELECT * FROM daily_state WHERE trade_date = ?", (self._today,))
@@ -822,6 +824,7 @@ class DailyRiskTracker:
                         "product": r["product"] or "I",
                         "trade_date": r["trade_date"],
                     }
+                conn.commit()
             finally:
                 conn.close()
 
