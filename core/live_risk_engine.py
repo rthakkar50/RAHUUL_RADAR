@@ -733,78 +733,129 @@ class DailyRiskTracker:
         finally:
             conn.close()
 
-    def _load_today_from_db(self):
+    def _load_today_from_db(self) -> bool:
+        """Loads all persisted risk state atomically; a failed read leaves trading fail-closed."""
         try:
+            loaded_daily_state = {
+                "daily_realized_pnl": 0.0,
+                "orders_today": 0,
+                "consecutive_losses": 0,
+                "kill_switch": False,
+                "auto_trading": True,
+                "_kill_switch_episode": 0,
+                "_daily_loss_halted": False,
+                "_daily_loss_episode": 0,
+                "_consec_loss_halted": False,
+                "_consec_loss_episode": 0,
+            }
+            loaded_open_positions: Dict[str, Dict[str, Any]] = {}
+            loaded_account_daily_states: Dict[str, Dict[str, Any]] = {}
+            loaded_account_open_positions: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
             conn = self._get_connection(timeout=5.0)
-            conn.row_factory = sqlite3.Row
-            c = conn.cursor()
+            try:
+                conn.row_factory = sqlite3.Row
+                c = conn.cursor()
 
-            c.execute("SELECT * FROM daily_state WHERE trade_date = ?", (self._today,))
-            row = c.fetchone()
-            if row:
-                row_keys = set(row.keys())
-                self.daily_realized_pnl  = float(row["realized_pnl"] or 0.0)
-                self.orders_today        = int(row["orders_count"] or 0)
-                self.consecutive_losses  = int(row["consecutive_losses"] or 0)
-                self.kill_switch         = bool(row["kill_switch"])
-                self.auto_trading        = bool(row["auto_trading"])
-                if "kill_switch_episode" in row_keys:
-                    self._kill_switch_episode = int(row["kill_switch_episode"] or 0)
-                if "daily_loss_halted" in row_keys:
-                    self._daily_loss_halted = bool(row["daily_loss_halted"] or 0)
-                if "daily_loss_episode" in row_keys:
-                    self._daily_loss_episode = int(row["daily_loss_episode"] or 0)
-                if "consec_loss_halted" in row_keys:
-                    self._consec_loss_halted = bool(row["consec_loss_halted"] or 0)
-                if "consec_loss_episode" in row_keys:
-                    self._consec_loss_episode = int(row["consec_loss_episode"] or 0)
+                c.execute("SELECT * FROM daily_state WHERE trade_date = ?", (self._today,))
+                row = c.fetchone()
+                if row:
+                    row_keys = set(row.keys())
+                    loaded_daily_state.update({
+                        "daily_realized_pnl": float(row["realized_pnl"] or 0.0),
+                        "orders_today": int(row["orders_count"] or 0),
+                        "consecutive_losses": int(row["consecutive_losses"] or 0),
+                        "kill_switch": bool(row["kill_switch"]),
+                        "auto_trading": bool(row["auto_trading"]),
+                    })
+                    if "kill_switch_episode" in row_keys:
+                        loaded_daily_state["_kill_switch_episode"] = int(row["kill_switch_episode"] or 0)
+                    if "daily_loss_halted" in row_keys:
+                        loaded_daily_state["_daily_loss_halted"] = bool(row["daily_loss_halted"] or 0)
+                    if "daily_loss_episode" in row_keys:
+                        loaded_daily_state["_daily_loss_episode"] = int(row["daily_loss_episode"] or 0)
+                    if "consec_loss_halted" in row_keys:
+                        loaded_daily_state["_consec_loss_halted"] = bool(row["consec_loss_halted"] or 0)
+                    if "consec_loss_episode" in row_keys:
+                        loaded_daily_state["_consec_loss_episode"] = int(row["consec_loss_episode"] or 0)
 
-            c.execute("SELECT * FROM open_positions")
-            for r in c.fetchall():
-                self.open_positions[r["symbol"]] = {
-                    "qty":         int(r["qty"]),
-                    "entry_price": float(r["entry_price"]),
-                    "stop_loss":   float(r["stop_loss"]) if r["stop_loss"] is not None else 0.0,
-                    "sector":      r["sector"] or "GENERAL",
-                    "product":     r["product"] or "I",
-                    "trade_date":  r["trade_date"],
-                }
+                c.execute("SELECT * FROM open_positions")
+                for r in c.fetchall():
+                    loaded_open_positions[r["symbol"]] = {
+                        "qty": int(r["qty"]),
+                        "entry_price": float(r["entry_price"]),
+                        "stop_loss": float(r["stop_loss"]) if r["stop_loss"] is not None else 0.0,
+                        "sector": r["sector"] or "GENERAL",
+                        "product": r["product"] or "I",
+                        "trade_date": r["trade_date"],
+                    }
 
-            c.execute("SELECT * FROM account_daily_state WHERE trade_date = ?", (self._today,))
-            for r in c.fetchall():
-                acc_id = str(r["account_id"] or "").strip()
-                if not acc_id or acc_id.upper() == "PRIMARY":
-                    continue
-                self._account_daily_states[acc_id] = {
-                    "trade_date": self._today,
-                    "daily_realized_pnl": float(r["realized_pnl"] or 0.0),
-                    "orders_today": int(r["orders_count"] or 0),
-                    "consecutive_losses": int(r["consecutive_losses"] or 0),
-                    "kill_switch": bool(r["kill_switch"]),
-                    "auto_trading": bool(r["auto_trading"]),
-                    "kill_switch_episode": int(r["kill_switch_episode"] or 0),
-                    "daily_loss_halted": bool(r["daily_loss_halted"] or 0),
-                    "daily_loss_episode": int(r["daily_loss_episode"] or 0),
-                    "consec_loss_halted": bool(r["consec_loss_halted"] or 0),
-                    "consec_loss_episode": int(r["consec_loss_episode"] or 0),
-                }
+                c.execute("SELECT * FROM account_daily_state WHERE trade_date = ?", (self._today,))
+                for r in c.fetchall():
+                    acc_id = str(r["account_id"] or "").strip()
+                    if not acc_id or acc_id.upper() == "PRIMARY":
+                        continue
+                    loaded_account_daily_states[acc_id] = {
+                        "trade_date": self._today,
+                        "daily_realized_pnl": float(r["realized_pnl"] or 0.0),
+                        "orders_today": int(r["orders_count"] or 0),
+                        "consecutive_losses": int(r["consecutive_losses"] or 0),
+                        "kill_switch": bool(r["kill_switch"]),
+                        "auto_trading": bool(r["auto_trading"]),
+                        "kill_switch_episode": int(r["kill_switch_episode"] or 0),
+                        "daily_loss_halted": bool(r["daily_loss_halted"] or 0),
+                        "daily_loss_episode": int(r["daily_loss_episode"] or 0),
+                        "consec_loss_halted": bool(r["consec_loss_halted"] or 0),
+                        "consec_loss_episode": int(r["consec_loss_episode"] or 0),
+                    }
 
-            c.execute("SELECT * FROM account_open_positions")
-            for r in c.fetchall():
-                acc_id = str(r["account_id"] or "").strip()
-                if not acc_id or acc_id.upper() == "PRIMARY":
-                    continue
-                self._account_open_positions.setdefault(acc_id, {})[r["symbol"]] = {
-                    "qty": int(r["qty"]),
-                    "entry_price": float(r["entry_price"]),
-                    "stop_loss": float(r["stop_loss"]) if r["stop_loss"] is not None else 0.0,
-                    "sector": r["sector"] or "GENERAL",
-                    "product": r["product"] or "I",
-                    "trade_date": r["trade_date"],
-                }
-            conn.close()
+                c.execute("SELECT * FROM account_open_positions")
+                for r in c.fetchall():
+                    acc_id = str(r["account_id"] or "").strip()
+                    if not acc_id or acc_id.upper() == "PRIMARY":
+                        continue
+                    loaded_account_open_positions.setdefault(acc_id, {})[r["symbol"]] = {
+                        "qty": int(r["qty"]),
+                        "entry_price": float(r["entry_price"]),
+                        "stop_loss": float(r["stop_loss"]) if r["stop_loss"] is not None else 0.0,
+                        "sector": r["sector"] or "GENERAL",
+                        "product": r["product"] or "I",
+                        "trade_date": r["trade_date"],
+                    }
+            finally:
+                conn.close()
+
+            # Publish the new snapshot only after every required query and row conversion succeeds.
+            self.daily_realized_pnl = loaded_daily_state["daily_realized_pnl"]
+            self.orders_today = loaded_daily_state["orders_today"]
+            self.consecutive_losses = loaded_daily_state["consecutive_losses"]
+            self.kill_switch = loaded_daily_state["kill_switch"]
+            self.auto_trading = loaded_daily_state["auto_trading"]
+            self._kill_switch_episode = loaded_daily_state["_kill_switch_episode"]
+            self._daily_loss_halted = loaded_daily_state["_daily_loss_halted"]
+            self._daily_loss_episode = loaded_daily_state["_daily_loss_episode"]
+            self._consec_loss_halted = loaded_daily_state["_consec_loss_halted"]
+            self._consec_loss_episode = loaded_daily_state["_consec_loss_episode"]
+            self.open_positions.clear()
+            self.open_positions.update(loaded_open_positions)
+            self._account_daily_states.clear()
+            self._account_daily_states.update(loaded_account_daily_states)
+            self._account_open_positions.clear()
+            self._account_open_positions.update(loaded_account_open_positions)
+            return True
         except Exception as e:
-            logger.warning(f"DailyRiskTracker could not load from DB: {e}")
+            self._persistence_fault_unresolved = True
+            self.kill_switch = True
+            self.auto_trading = False
+            logger.critical(
+                f"CRITICAL: DailyRiskTracker could not load the complete persisted risk state "
+                f"({type(e).__name__}); forcing fail-closed trading state."
+            )
+            self._write_kill_switch_fault_marker(
+                trade_date=self._today,
+                reason="risk_state_db_load_failed",
+            )
+            return False
         finally:
             self._apply_kill_switch_fault_marker_on_startup()
 
@@ -2419,41 +2470,91 @@ class DailyRiskTracker:
     def deactivate_kill_switch(self):
         with self._dispatch_gate:
             with self._lock:
+                if self._persistence_fault_unresolved or self._read_kill_switch_fault_marker() is not None:
+                    self.kill_switch = True
+                    self.auto_trading = False
+                    self._persistence_fault_unresolved = True
+                    raise RuntimeError(
+                        "Cannot deactivate kill switch while a persistence fault is unresolved; "
+                        "reconcile the persisted risk state first."
+                    )
+
                 self._ensure_current_trading_date_locked()
-                prev_ks = self.kill_switch
-                prev_auto = self.auto_trading
-                prev_fault = self._persistence_fault_unresolved
                 self.kill_switch = False
-                self.auto_trading = True   # re-enable trading together with kill switch reset
+                self.auto_trading = True
                 if not self._persist_daily_state():
-                    self.kill_switch = True if (prev_ks or prev_fault) else prev_ks
-                    self.auto_trading = False if (prev_ks or prev_fault) else prev_auto
+                    self.kill_switch = True
+                    self.auto_trading = False
                     self._persistence_fault_unresolved = True
                     self._write_kill_switch_fault_marker(
                         trade_date=self._today,
                         reason="kill_switch_deactivate_persist_failed",
                     )
                     raise RuntimeError("Cannot deactivate kill switch: primary daily_state persistence failed.")
+
+                if not self._clear_kill_switch_fault_marker():
+                    self.kill_switch = True
+                    self.auto_trading = False
+                    self._persistence_fault_unresolved = True
+                    self._persist_daily_state()
+                    self._write_kill_switch_fault_marker(
+                        trade_date=self._today,
+                        reason="kill_switch_fault_marker_clear_failed",
+                    )
+                    raise RuntimeError("Cannot deactivate kill switch: persistence fault marker could not be cleared.")
+
                 self._persistence_fault_unresolved = False
-                self._clear_kill_switch_fault_marker()
                 logger.info("🟢 Kill switch deactivated. Auto trading re-enabled.")
 
     def reconcile_kill_switch_persistence_fault(self) -> bool:
         """
-        Explicitly reconciles an unresolved kill-switch persistence fault by persisting
-        the protective kill_switch=True state to SQLite before clearing the fault marker.
+        Reloads the complete persisted risk snapshot, persists a protective kill-switch
+        state, and clears the independent fault marker only after every step succeeds.
         """
         with self._dispatch_gate:
             with self._lock:
-                self._ensure_current_trading_date_locked()
+                self._persistence_fault_unresolved = True
+                self.kill_switch = True
+                self.auto_trading = False
+                try:
+                    self._ensure_current_trading_date_locked()
+                except Exception as e:
+                    logger.critical(
+                        f"Cannot reconcile risk state after trading-date check failed ({type(e).__name__})."
+                    )
+                    self._write_kill_switch_fault_marker(
+                        trade_date=self._today,
+                        reason="risk_state_reconcile_date_check_failed",
+                    )
+                    return False
+
+                if not self._load_today_from_db():
+                    self.kill_switch = True
+                    self.auto_trading = False
+                    self._persistence_fault_unresolved = True
+                    return False
+
+                # The reload may contain a previously persisted non-halted state. Reassert
+                # and persist the global protection before allowing the marker to be removed.
                 self.kill_switch = True
                 self.auto_trading = False
                 if not self._persist_daily_state():
                     self._persistence_fault_unresolved = True
+                    self._write_kill_switch_fault_marker(
+                        trade_date=self._today,
+                        reason="risk_state_reconcile_persist_failed",
+                    )
                     return False
+
+                if not self._clear_kill_switch_fault_marker():
+                    self._persistence_fault_unresolved = True
+                    self.kill_switch = True
+                    self.auto_trading = False
+                    logger.critical("Risk-state reconciliation persisted, but the independent fault marker remains.")
+                    return False
+
                 self._persistence_fault_unresolved = False
-                self._clear_kill_switch_fault_marker()
-                logger.info("Reconciled kill-switch persistence fault with primary DB (kill_switch remains active).")
+                logger.info("Reconciled kill-switch persistence fault; full risk state reloaded and kill switch remains active.")
                 return True
 
     def disable_auto_trading(self):
