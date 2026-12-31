@@ -446,3 +446,197 @@ class TestDailyRiskTracker:
                     "open_trade_count", "total_open_exposure", "kill_switch", "auto_trading"]
         for k in expected:
             assert k in snap
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RISK-004 — Fail-closed startup and persisted-state reconciliation
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestDailyRiskTrackerPersistenceRecovery:
+    def test_db_load_failure_fails_closed_and_survives_restart(self, tracker, monkeypatch):
+        import json
+        import sqlite3
+        from core.live_risk_engine import DailyRiskTracker
+
+        def fail_connection(*, timeout=10.0):
+            raise sqlite3.OperationalError("simulated database read failure")
+
+        monkeypatch.setattr(tracker, "_get_connection", fail_connection)
+        assert tracker._load_today_from_db() is False
+
+        marker_path = tracker._kill_switch_fault_path
+        assert marker_path and os.path.isfile(marker_path)
+        marker = json.loads(open(marker_path, "r", encoding="utf-8").read())
+        assert marker["kill_switch"] is True
+        assert marker["auto_trading"] is False
+        assert marker["reason"] == "risk_state_db_load_failed"
+        assert tracker.has_unresolved_persistence_fault() is True
+        assert tracker.kill_switch is True
+        assert tracker.auto_trading is False
+
+        # A fresh tracker sees the independent marker even when SQLite is readable again.
+        restarted = DailyRiskTracker(db_path=tracker.db_path)
+        assert restarted.has_unresolved_persistence_fault() is True
+        assert restarted.kill_switch is True
+        assert restarted.auto_trading is False
+
+    def test_partial_load_failure_does_not_publish_incomplete_snapshot(self, tracker, monkeypatch):
+        import sqlite3
+
+        # Persist a distinguishable snapshot, then deliberately diverge in-memory state.
+        tracker.daily_realized_pnl = -420.0
+        tracker.orders_today = 4
+        assert tracker._persist_daily_state() is True
+
+        conn = tracker._get_connection()
+        try:
+            conn.execute(
+                """INSERT OR REPLACE INTO open_positions
+                   (symbol, trade_date, qty, entry_price, stop_loss, sector, product)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                ("DB_POS", tracker._today, 2, 100.0, 95.0, "IT", "I"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        tracker.daily_realized_pnl = 7777.0
+        tracker.open_positions.clear()
+        tracker.open_positions["MEM_POS"] = {
+            "qty": 3, "entry_price": 200.0, "stop_loss": 190.0,
+            "sector": "BANK", "product": "I", "trade_date": tracker._today,
+        }
+        tracker._account_daily_states["MEM_ACC"] = {"trade_date": tracker._today, "daily_realized_pnl": 12.0}
+        tracker._account_open_positions["MEM_ACC"] = {"MEM_POS": {"qty": 1}}
+        tracker._write_kill_switch_fault_marker(
+            trade_date=tracker._today, reason="test_partial_reload"
+        )
+        tracker._persistence_fault_unresolved = True
+        tracker.kill_switch = True
+        tracker.auto_trading = False
+
+        original_get_connection = tracker._get_connection
+
+        def fail_last_state_table(timeout=10.0):
+            conn = original_get_connection(timeout=timeout)
+
+            def authorizer(action, arg1, arg2, database_name, trigger_name):
+                if action == sqlite3.SQLITE_READ and arg1 == "account_open_positions":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            conn.set_authorizer(authorizer)
+            return conn
+
+        monkeypatch.setattr(tracker, "_get_connection", fail_last_state_table)
+        assert tracker.reconcile_kill_switch_persistence_fault() is False
+
+        # Earlier SELECTs must not leak a partially loaded mix into live memory.
+        assert tracker.daily_realized_pnl == 7777.0
+        assert set(tracker.open_positions) == {"MEM_POS"}
+        assert set(tracker._account_daily_states) == {"MEM_ACC"}
+        assert set(tracker._account_open_positions) == {"MEM_ACC"}
+        assert tracker.has_unresolved_persistence_fault() is True
+        assert tracker.kill_switch is True
+        assert tracker.auto_trading is False
+        assert os.path.isfile(tracker._kill_switch_fault_path)
+
+    def test_successful_reconcile_reloads_all_four_persisted_state_groups(self, tracker):
+        import sqlite3
+
+        tracker.daily_realized_pnl = -1250.0
+        tracker.orders_today = 7
+        tracker.consecutive_losses = 2
+        tracker.kill_switch = False
+        tracker.auto_trading = True
+        assert tracker._persist_daily_state() is True
+
+        conn = tracker._get_connection()
+        try:
+            conn.execute(
+                """INSERT OR REPLACE INTO open_positions
+                   (symbol, trade_date, qty, entry_price, stop_loss, sector, product)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                ("SBIN", tracker._today, 10, 550.0, 530.0, "BANK", "I"),
+            )
+            conn.execute(
+                """INSERT OR REPLACE INTO account_daily_state
+                   (account_id, trade_date, realized_pnl, orders_count, consecutive_losses,
+                    kill_switch, auto_trading, kill_switch_episode, daily_loss_halted,
+                    daily_loss_episode, consec_loss_halted, consec_loss_episode)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                ("PAYTM:RECOVERY_TEST", tracker._today, -325.0, 3, 1, 0, 1, 2, 1, 1, 0, 0),
+            )
+            conn.execute(
+                """INSERT OR REPLACE INTO account_open_positions
+                   (account_id, symbol, trade_date, qty, entry_price, stop_loss, sector, product)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                ("PAYTM:RECOVERY_TEST", "HDFCBANK", tracker._today, 5, 1600.0, 1570.0, "BANK", "I"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        tracker.daily_realized_pnl = 9999.0
+        tracker.orders_today = 99
+        tracker.consecutive_losses = 99
+        tracker.open_positions.clear()
+        tracker.open_positions["STALE"] = {"qty": 1, "entry_price": 1.0}
+        tracker._account_daily_states.clear()
+        tracker._account_open_positions.clear()
+        assert tracker._write_kill_switch_fault_marker(
+            trade_date=tracker._today, reason="test_successful_reconcile"
+        ) is True
+        tracker._persistence_fault_unresolved = True
+        tracker.kill_switch = True
+        tracker.auto_trading = False
+
+        assert tracker.reconcile_kill_switch_persistence_fault() is True
+
+        assert tracker.daily_realized_pnl == pytest.approx(-1250.0)
+        assert tracker.orders_today == 7
+        assert tracker.consecutive_losses == 2
+        assert set(tracker.open_positions) == {"SBIN"}
+        assert tracker.open_positions["SBIN"]["qty"] == 10
+        assert set(tracker._account_daily_states) == {"PAYTM:RECOVERY_TEST"}
+        assert tracker._account_daily_states["PAYTM:RECOVERY_TEST"]["daily_realized_pnl"] == pytest.approx(-325.0)
+        assert set(tracker._account_open_positions) == {"PAYTM:RECOVERY_TEST"}
+        assert tracker._account_open_positions["PAYTM:RECOVERY_TEST"]["HDFCBANK"]["qty"] == 5
+
+        assert tracker.kill_switch is True
+        assert tracker.auto_trading is False
+        assert tracker.has_unresolved_persistence_fault() is False
+        assert not os.path.exists(tracker._kill_switch_fault_path)
+
+        # Reconciliation keeps the durable primary state halted after marker removal.
+        conn = tracker._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT kill_switch, auto_trading FROM daily_state WHERE trade_date = ?",
+                (tracker._today,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert tuple(row) == (1, 0)
+
+    def test_marker_clear_failure_keeps_runtime_fail_closed(self, tracker, monkeypatch):
+        assert tracker._write_kill_switch_fault_marker(
+            trade_date=tracker._today, reason="test_marker_clear_failure"
+        ) is True
+        tracker._persistence_fault_unresolved = True
+        tracker.kill_switch = True
+        tracker.auto_trading = False
+
+        monkeypatch.setattr(tracker, "_clear_kill_switch_fault_marker", lambda: False)
+        assert tracker.reconcile_kill_switch_persistence_fault() is False
+        assert tracker.has_unresolved_persistence_fault() is True
+        assert tracker.kill_switch is True
+        assert tracker.auto_trading is False
+        assert os.path.isfile(tracker._kill_switch_fault_path)
+
+        # Direct deactivation must not bypass the outstanding recovery requirement.
+        with pytest.raises(RuntimeError, match="reconcile"):
+            tracker.deactivate_kill_switch()
+        assert tracker.kill_switch is True
+        assert tracker.auto_trading is False
